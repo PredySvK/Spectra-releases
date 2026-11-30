@@ -1,12 +1,11 @@
 # Units
 
-Spectra keeps every number in the unit the measurement was recorded in and converts only what is *shown*. Three separate things are called "units":
+Spectra keeps every number in the unit the measurement was recorded in and converts only what is *shown*. Two separate things are called "units":
 
 | What | Where | Stored | Affects |
 |---|---|---|---|
 | **Display units** (Y axis) | Settings window (gear), *Units* › *Application* | the application (all projects) | the value axis of graphs and the [Evaluation table](topic:evaluation/intro) |
 | **X axis unit** | Settings window (gear), *Units* › *This project* | the open project | every frequency and speed axis |
-| **Channel unit** (a correction) | [Data Pool](topic:data_management/intro), **Fix Unit** | the project | one channel, and what is computed from it |
 
 ## Display units
 
@@ -65,10 +64,6 @@ point by point, without interpolation. Any other mismatch (a time signal on a sp
 
 Curves of the same domain share the left axis, whatever their own units: a curve in m/s&sup2; dropped on a graph in g is converted to g. A curve of a different domain (a microphone in Pa on an accelerometer graph) gets its own **right-hand Y axis**; the two axes zoom together.
 
-## Fix Unit
+## A wrong unit in the file
 
-A file sometimes declares the wrong unit (an accelerometer saved as `V`, or `g` for data in m/s&sup2;). **Fix Unit** in the context menu of a channel in the Data Pool corrects it for one channel or a whole selection. The list offers units of the same domain first, then all others.
-
-- The correction is stored **in the project**, per measurement and channel. The measurement file is never touched; the correction is applied again every time the folder is read.
-- It changes what is computed, so a saved result computed before the correction is **not reused** for that channel ([Projects and cache](topic:general/projects)).
-- Without a project data folder to attach it to, a correction holds for the current session only; the System Log says so.
+A channel always has the unit its file declares; Spectra does not correct it. A table file (`.xlsx`, `.txt`, `.csv`) gets its channel units from its [Import template](topic:import/template_wizard), so a wrong unit there is fixed in the template. For any other format, correct the unit where the file was exported and export it again.

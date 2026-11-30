@@ -47,7 +47,7 @@ from core.dsp_configs import (
     allows_format,
     normalize_dsp_choice,
 )
-from core.scaling_table import scale_canonical_to_amplitude
+from core.scaling_table import can_show_pre_scaled, scale_canonical_to_amplitude, scale_pre_scaled_to_amplitude
 from core.unit_label import build_unit_label
 from core.units import format_order_unit
 
@@ -271,16 +271,67 @@ class NVHDataBlock:
         # The stored Format decides; the Unit label is never read back for it (#892).
         return (self.processing.spectrum_format or "").lower().strip() == "canonical"
 
+    @property
+    def is_pre_scaled_psd(self) -> bool:
+        """True for a pre-scaled spectrum stored as a PSD (an Imported result of Source format PSD)."""
+        return (self.kind in (KIND_SPECTRUM, KIND_SPECTROGRAM) and not self.is_canonical
+                and self._own_view()[0] == "psd")
+
+    @property
+    def has_band_rms(self) -> bool:
+        """
+        Whether the Band RMS of this spectrum is exact: canonical bin energy,
+        or a pre-scaled PSD (density x line width). A pre-scaled Linear or
+        Power spectrum has none -- without its window the sum would be off by
+        the window's factor.
+        """
+        return self.kind == KIND_SPECTRUM and (self.is_canonical or self.is_pre_scaled_psd)
+
     def can_show(self, spectrum_format: str) -> bool:
         """
         Whether this block has a `spectrum_format` view. A canonical spectrum
         averaged by Linear average shows only Linear: a mean amplitude is not
-        the mean power, nor a density (§1.283). Every other block shows every
-        format.
+        the mean power, nor a density (§1.283). A pre-scaled spectrum has no
+        window to turn into or out of a density: PSD shows only PSD (§1.320).
+        Every other block shows every format.
         """
-        if not self.is_canonical:
+        if self.kind not in (KIND_SPECTRUM, KIND_SPECTROGRAM):
             return True
+        if not self.is_canonical or self.processing is None:
+            return can_show_pre_scaled(self._own_view()[0], spectrum_format)
         return allows_format(self.processing.averaging_type, spectrum_format)
+
+    def find_missing_view_reason(self, spectrum_format: str) -> str:
+        """Why this block has no `spectrum_format` view, for a graph title;
+        "" when it has one (`can_show`)."""
+        if self.can_show(spectrum_format):
+            return ""
+        if not self.is_canonical:
+            if self._own_view()[0] == "psd":
+                return "an imported PSD shows only the PSD format"
+            return "an imported spectrum has no window to show PSD"
+        return "Linear average shows only the Linear format"
+
+    def _own_view(self) -> Tuple[str, str]:
+        """The Format x Amplitude a pre-scaled spectrum is stored in; without
+        processing settings (an Imported result) Linear RMS (§1.320)."""
+        processing = self.processing
+        own_format = (processing.spectrum_format if processing else "") or "linear"
+        own_amplitude = (processing.amplitude_mode if processing else "") or "rms"
+        return (normalize_dsp_choice(own_format, VALID_SPECTRUM_FORMATS, "spectrum_format"),
+                normalize_dsp_choice(own_amplitude, VALID_AMPLITUDE_MODES, "amplitude_mode"))
+
+    def _pre_scaled_view(self, spectrum_format: str, amplitude_mode: str) -> Tuple[np.ndarray, str]:
+        display_unit = build_unit_label(self.value_unit, spectrum_format, amplitude_mode)
+        if not self.can_show(spectrum_format):
+            # NaN, not a number: no plot, cursor or Evaluation may read one (§1.320).
+            return np.full(np.shape(self.values), np.nan), display_unit
+        own_format, own_amplitude = self._own_view()
+        scaled = scale_pre_scaled_to_amplitude(
+            self.values, self.axes[0].values, own_format=own_format, own_amplitude=own_amplitude,
+            spectrum_format=spectrum_format, amplitude_mode=amplitude_mode,
+        )
+        return scaled, display_unit
 
     def to_display_values(
         self,
@@ -293,16 +344,17 @@ class NVHDataBlock:
         For a canonical spectral block (bin energy P_canon in g^2, see `is_canonical`),
         computes the requested Format x Amplitude view on-the-fly via core.scaling_table
         and generates the display unit. A pre-scaled spectral block (an Imported result,
-        already in its display unit) returns its own values and unit for every view --
-        the block decides, so no caller has to ask `is_canonical` first (#943).
+        already in its stored Format x Amplitude) is turned into the view by the rules
+        that need no window, NaN where it has none (§1.320) -- the block decides, so no
+        caller has to ask `is_canonical` first (#943).
         For order cut and Overall Level blocks, scales Peak as sqrt(2) * y_rms and formats the unit.
         For other blocks, returns (values, value_unit).
         """
         if self.kind in (KIND_SPECTRUM, KIND_SPECTROGRAM):
-            if not self.is_canonical:
-                return np.asarray(self.values), self.value_unit
             amplitude_mode = normalize_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
             spectrum_format = normalize_dsp_choice(spectrum_format, VALID_SPECTRUM_FORMATS, "spectrum_format")
+            if not self.is_canonical:
+                return self._pre_scaled_view(spectrum_format, amplitude_mode)
 
             acf = float(self.processing.acf) if (self.processing and self.processing.acf) else 1.0
             ecf_linear = float(self.processing.ecf_linear) if (self.processing and self.processing.ecf_linear) else 1.0

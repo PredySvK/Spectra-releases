@@ -9,9 +9,10 @@ File / Folder text above the grid then offers that text's chips. Without an
 armed slot the click offers every role for every chip. ✕ on a slot chip takes
 only that one role. Name chips go in text order and are dragged to another
 place; "‿" between two says the text between them stays, and the axis is the
-locked last chip. Everything here reads the newest preview's chips and hands
-each change to TemplateWizardJobs; the role results are cheap, so they are
-redrawn on the GUI thread at once.
+locked last chip. Everything here draws `RoleSlots.resolve_view()` and hands
+each click to RoleSlots as the chip it showed (`ShownChip`) or a slot chip's
+place; what that changes comes back through TemplateWizardJobs, and the view is
+cheap, so it is redrawn on the GUI thread at once.
 """
 
 import os
@@ -24,48 +25,20 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget,
 )
 
-from core.import_template import (
-    SOURCE_HEADER, ROLE_AXIS, ROLE_FIELDS, ROLE_NAME, ROLE_ORDER, ChipRef, MetadataField,
-)
-from io_modules.import_template import NAME_JOIN, resolve_axis_text, resolve_chip_label, resolve_text_source_label
+from core.import_template import ROLE_AXIS, ROLE_FIELDS, ROLE_NAME, ROLE_ORDER, ROLE_SAMPLE_RATE
+from io_modules.import_template import NAME_JOIN
 from orchestration.import_template import TemplateWizardJobs
-from view_models.import_template import (
-    CHIP_BETWEEN_FILES, CHIP_BETWEEN_SHEETS, CHIP_IN_COLUMNS, CHIP_MISSING, CHIP_SAME, SampleChips,
-    SampleRoles, build_field_offer, resolve_channel_roles, resolve_chip_anchor, resolve_chip_kinds, resolve_chip_values,
-    resolve_name_joins, resolve_role_ref,
-)
+from view_models.import_template import CutAsk, FieldAsk, RoleSlots, RolesView, ShownChip
 
-from ._choices import fill_result_table
+from ._choices import fill_channel_preview
 from ._cut_dialog import CutDialog
 from ._field_dialog import FieldDialog
-from ._role_chips import ROLE_COLORS, ROLE_LABELS, role_chip_style, role_tint_over_base
+from ._role_chips import CHANGE_LABELS, ROLE_COLORS, ROLE_LABELS, role_chip_style, role_tint_over_base
 from ._sample_grid import RED, SampleGridPane, muted_color
 
 _NAME_CHIP_MIME = "application/x-spectra-name-chip"
-_CHANGES = {
-    CHIP_IN_COLUMNS: "changes in the columns",
-    CHIP_BETWEEN_SHEETS: "changes between the sheets",
-    CHIP_BETWEEN_FILES: "changes between the files",
-    CHIP_SAME: "the same everywhere",
-    CHIP_MISSING: "missing somewhere",
-}
 _SLOT_NAMES = {ROLE_NAME: "WizardSlotName", ROLE_AXIS: "WizardSlotAxis", ROLE_ORDER: "WizardSlotOrder",
-               ROLE_FIELDS: "WizardSlotMetadata"}
-_ONE_SAMPLE_SAME = "one value in this sample"
-
-
-def _field_text(field: MetadataField, value) -> str:
-    """A field's value as the slot and the result table show it: a number with its unit, "" when the channel has none."""
-    if value is None:
-        return ""
-    return f"{value:g} {field.unit}".strip() if isinstance(value, float) else str(value)
-
-
-def _source_label(ref: ChipRef, heading_row: int) -> str:
-    """Where a chip's text is: a header row by its number on the selected channel's sheet, else as the reader names it."""
-    if ref.source != SOURCE_HEADER:
-        return resolve_text_source_label(ref)
-    return f"row {heading_row - ref.row_above + 1}" + (" (the heading row)" if ref.row_above == 0 else "")
+               ROLE_SAMPLE_RATE: "WizardSlotSampleRate", ROLE_FIELDS: "WizardSlotMetadata"}
 
 
 class _NameChip(QFrame):
@@ -136,7 +109,7 @@ class _NameRow(QWidget):
             self.moved.emit(index, to)
 
 
-class RoleResults(QTableWidget):
+class RoleChannelPreview(QTableWidget):
     """What the roles make of every channel, under the preview; a click on a row is `channel_selected`."""
 
     channel_selected = Signal(int)
@@ -151,9 +124,9 @@ class RoleResults(QTableWidget):
         self.horizontalHeader().setStretchLastSection(True)
         self.cellClicked.connect(lambda row, _column: self.channel_selected.emit(row))
 
-    def show_results(self, rows, labels, selected: int) -> None:
+    def fill_rows(self, rows, labels, selected: int) -> None:
         self.blockSignals(True)
-        fill_result_table(self, labels, rows, RED)
+        fill_channel_preview(self, labels, rows, RED)
         self.blockSignals(False)
         self.select_channel(selected)
 
@@ -166,14 +139,15 @@ class RoleResults(QTableWidget):
 
 
 class RolesStep(QWidget):
-    """Step 3: the role slots over the preview `grid`; `results` is the table the dialog puts under the preview."""
+    """Step 3: the role slots over the preview `grid`; `channel_preview` is the table the dialog puts under it."""
 
     def __init__(self, jobs: TemplateWizardJobs, grid: SampleGridPane, parent=None):
         super().__init__(parent)
         self.jobs, self.grid = jobs, grid
-        self.selected = 0
         self.picking: Optional[str] = None
-        self._results_key = None
+        self.view: Optional[RolesView] = None
+        self._turned_to: Optional[int] = None       # the channel whose sheet the preview was turned to
+        self._preview_shown = None
         self._order_edit: Optional[QLineEdit] = None
         self._order_typing: Optional[Tuple[str, int]] = None      # (text, cursor) of the order field being typed in
         layout = QVBoxLayout(self)
@@ -191,9 +165,9 @@ class RolesStep(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         layout.addStretch(1)
-        self.results = RoleResults()
-        self.results.setObjectName("WizardRoleResults")  # Help figure target
-        self.results.channel_selected.connect(self.select_channel)
+        self.channel_preview = RoleChannelPreview()
+        self.channel_preview.setObjectName("WizardRoleResults")  # Help figure target
+        self.channel_preview.channel_selected.connect(self.select_channel)
         grid.text_clicked.connect(self._on_text)
         grid.channel_clicked.connect(self.select_channel)
         self.escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=lambda: self._pick(None))
@@ -203,48 +177,39 @@ class RolesStep(QWidget):
     # ---- what is shown -------------------------------------------------------------------
 
     @property
-    def chips(self) -> Optional[SampleChips]:
-        preview = self.jobs.preview
-        return preview.chips if preview is not None else None
-
-    @property
-    def roles(self) -> SampleRoles:
+    def role_slots(self) -> Optional[RoleSlots]:
         wizard = self.jobs.wizard
-        return wizard.roles if wizard is not None and wizard.roles is not None else SampleRoles()
-
-    def describe(self, ref: ChipRef) -> str:
-        """How a chip changes across the samples, as its tooltip says it."""
-        chips, wizard = self.chips, self.jobs.wizard
-        change = chips.resolve_change(ref) if chips is not None else None
-        if change is None:
-            return ""
-        if change.change == CHIP_SAME and wizard is not None and wizard.is_single_sample:
-            return _ONE_SAMPLE_SAME
-        return _CHANGES[change.change]
+        return wizard.slots if wizard is not None else None
 
     def refresh(self) -> None:
-        """Draws the slots, the marks in the preview and the results of the newest chips and the wizard's roles."""
-        wizard, chips = self.jobs.wizard, self.chips
-        if wizard is None or chips is None or not chips.channels:
-            self._clear_slots()
-            self.status.setText("The texts are being split into chips…" if wizard is not None else "")
-            self.results.show_results([], [], -1)
-            self._results_key = None
-            return
-        self.selected = min(max(self.selected, 0), len(chips.channels) - 1)
-        template, roles = wizard.template, self.roles
+        """Draws the slots, the marks in the preview and the channel preview of RoleSlots' view."""
+        slots = self.role_slots
+        view = self.view = slots.resolve_view() if slots is not None else None
         self._clear_slots()
-        for row, kind in enumerate(self._offered_kinds()):
+        if view is None:
+            self.status.setText("The texts are being split into chips…" if slots is not None else "")
+            self.warning.setVisible(False)
+            self.channel_preview.fill_rows([], [], -1)
+            self._preview_shown, self._turned_to = None, None
+            self.grid.show_roles(None, None)
+            return
+        if view.selected != self._turned_to:
+            self._turned_to = view.selected
+            channel = view.channel
+            self.grid.show_sheet((channel.path, channel.sheet),
+                                 tuple(column for column in (channel.x_column, channel.y_column) if column >= 0))
+        for row, kind in enumerate(view.kinds):
             head = QLabel(f"<b>{ROLE_LABELS[kind]}</b>")
             head.setStyleSheet(f"color:{ROLE_COLORS[kind]};")
             self.slots.addWidget(head, row, 0)
-            slot = self._slot(kind, chips, roles, template)
+            slot = self._slot(kind, view)
             slot.setObjectName(_SLOT_NAMES[kind])  # Help figure target
             self.slots.addWidget(slot, row, 1)
-        self.warning.setText("⚠ The axis chip is also in the name, so the axis would be in the name twice: "
-                             "take it out of the name." if roles.is_axis_in_name else "")
-        self.warning.setVisible(roles.is_axis_in_name)
-        channel = chips.channels[self.selected]
+        twice = view.axis_in_name
+        self.warning.setText(f"⚠ The axis chip is also in the name of {twice} of {view.channel_count} channel(s), "
+                             f"so the axis would be in the name twice: take it out of the name." if twice else "")
+        self.warning.setVisible(bool(twice))
+        channel = view.channel
         if self.picking:
             self.status.setText(f"Picking the <b>{ROLE_LABELS[self.picking]}</b>: click a header cell, or the "
                                 f"Sheet / File / Folder text above the preview, and choose the chip (Esc: stop).")
@@ -253,8 +218,13 @@ class RolesStep(QWidget):
                 f"<span style='color:{muted_color().name()}'>The slots show the selected channel "
                 f"({os.path.basename(channel.path)} › {channel.sheet}, column {channel.y_column + 1}). A click on a "
                 f"text in the preview offers its chips; a click on a row of the table selects its channel.</span>")
-        self.grid.show_roles(chips, roles, self.selected, self.describe, self._offered_kinds())
-        self._show_results(wizard, chips, template)
+        self.grid.show_roles(slots, view)
+        if view.channel_preview is not self._preview_shown:     # the same roles on the same chips: nothing to refill
+            self._preview_shown = view.channel_preview
+            shown = view.channel_preview
+            self.channel_preview.fill_rows(shown.rows, shown.labels, view.selected)
+        else:
+            self.channel_preview.select_channel(view.selected)
         if self._order_typing is not None and self._order_edit is not None:
             text, cursor = self._order_typing
             self._order_edit.setText(text)
@@ -272,57 +242,45 @@ class RolesStep(QWidget):
             if widget is not None:
                 widget.deleteLater()
 
-    def _chip_text(self, chips: SampleChips, ref: ChipRef) -> str:
-        text_chips = chips.resolve_chips(self.selected, ref.source_key)
-        index = text_chips.resolve_index(ref)
-        return text_chips.chips[index].text if index is not None else "∅"
-
-    def _chip_tooltip(self, chips: SampleChips, ref: ChipRef) -> str:
-        heading = chips.channels[self.selected].heading_row
-        return f"from {_source_label(ref, heading)}, {resolve_chip_label(ref)} · {self.describe(ref)}"
-
-    def _slot(self, kind: str, chips: SampleChips, roles: SampleRoles, template) -> QWidget:
+    def _slot(self, kind: str, view: RolesView) -> QWidget:
         box = _NameRow() if kind == ROLE_NAME else QWidget()
         line = box.line if kind == ROLE_NAME else QHBoxLayout(box)
         line.setContentsMargins(0, 0, 0, 0)
-        refs = roles.resolve_refs(kind)
+        slot, slots = view.resolve_slot(kind), self.role_slots
         if kind == ROLE_NAME:
-            box.moved.connect(self.jobs.move_name_chip)
-            joins = resolve_name_joins(chips, roles, self.selected)
-            for index, ref in enumerate(refs):
-                if index:
-                    joiner = QLabel("‿" if joins[index - 1] else NAME_JOIN)
-                    joiner.setToolTip("next to each other in the text: the text between them stays" if joins[index - 1]
+            box.moved.connect(slots.move_name_chip)
+            for chip in slot.chips:
+                if chip.index:
+                    joiner = QLabel("‿" if chip.joined else NAME_JOIN)
+                    joiner.setToolTip("next to each other in the text: the text between them stays" if chip.joined
                                       else f"joined by '{NAME_JOIN}'")
                     line.addWidget(joiner)
-                chip = _NameChip(index, self._chip_text(chips, ref), self._chip_tooltip(chips, ref))
-                chip.removed.connect(lambda ref=ref: self.jobs.remove_chip_role(ROLE_NAME, ref))
-                self._offer_menu_on_right_click(chip, ROLE_NAME, ref)
-                line.addWidget(chip)
-            if roles.axis is not None:
+                widget = _NameChip(chip.index, chip.text, _tooltip(chip))
+                widget.removed.connect(lambda index=chip.index: slots.drop_slot_chip(ROLE_NAME, index))
+                self._offer_menu_on_right_click(widget, ROLE_NAME, chip.index, chip.flip)
+                line.addWidget(widget)
+            if view.axis:
                 line.addWidget(QLabel(NAME_JOIN))
-                locked = QLabel(f"🔒 {resolve_axis_text(self._chip_text(chips, roles.axis))}")
+                locked = QLabel(f"🔒 {view.axis}")
                 locked.setStyleSheet(f"border:1px solid {ROLE_COLORS[ROLE_AXIS]}; border-radius:9px; "
                                      f"padding:2px 8px; background:{role_tint_over_base(ROLE_AXIS, 40)};")
                 locked.setToolTip("The axis is always the last part of the name.")
                 line.addWidget(locked)
-            result = resolve_channel_roles(template, chips, self.selected)
-            shown = (f"<b>{result.name}</b>" if not result.problem
-                     else f"<span style='color:{RED}'>{result.problem}</span>")
+            shown = (f"<b>{view.name}</b>" if not view.name_problem
+                     else f"<span style='color:{RED}'>{view.name_problem}</span>")
             line.addWidget(QLabel(f"  =  {shown}"))
         elif kind == ROLE_FIELDS:
-            values = dict(resolve_channel_roles(template, chips, self.selected).metadata)
-            for field in roles.fields:
-                line.addWidget(self._field_chip(field, values.get(field.field)))
+            for field in slot.fields:
+                line.addWidget(self._field_chip(field))
         else:
-            for ref in refs:
-                chip = QToolButton()
-                chip.setText(f"{self._chip_text(chips, ref)}   ✕")
-                chip.setToolTip(self._chip_tooltip(chips, ref) + "\nclick = take this role off · right click = more")
-                self._offer_menu_on_right_click(chip, kind, ref)
-                chip.setStyleSheet(f"QToolButton {{ {role_chip_style(kind)} }}")
-                chip.clicked.connect(lambda _=False, ref=ref: self.jobs.remove_chip_role(kind, ref))
-                line.addWidget(chip)
+            for chip in slot.chips:
+                widget = QToolButton()
+                widget.setText(f"{chip.text}   ✕")
+                widget.setToolTip(_tooltip(chip) + "\nclick = take this role off · right click = more")
+                self._offer_menu_on_right_click(widget, kind, chip.index, chip.flip)
+                widget.setStyleSheet(f"QToolButton {{ {role_chip_style(kind)} }}")
+                widget.clicked.connect(lambda _=False, index=chip.index: slots.drop_slot_chip(kind, index))
+                line.addWidget(widget)
         pick = QToolButton()
         pick.setText("… click a text in the preview (Esc: stop)" if self.picking == kind else "+ Pick")
         pick.setToolTip("Pick a chip for this slot: click a text in the preview")
@@ -331,113 +289,79 @@ class RolesStep(QWidget):
         line.insertWidget(0, pick)      # first in the slot, where it does not move as chips come and go
         if kind == ROLE_ORDER:
             line.addWidget(QLabel("  or the same for all:"))
-            fixed = QLineEdit(f"{roles.fixed_order:g}" if roles.fixed_order > 0 else "")
+            fixed = QLineEdit(f"{view.fixed_order:g}" if view.fixed_order > 0 else "")
             fixed.setMaximumWidth(70)
             fixed.setToolTip("One order for every channel, used while no chip is the order")
-            fixed.textEdited.connect(self._fix_order)       # every keystroke counts, no Enter needed
+            fixed.textEdited.connect(slots.fix_order)       # every keystroke counts, no Enter needed
             line.addWidget(fixed)
             self._order_edit = fixed
         line.addStretch(1)
         return box
 
-    def _field_chip(self, field: MetadataField, value) -> QWidget:
+    def _field_chip(self, field) -> QWidget:
         """A field in the slot: its name and the selected channel's value; a click edits it, ✕ takes it off."""
+        slots = self.role_slots
         frame = QFrame()
         frame.setObjectName("chip")
         frame.setStyleSheet(f"QFrame#chip {{ {role_chip_style(ROLE_FIELDS)} }}")
         line = QHBoxLayout(frame)
         line.setContentsMargins(0, 0, 0, 0)
         edit = QToolButton()
-        edit.setText(f"{field.field} = {_field_text(field, value)}")
+        edit.setText(f"{field.field.field} = {field.value}")
         edit.setAutoRaise(True)
-        edit.setToolTip("click = edit the field")
-        edit.clicked.connect(lambda _=False: self._edit_field(field.chip, field))
-        self._offer_menu_on_right_click(edit, ROLE_FIELDS, field.chip)
+        edit.setToolTip(_tooltip(field) + "\nclick = edit the field")
+        edit.clicked.connect(lambda _=False: self._ask_field(slots.offer_slot_field(field.index)))
+        self._offer_menu_on_right_click(edit, ROLE_FIELDS, field.index, field.flip)
         line.addWidget(edit)
         cross = QToolButton()
         cross.setText("✕")
         cross.setAutoRaise(True)
         cross.setToolTip("take this field off")
-        cross.clicked.connect(lambda _=False: self.jobs.remove_field(field.field))
+        cross.clicked.connect(lambda _=False: slots.drop_slot_chip(ROLE_FIELDS, field.index))
         line.addWidget(cross)
         return frame
 
-    def _edit_field(self, ref: ChipRef, existing: Optional[MetadataField] = None) -> None:
-        """Asks for the name, value and kind of a field from this chip, then hands it to the wizard."""
-        chips = self.chips
-        if chips is None:
+    def _ask_field(self, ask: Optional[FieldAsk]) -> None:
+        """Asks for the name, value and kind of a field from a chip, then hands it to RoleSlots."""
+        if ask is None:
             return
-        dialog = FieldDialog(ref, build_field_offer(chips, ref), existing, self)
+        dialog = FieldDialog(ask.ref, ask.offer, ask.existing, self)
         if dialog.exec():
-            self.jobs.set_field(dialog.field())
+            self.role_slots.set_field(dialog.field())
 
-    def _offer_menu_on_right_click(self, widget: QWidget, kind: str, ref: ChipRef) -> None:
+    def _offer_menu_on_right_click(self, widget: QWidget, kind: str, index: int, flip: str) -> None:
         widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        widget.customContextMenuRequested.connect(lambda _pos: self._slot_chip_menu(kind, ref).exec(self.cursor().pos()))
+        widget.customContextMenuRequested.connect(
+            lambda _pos: self.slot_chip_menu(kind, index, flip).exec(self.cursor().pos()))
 
-    def _slot_chip_menu(self, kind: str, ref: ChipRef) -> QMenu:
+    def slot_chip_menu(self, kind: str, index: int, flip: str) -> QMenu:
         """A slot chip's menu: split it, and -- in a text whose chip count varies -- count it from the other end."""
+        slots = self.role_slots
         menu = QMenu(self)
-        menu.addAction("Split this chip…").triggered.connect(lambda _=False: self.split_chip(ref))
-        chips = self.chips
-        if chips is not None and not ref.piece and chips.is_counted_from_either_end(ref.source_key):
-            label = "Count from the start" if ref.chip < 0 else "Count from the end"
-            action = menu.addAction(label)
-            action.setToolTip("The headers have different numbers of chips; the chip is now counted "
-                              + ("from the end of its text." if ref.chip < 0 else "from the start of its text."))
-            action.triggered.connect(
-                lambda _=False: self.jobs.count_chip_from_other_end(kind, ref, self.selected))
+        menu.addAction("Split this chip…").triggered.connect(
+            lambda _=False: self.split(slots.offer_slot_cuts(kind, index)))
+        if flip:
+            action = menu.addAction(flip)
+            action.setToolTip("The headers have different numbers of chips: count this chip from the other end "
+                              "of its text.")
+            action.triggered.connect(lambda _=False: slots.flip_slot_chip(kind, index))
         return menu
 
-    def split_chip(self, ref: ChipRef) -> None:
-        """Opens the editor of the own cuts of the delimiter chip `ref` is a piece of; what it says goes to the wizard."""
-        chips, wizard = self.chips, self.jobs.wizard
-        if chips is None or wizard is None:
+    def split(self, ask: Optional[CutAsk]) -> None:
+        """Opens the editor of a chip's own cuts; what it says goes to RoleSlots."""
+        if ask is None:
             return
-        chip = chips.resolve_position(ref, self.selected) if ref.chip < 0 else ref.chip    # cuts count from the start
-        if chip is None:
-            return
-        texts = [channel.resolve_text(ref.source_key) for channel in chips.channels]
-        values = resolve_chip_values(chips.sources, texts, ref.source_key, chip)
-        if not values:
-            return
-        dialog = CutDialog(values, wizard.resolve_chip_cuts(ref.source_key, chip), self)
+        dialog = CutDialog(ask, self)
         if dialog.exec():
-            self.jobs.set_chip_cuts(ref.source_key, chip, dialog.cuts())
-
-    def _show_results(self, wizard, chips: SampleChips, template) -> None:
-        kinds = wizard.resolve_role_kinds()
-        ordered, rated = ROLE_ORDER in kinds, wizard.is_rate_from_text
-        if self._results_key is not None and self._results_key[1] is chips and self._results_key[0] == template:
-            self.results.select_channel(self.selected)      # the same roles on the same chips: nothing to recount
-            return
-        self._results_key = (template, chips)
-        fields = template.metadata_fields
-        labels = (["File", "Sheet", "Channel"] + (["Order"] if ordered else []) + (["Sample rate"] if rated else [])
-                  + [field.field for field in fields] + ["Problem"])
-        rows = []
-        for number, channel in enumerate(chips.channels):
-            result = resolve_channel_roles(template, chips, number)
-            order = [f"{result.order:g}" if result.order is not None else ""] if ordered else []
-            rate = [result.sample_rate_text] if rated else []
-            values = dict(result.metadata)
-            rows.append(([os.path.basename(channel.path), channel.sheet, result.name] + order + rate
-                         + [_field_text(field, values.get(field.field)) for field in fields] + [result.problem],
-                         bool(result.problem)))
-        self.results.show_results(rows, labels, self.selected)
+            self.role_slots.set_cuts(ask, dialog.cuts())
 
     # ---- the user's clicks -----------------------------------------------------------------
 
     def select_channel(self, channel: int) -> None:
-        """Selects a channel: the slots show its chips and the preview its sheet; the result is redrawn at once."""
-        chips = self.chips
-        if chips is None or not 0 <= channel < len(chips.channels):
-            return
-        self.selected = channel
-        found = chips.channels[channel]
-        self.grid.show_sheet((found.path, found.sheet),
-                             tuple(column for column in (found.x_column, found.y_column) if column >= 0))
-        self.refresh()
+        """Selects a channel: the slots show its chips and the preview its sheet."""
+        slots = self.role_slots
+        if slots is not None:
+            slots.select(channel)
 
     def stop_picking(self) -> None:
         if self.picking is not None:
@@ -448,65 +372,56 @@ class RolesStep(QWidget):
         self.escape.setEnabled(kind is not None)
         self.refresh()
 
-    def _fix_order(self, text: str) -> None:
-        try:
-            order = float(text.replace(",", ".")) if text.strip() else 0.0
-        except ValueError:
-            self.status.setText(f"<span style='color:{RED}'>'{text}' is not a number.</span>")
-            return
-        if order != self.roles.fixed_order:
-            self.jobs.fix_order(order)
-
     def _on_text(self, channel: int, key) -> None:
         """A click on a text in the preview: its chips, for the armed slot or for any role."""
-        chips = self.chips
-        if chips is None:
+        slots = self.role_slots
+        if slots is None or self.view is None:
             return
-        if channel != self.selected:
-            self.select_channel(channel)
-        found = chips.resolve_chips(channel, key).chips
-        if not found:
+        slots.select(channel)
+        text = slots.resolve_text(channel, key)
+        if not text.chips:
             return
-        roles, menu = self.roles, QMenu(self)
+        menu = QMenu(self)
         kind = self.picking
         if kind is not None:
             title = menu.addAction(f"Which chip is the {ROLE_LABELS[kind]}?")
             title.setEnabled(False)
-        for chip in found:
-            ref = ChipRef(key[0], key[1], chip.chip, chip.piece)
-            held = ", ".join(ROLE_LABELS[other] for other in resolve_chip_kinds(chips, roles, channel, ref))
-            label = f"{chip.text}    — {self.describe(ref)}" + (f"   (now: {held})" if held else "")
+        for chip in text.chips:
+            held = ", ".join(ROLE_LABELS[other] for other in chip.kinds)
+            label = f"{chip.text}    — {CHANGE_LABELS.get(chip.change, '')}" + (f"   (now: {held})" if held else "")
             if kind is not None:
-                menu.addAction(label).triggered.connect(lambda _=False, ref=ref: self._give(kind, ref))
+                menu.addAction(label).triggered.connect(lambda _=False, shown=chip.shown: self._give(kind, shown))
                 continue
             sub = menu.addMenu(label)
-            for other in self._offered_kinds():
-                own = resolve_role_ref(chips, roles, other, channel, ref)     # the role's ref may count from the end
+            for other in self.view.kinds:
                 action = sub.addAction(ROLE_LABELS[other])
                 action.setCheckable(True)
-                action.setChecked(own is not None)
-                action.triggered.connect(lambda checked, ref=ref, own=own, other=other: (
-                    self._set_role(other, ref) if checked else self.jobs.remove_chip_role(other, own or ref)))
+                action.setChecked(other in chip.kinds)
+                action.triggered.connect(lambda checked, shown=chip.shown, other=other: (
+                    self._set_role(other, shown) if checked else slots.drop_role(other, shown)))
         menu.addSeparator()
-        for chip_number in dict.fromkeys(chip.chip for chip in found):      # a piece is split as its whole chip
-            menu.addAction(f"Split chip {chip_number + 1}…").triggered.connect(
-                lambda _=False, chip_number=chip_number: self.split_chip(ChipRef(key[0], key[1], chip_number)))
+        first_pieces = {}
+        for chip in text.chips:
+            first_pieces.setdefault(chip.chip, chip)        # a piece is split as its whole chip
+        for chip in first_pieces.values():
+            menu.addAction(f"Split chip {chip.chip + 1}…").triggered.connect(
+                lambda _=False, shown=chip.shown: self.split(slots.offer_cuts(shown)))
         menu.exec(self.cursor().pos())
 
-    def _offered_kinds(self) -> Tuple[str, ...]:
-        wizard = self.jobs.wizard
-        return wizard.resolve_role_kinds() if wizard is not None else ()
-
-    def _give(self, kind: str, ref: ChipRef) -> None:
+    def _give(self, kind: str, shown: ShownChip) -> None:
         self.picking = None
         self.escape.setEnabled(False)
-        self._set_role(kind, ref)
+        self._set_role(kind, shown)
 
-    def _set_role(self, kind: str, ref: ChipRef) -> None:
-        """Gives the chip `ref` names in the selected channel's text a role, counted from whichever end reads better."""
+    def _set_role(self, kind: str, shown: ShownChip) -> None:
+        """Gives a shown chip a role; a field needs its name and value first, from the chip it will take."""
         if kind == ROLE_FIELDS:
-            chips = self.chips
-            if chips is not None:       # a field needs its name and value first, from the chip it will take
-                self._edit_field(resolve_chip_anchor(chips, ROLE_FIELDS, ref, self.selected))
+            self._ask_field(self.role_slots.offer_field(shown))
         else:
-            self.jobs.set_chip_role(kind, ref, self.selected)
+            self.role_slots.take_role(kind, shown)
+
+
+def _tooltip(chip) -> str:
+    """Where a slot chip is from and how it changes across the samples."""
+    change = CHANGE_LABELS.get(chip.change, "")
+    return chip.where + (f" · {change}" if change else "")

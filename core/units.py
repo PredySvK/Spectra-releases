@@ -11,7 +11,7 @@ Spectral Unit labels ("(g)^2/Hz") are read and built by core.unit_label.
 import logging
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple, overload
 
 import numpy as np
 from pint import UnitRegistry, UndefinedUnitError
@@ -320,6 +320,12 @@ def _resolve_unit_quantity(unit: str, channel_type: str) -> Optional[str]:
     return _QUANTITY_OF_CHANNEL_TYPE.get(determine_channel_type(resolve_unit_label(unit).unit, ""))
 
 
+@overload
+def convert_signal_to_global_unit(
+        y_data: None, current_unit: str, channel_type, preferences=None) -> Tuple[None, str]: ...
+@overload
+def convert_signal_to_global_unit(
+        y_data: np.ndarray, current_unit: str, channel_type, preferences=None) -> Tuple[np.ndarray, str]: ...
 def convert_signal_to_global_unit(y_data, current_unit, channel_type, preferences=None):
     """
     --- THE CENTRALIZED MATRICES CONVERSION ENGINE (SMART SCALING) ---
@@ -381,19 +387,28 @@ def convert_signal_to_global_unit(y_data, current_unit, channel_type, preference
     return converted_y, final_unit_str
 
 
-# The usual reference of a linear unit (lower case): acceleration 1e-6 m/s²,
-# velocity 1e-9 m/s, sound pressure 20 µPa, force 1e-6 N.
+# The usual reference of a linear unit, in the program's spelling of it
+# (resolve_unit_spelling): acceleration 1e-6 m/s², velocity 1e-9 m/s, sound
+# pressure 20 µPa, force 1e-6 N.
 _REFERENCE_OF_UNIT = {
-    "m/s²": 1e-6, "m/s^2": 1e-6, "mm/s²": 1e-3, "mm/s^2": 1e-3, "g": 1e-6 / 9.80665,
+    "m/s2": 1e-6, "mm/s2": 1e-3, "g": 1e-6 / 9.80665,
     "m/s": 1e-9, "mm/s": 1e-6,
-    "pa": 20e-6, "mpa": 20e-3, "kpa": 20e-9,
-    "n": 1e-6,
+    "Pa": 20e-6, "mPa": 20e-3, "kPa": 20e-9, "mbar": 20e-6 / 1e2, "bar": 20e-6 / 1e5,
+    "N": 1e-6,
 }
+
+# The same, read case-insensitively -- but for millipascal, whose upper-case
+# spelling MPa is megapascal.
+_REFERENCE_OF_LOWER_UNIT = {unit.lower(): reference for unit, reference in _REFERENCE_OF_UNIT.items()
+                            if unit != "mPa"}
 
 
 def resolve_usual_db_reference(unit: str) -> Optional[float]:
     """The usual dB reference of this linear unit, None when the program has none for it."""
-    return _REFERENCE_OF_UNIT.get(unit.strip().lower())
+    spelled = resolve_unit_spelling(unit.strip())
+    if spelled in _REFERENCE_OF_UNIT:
+        return _REFERENCE_OF_UNIT[spelled]
+    return _REFERENCE_OF_LOWER_UNIT.get(spelled.lower())
 
 
 def resolve_db_reference(unit: str, channel_type: str, preferences: Optional[UnitPreferences] = None) -> float:

@@ -197,8 +197,8 @@ class AccReaderAsc:
             ch_name = self._channel_names[i]
             ch_unit = self._units[i] if i < len(self._units) else "unknown"
 
-            # One classification rule for all readers, shared with
-            # apply_unit_overrides via core.units (audit 02 finding 7.4): the
+            # One classification rule for all readers, in core.units
+            # (audit 02 finding 7.4): the
             # hand-rolled copy here had no voltage branch at all and missed
             # Hz/rad/s tachos and mbar/bar microphones.
             ctype = determine_channel_type(ch_unit, ch_name)

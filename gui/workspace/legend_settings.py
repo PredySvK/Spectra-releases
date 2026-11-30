@@ -42,7 +42,7 @@ class LegendSettingsMixin:
         self.legend_settings_action.triggered.connect(self.open_legend_settings)
         self.legend_gear = LegendGear(self.plot_widget, self.plot_widget.plotItem.legend, self.open_legend_settings)
         self.curves.set_curve_metadata_source(self._build_curve_metadata_records)
-        # A new graph starts with the Default; a restored one is given its saved legend after (build_shell).
+        # A new graph starts with the Default; a restored one is given its saved legend after (Workspace.open_empty_graph_tab).
         default = getattr(self.app_context, "legend_default_config", None)
         if isinstance(default, LegendConfig):
             self.curves.set_legend_config(default)

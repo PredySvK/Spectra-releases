@@ -4,7 +4,7 @@ from selection.channel_identity import build_channel_key
 from view_models.plot import resolve_order_curve_identity
 from PySide6.QtCore import QObject
 from orchestration.companion_curves import run_companion_curves
-from orchestration.dock_tasks import PURPOSE_DROP
+from orchestration.dock_tasks import PURPOSE_CURVES
 
 
 def _curve_identities(dock):
@@ -58,6 +58,6 @@ class CompanionCurvesHandler(QObject):
             dock.dock_id, run_companion_curves, session,
             tuple(self.app_context.pool.loaded_runs), tuple(fresh),
             tuple(session.channel_pairs),
-            purpose=PURPOSE_DROP, on_success=on_success,
+            purpose=PURPOSE_CURVES, on_success=on_success,
             on_error=lambda message: self.app_context.log(f"ERROR: Companion curves: {message}"),
         )

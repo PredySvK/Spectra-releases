@@ -1,7 +1,6 @@
 """The Benchmark plan: what to time, read from a TOML file."""
 
 import json
-import os
 import tomllib
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Union

@@ -2,7 +2,7 @@
 # FILE: signal_processing/dsp/windows.py
 # =====================================================================
 import numpy as np
-import scipy.signal
+import scipy.signal.windows
 from typing import Tuple
 
 

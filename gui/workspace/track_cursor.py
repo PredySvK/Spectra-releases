@@ -193,7 +193,7 @@ class TrackCursorMixin:
             self._track_state.forget()
             self._hide_track_cursor()
             return
-        traces = self.visible_traces()
+        traces = self.shown_traces()
         if not traces:
             self._hide_track_cursor()
             return

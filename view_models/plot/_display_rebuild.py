@@ -6,30 +6,29 @@ global units, X domain -- without disk I/O or DSP recomputation.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
-from core.axis_projections import can_project, project_x
 from core.legend_config import LegendConfig
 
 from ._block_values import build_trace_shown_as, resolve_curve_values
 from ._display_settings import DisplaySettings
 from ._plot_model import PlotModel, Trace
 from ._trace_display import (
-    BaseCurve,
-    resolve_base_curve,
-    base_trace_index,
+    PrimaryAxis,
+    resolve_primary_axis,
     resolve_ordinate,
     resolve_ordinate_quantity,
     build_trace_in_display_settings,
+    build_trace_in_x_domain,
     build_trace_legend,
 )
 
 
-def _shown_trace(tr: Trace, settings: DisplaySettings, against: Optional[BaseCurve],
+def _shown_trace(tr: Trace, settings: DisplaySettings, against: Optional[PrimaryAxis],
                  legend_config: LegendConfig) -> Trace:
     """``tr`` rebuilt from its raw data in ``settings`` by the one rule a curve
     of its block kind is added by (``resolve_curve_values``), placed ``against``
-    the base curve (None: ``tr`` is the base curve). It records the Format x
+    the primary axis (None: ``tr`` is the graph's first curve). It records the Format x
     Amplitude it is now shown in; its Curve name follows ``legend_config``."""
     shown = resolve_curve_values(tr.block, settings, tr.y_raw, tr.source_unit)
     return build_trace_in_display_settings(
@@ -42,52 +41,45 @@ def build_trace_with_block_numbers(model: PlotModel, trace: Trace, block, settin
     ``settings`` where it stands now: its pen, names and channel stay. What lets an
     Adopted curve show its result set's numbers when the set lands second (#921)."""
     axis = block.primary_axis
-    x = axis.values
-    domain = model.x_domain
-    if domain and axis.quantity and domain != axis.quantity and can_project(
-            axis.quantity, domain, trace.compute_spec or {}):
-        x = project_x(axis.values, axis.quantity, domain, trace.compute_spec or {})
-    renumbered = replace(trace, x=x, x_raw=axis.values, y_raw=block.values, source_unit=block.value_unit,
-                         block=block)
-    if trace.is_base:
+    renumbered = build_trace_in_x_domain(
+        replace(trace, x=axis.values, x_raw=axis.values, x_quantity=axis.quantity or trace.x_quantity,
+                y_raw=block.values, source_unit=block.value_unit, block=block),
+        model.x_domain)
+    if model.traces[0] is trace:
         return _shown_trace(renumbered, settings, None, model.legend_config)
-    base = model.traces[base_trace_index(model)]
-    return _shown_trace(renumbered, settings, resolve_base_curve(base, settings.prefs), model.legend_config)
+    return _shown_trace(renumbered, settings, resolve_primary_axis(model.traces[0], settings.prefs),
+                        model.legend_config)
 
 
-def _rebuild_traces(model: PlotModel, settings: DisplaySettings, *,
-                    base_index: Optional[int] = None) -> PlotModel:
+def _rebuild_traces(model: PlotModel, settings: DisplaySettings) -> PlotModel:
     """
     The one pass over ``model``'s traces: every trace
     is rebuilt from its raw data in ``settings`` as a whole and shown by
     ``build_trace_in_display_settings`` -- dB for a spectrum only, with the formula its block names --
-    the base curve (trace ``base_index``, by default the one flagged
-    ``is_base``) first fixing what the others are placed against, wherever it
-    sits in the list; the ordinate label follows.
+    the first curve putting up the primary axis the others are placed
+    against; the ordinate label follows.
     """
     if not model.traces:
         return model
-    base_idx = base_trace_index(model) if base_index is None else base_index
-
     legend = model.legend_config
-    base = _shown_trace(model.traces[base_idx], settings, None, legend)
-    against = resolve_base_curve(base, settings.prefs)
-    new_traces = [base if i == base_idx else _shown_trace(tr, settings, against, legend)
-                  for i, tr in enumerate(model.traces)]
-    y_label, y_unit = resolve_ordinate(base)
+    first = _shown_trace(model.traces[0], settings, None, legend)
+    against = resolve_primary_axis(first, settings.prefs)
+    new_traces = [first] + [_shown_trace(tr, settings, against, legend) for tr in model.traces[1:]]
+    y_label, y_unit = resolve_ordinate(first)
     return replace(model, traces=new_traces, view=replace(
-        model.view, y_label=y_label, y_unit=y_unit, y_quantity=resolve_ordinate_quantity(base)))
+        model.view, y_label=y_label, y_unit=y_unit, y_quantity=resolve_ordinate_quantity(first)))
 
 
-def rebuild_with_base(model: PlotModel, base_index: int, settings: DisplaySettings) -> PlotModel:
+def rebuild_around_first(model: PlotModel, settings: DisplaySettings) -> PlotModel:
     """
-    ``model`` with trace ``base_index`` as its base curve -- for when the base
-    curve left the graph (#693). Every trace is rebuilt from its raw data in
-    ``settings`` (the ones the graph last applied), the new base first and
-    every other trace placed against it, exactly as if they had been added in
-    ``settings`` onto the new base. The ordinate label follows the new base.
+    ``model`` placed again around its first curve -- for when another curve
+    became the first one (the first left the graph, #693, or a curve was put
+    before it). Every trace is rebuilt from its raw data in ``settings`` (the
+    ones the graph last applied), the first one putting up the primary axis
+    and every other one placed against it, exactly as if they had been added
+    in ``settings`` in this order. The ordinate label follows.
     """
-    return _rebuild_traces(model, settings, base_index=base_index)
+    return _rebuild_traces(model, settings)
 
 
 def rebuild_spectrum_with_display_settings(model: PlotModel, settings: DisplaySettings) -> PlotModel:
@@ -120,8 +112,8 @@ def rebuild_amplitude_mode_display(model: PlotModel, settings: DisplaySettings) 
 def rebuild_with_units(model: PlotModel, settings: DisplaySettings) -> PlotModel:
     """
     A fresh model with every trace rebuilt from its raw data in ``settings``
-    after a global unit change -- no disk, no DSP. The base curve fixes the
-    primary axis unit; a compatible overlay is re-reconciled onto it, an
+    after a global unit change -- no disk, no DSP. The first curve fixes the
+    primary axis unit; a compatible curve is re-reconciled onto it, an
     incompatible one keeps its own (secondary) unit. Legend text and the
     ordinate label follow; a spectrum in dB is re-derived from its new-unit
     linear value last.
@@ -140,7 +132,7 @@ def rebuild_with_legend(model: PlotModel, legend_config: LegendConfig,
     records = records if records is not None else [None] * len(model.traces)
     return replace(model, legend_config=legend_config, traces=[
         replace(tr, label=build_trace_legend(tr, tr.unit, legend_config, record))
-        for tr, record in zip(model.traces, records)])
+        for tr, record in zip(model.traces, records, strict=True)])
 
 
 def rebuild_with_domain(model: PlotModel, to_quantity: str) -> PlotModel:
@@ -156,15 +148,5 @@ def rebuild_with_domain(model: PlotModel, to_quantity: str) -> PlotModel:
     longer be drawn, not this function, so its ``x`` is never left dangling in
     a domain nothing points at.
     """
-    new_traces: List[Trace] = []
-    for tr in model.traces:
-        if not tr.x_quantity or tr.x_raw is None or tr.x_quantity == to_quantity:
-            new_traces.append(tr)
-            continue
-        params = tr.compute_spec or {}
-        if can_project(tr.x_quantity, to_quantity, params):
-            new_traces.append(replace(tr, x=project_x(tr.x_raw, tr.x_quantity, to_quantity, params)))
-        else:
-            new_traces.append(tr)
-
+    new_traces = [build_trace_in_x_domain(tr, to_quantity) for tr in model.traces]
     return replace(model, traces=new_traces, x_domain=to_quantity)

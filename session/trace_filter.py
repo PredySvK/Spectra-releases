@@ -49,6 +49,18 @@ from selection.source_facets import channel_identity_sort_key
 
 SelectionKey = Tuple[str, Optional[str]]
 
+
+@dataclass(frozen=True)
+class SelectionSavePoint:
+    """What one (card, dock) held at a moment -- its checks and ranges, and
+    the §1.29 bookkeeping they were measured against -- so a preview that ran
+    real render rounds can be undone (#1090). Built by
+    FilterSelectionStore.save_point_for, handed back to its return_to."""
+    key: SelectionKey
+    selection: FilterSelection
+    offered: Optional[OfferedFacets]
+    seen: bool
+
 # FilterProfileRegistry.add_profile's owner_dock_id default: "derive it from
 # the focused dock" (a fresh custom Local card), as opposed to an explicit
 # None passed by a restore of a pre-§1.37 project.
@@ -143,6 +155,9 @@ class FilterSelectionStore:
         # four maps atomically and the Global->None fold exists once.
         self._offered: Dict[SelectionKey, OfferedFacets] = {}
         self._seen: Set[SelectionKey] = set()
+        # Reopened tabs whose channels and result sets are still landing
+        #: their rounds, and every Global card's, decide nothing.
+        self._landing: Set[str] = set()
 
     # ---- scope bookkeeping (the panel keeps this in sync) -----------------
 
@@ -198,22 +213,44 @@ class FilterSelectionStore:
     def has_seen(self, card_id: str, dock_id: Optional[str]) -> bool:
         return self.selection_key(card_id, dock_id) in self._seen
 
+    # ---- a reopened tab still landing ----------------------
+
+    def hold_while_landing(self, dock_id: str) -> None:
+        """A reopened tab has gone up and its curves are on the way: until
+        release_landed, a round for it draws only part of what its restored
+        selection was saved against."""
+        self._landing.add(dock_id)
+
+    def release_landed(self, dock_id: str) -> None:
+        """The tab has landed everything it was given back (or closed): its
+        next round decides again."""
+        self._landing.discard(dock_id)
+
+    def is_landing(self, card_id: str, dock_id: Optional[str]) -> bool:
+        """Whether a round for (card, dock) is provisional because a reopened
+        tab is still landing -- that tab's own for a Local card; any tab for a
+        Global one, whose Calculated columns read every open tab (§1.36)."""
+        if self._is_global(card_id):
+            return bool(self._landing)
+        return dock_id in self._landing
+
     def resolve_render(self, card_id: str, dock_id: Optional[str], facets: ResolvedFacets,
                        *, is_replay: bool = False) -> PanelRender:
         """One render round for a (card, dock): decide the round
-        (resolve_panel_render, with this store's offering and seen mark), mark
-        the combo seen, record the offering unless it is a replay, and lay the
-        round's checks onto the live FilterSelection in place. The caller only
-        draws the returned PanelRender."""
+        (resolve_panel_render, with this store's offering), mark the combo seen
+        and record the offering unless the round is provisional -- a replay,
+        whose facets may be another card's (§1.342), or a round while a
+        reopened tab is still landing (§1.343) -- and lay the round's checks
+        onto the live FilterSelection in place. The caller only draws the
+        returned PanelRender."""
         selection = self.active_selection(card_id, dock_id)
         render = resolve_panel_render(
             facets, selection,
             previously_offered=self.offered_facets(card_id, dock_id),
-            already_seen=self.has_seen(card_id, dock_id),
-            is_replay=is_replay,
+            provisional=is_replay or self.is_landing(card_id, dock_id),
         )
-        self.mark_seen(card_id, dock_id)
         if render.record_offering:
+            self.mark_seen(card_id, dock_id)
             self.record_offering(card_id, dock_id, render.offering)
         write_checks(selection, render)
         write_ranges(selection, render)
@@ -290,6 +327,7 @@ class FilterSelectionStore:
         self._local.clear()
         self._offered.clear()
         self._seen.clear()
+        self._landing.clear()
 
     # ---- serialization: a project's saved state round-trip ----
     #
@@ -311,6 +349,7 @@ class FilterSelectionStore:
         for card_id, data in raw.items():
             if card_id in self._scope:
                 self._global[card_id] = deserialize_selection(data)
+                self._forget_bookkeeping((card_id, None))
 
     def export_local_selections_for_dock(self, dock_id: Optional[str]) -> Dict[str, dict]:
         """`dock_id`'s own selection across every Local card it has been checked
@@ -326,11 +365,52 @@ class FilterSelectionStore:
         for card_id, data in raw.items():
             if card_id in self._scope:
                 self._local[(card_id, dock_id)] = deserialize_selection(data)
+                self._forget_bookkeeping((card_id, dock_id))
+
+    def _forget_bookkeeping(self, key: SelectionKey) -> None:
+        """An imported selection replaces the checked state the offering and
+        the seen mark were measured against, so both go with it: the next real
+        round reads the import as a restored pick (§1.29), not as a pick that
+        every value it lacks was deliberately unchecked from (§1.343)."""
+        self._offered.pop(key, None)
+        self._seen.discard(key)
 
     def snapshot_for(self, card_id: str, dock_id: Optional[str]) -> dict:
         """JSON-safe dict of the selection a (card, dock) resolves to -- the
         staleness key apply_active_filter_to_dock compares against."""
         return serialize_selection(self.active_selection(card_id, dock_id))
+
+    # ---- undoing a preview (#1090) ---------------------------------------
+
+    def save_point_for(self, card_id: str, dock_id: Optional[str]) -> SelectionSavePoint:
+        """The (card, dock)'s state now, for return_to -- taken before a
+        Configure Filters preview, whose render rounds write checks and
+        offerings like any real round (a column the working card drops is
+        forgotten, §1.175)."""
+        key = self.selection_key(card_id, dock_id)
+        return SelectionSavePoint(
+            key=key,
+            selection=copy.deepcopy(self.active_selection(card_id, dock_id)),
+            offered=self._offered.get(key),
+            seen=key in self._seen,
+        )
+
+    def return_to(self, point: SelectionSavePoint) -> None:
+        """Put the (card, dock) back the way save_point_for found it. The
+        checks are written into the live FilterSelection in place, since the
+        grid's controls hold that object, not a copy."""
+        live = self.active_selection(*point.key)
+        restored = copy.deepcopy(point.selection)
+        for name in vars(restored):
+            setattr(live, name, getattr(restored, name))
+        if point.offered is None:
+            self._offered.pop(point.key, None)
+        else:
+            self._offered[point.key] = point.offered
+        if point.seen:
+            self._seen.add(point.key)
+        else:
+            self._seen.discard(point.key)
 
 
 class FilterProfileRegistry:
@@ -425,7 +505,7 @@ class FilterProfileRegistry:
         # for a pre-§1.37 save).
         if owner_dock_id is OWNER_FROM_FOCUS:
             owner_dock_id = self._current_dock_id if (not builtin and scope == "local") else None
-        kwargs = dict(name=name, scope=scope, builtin=builtin, owner_dock_id=owner_dock_id)
+        kwargs: Dict[str, Any] = dict(name=name, scope=scope, builtin=builtin, owner_dock_id=owner_dock_id)
         if profile_id is not None:
             kwargs["id"] = profile_id
         profile = FilterProfile(**kwargs)
@@ -468,7 +548,8 @@ class FilterProfileRegistry:
         the profile id FilterPanel should activate, or None if the current
         active profile should simply stay active."""
         visible_ids = {p.id for p in self.visible_profiles()}
-        remembered = self._active_card_by_dock.get(self._current_dock_id)
+        remembered = (self._active_card_by_dock.get(self._current_dock_id)
+                      if self._current_dock_id is not None else None)
         if (remembered is not None and remembered in visible_ids
                 and self.profile_is_dock_local(remembered)):
             target = remembered
@@ -628,7 +709,9 @@ class FilterProfileRegistry:
         older save's differently-shaped pointer, or simply nothing saved).
         Call after restore_profile_identities() so custom profiles are
         already registered."""
-        return profile_id if self.profile_by_id(profile_id) is not None else BUILTIN_LOCAL_ID
+        if profile_id is None or self.profile_by_id(profile_id) is None:
+            return BUILTIN_LOCAL_ID
+        return profile_id
 
 
 @dataclass(frozen=True)

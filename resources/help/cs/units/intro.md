@@ -1,12 +1,11 @@
 # Jednotky
 
-Spectra drží každé číslo v jednotce, ve které bylo měření nahráno, a převádí jen to, co se *zobrazuje*. Pod „jednotkami“ se skrývají tři oddělené věci:
+Spectra drží každé číslo v jednotce, ve které bylo měření nahráno, a převádí jen to, co se *zobrazuje*. Pod „jednotkami“ se skrývají dvě oddělené věci:
 
 | Co | Kde | Kde se ukládá | Čeho se týká |
 |---|---|---|---|
 | **Zobrazované jednotky** (osa Y) | okno Settings (ozubené kolo), *Units* › *Application* | aplikace (všechny projekty) | osa hodnot grafů a [tabulka Evaluation](topic:evaluation/intro) |
 | **Jednotka osy X** | okno Settings (ozubené kolo), *Units* › *This project* | otevřený projekt | každá osa frekvence a otáček |
-| **Jednotka kanálu** (oprava) | [Data Pool](topic:data_management/intro), **Fix Unit** | projekt | jeden kanál a vše, co se z něj počítá |
 
 ## Zobrazované jednotky
 
@@ -65,10 +64,6 @@ bod po bodu, bez interpolace. Jakákoli jiná neshoda (časový signál v grafu 
 
 Křivky stejné oblasti sdílejí levou osu bez ohledu na vlastní jednotku: křivka v m/s&sup2; vložená do grafu v g se převede na g. Křivka jiné oblasti (mikrofon v Pa v grafu akcelerometru) dostane vlastní **pravou osu Y**; obě osy se zoomují společně.
 
-## Fix Unit
+## Špatná jednotka v souboru
 
-Soubor někdy uvádí špatnou jednotku (akcelerometr uložený jako `V`, nebo `g` u dat v m/s&sup2;). **Fix Unit** v kontextové nabídce kanálu v Data Pool ji opraví pro jeden kanál nebo celý výběr. Seznam nabízí nejdřív jednotky stejné oblasti, potom všechny ostatní.
-
-- Oprava se ukládá **do projektu**, po měření a kanálu. Soubor s měřením se nikdy nemění; oprava se použije znovu při každém čtení složky.
-- Mění to, co se počítá, takže uložený výsledek spočtený před opravou se pro daný kanál **nepoužije** ([Projekty a cache](topic:general/projects)).
-- Bez datové složky projektu, ke které by se oprava připojila, platí jen pro aktuální sezení; System Log to řekne.
+Kanál má vždy jednotku, kterou uvádí jeho soubor; Spectra ji neopravuje. Tabulkový soubor (`.xlsx`, `.txt`, `.csv`) bere jednotky kanálů ze své [Import template](topic:import/template_wizard), takže špatná jednotka se tam opraví v šabloně. U ostatních formátů opravte jednotku tam, odkud byl soubor exportován, a exportujte ho znovu.

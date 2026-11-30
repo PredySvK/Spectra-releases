@@ -44,7 +44,7 @@ První sloupec je časový vektor, pokud se jmenuje `time`, `elap_time`, `time1`
 
 ## .ldsf
 
-Surový časový záznam uložený programem Simcenter Testlab, čte se bez Testlabu. Jeden proud kanálů se společnou vzorkovací frekvencí.
+Surový časový záznam uložený programem Simcenter Testlab, čte se bez Testlabu. Kanály sdílejí jeden proud a jednu vzorkovací frekvenci, nebo (verze formátu 10) má každý kanál vlastní proud.
 
 | Pole | Odkud |
 |---|---|
@@ -58,10 +58,11 @@ Surový časový záznam uložený programem Simcenter Testlab, čte se bez Test
 
 | Podporováno | Vzorky uložené jako |
 |---|---|
+| verze formátu 10 (záznamy z TecWare ConForm), včetně kanálů, které do souboru vypočítal Testlab, např. budicí frekvence v rpm nebo RMS z řádového sledování | 32bitová čísla s plovoucí čárkou, převedená na jednotku kanálu (`g`, `rpm`, `Pa`, …) |
 | verze formátu 13 (např. signály vygenerované v Testlabu) | 32bitová čísla s plovoucí čárkou ve fyzikálních jednotkách |
 | verze formátu 21 (záznamy z měřicího front-endu) | 24bitová celá čísla s měřítkem, převedená na jednotku kanálu (`g`, `rpm`, …) |
 
-Zatím se nečte: jiné typy vzorků (16bitová nebo 32bitová celá čísla, 64bitová čísla s plovoucí čárkou), více proudů (kanály s různou vzorkovací frekvencí), jiné verze formátu. Takový soubor se přeskočí a v Data Poolu se neobjeví. Citlivost, rozsah a sériová čísla front-endu uložená v souboru se nezobrazují.
+Zatím se nečte: jiné typy vzorků (16bitová nebo 32bitová celá čísla, 64bitová čísla s plovoucí čárkou), jiné verze formátu. Takový soubor se přeskočí a v Data Poolu se neobjeví. Citlivost, rozsah a sériová čísla front-endu uložená v souboru se nezobrazují.
 
 ## .hdf
 

@@ -1,6 +1,3 @@
-# =====================================================================
-# FILE: gui/workspace/open_tabs.py
-# =====================================================================
 """
 The open-tabs lifecycle: capturing the tab set for a Save and rebuilding it on
 Open.
@@ -8,36 +5,39 @@ Open.
 `OpenTabs` is owned by `Workspace`, which keeps the public names callers know
 (`capture_open_tabs_spec`, `restore_open_tabs`) as thin delegates. The capture
 is handed to `ProjectSession.set_open_tabs_capture`, so every write -- not only
-an explicit Save -- stores the tabs as they are now. It drives the workspace only through `build_shell` /
-`base_curve_compute.start`, the same pair a fresh open uses.
+an explicit Save -- stores the tabs as they are now.
+
+A tab -- a spectrogram's too (#1063) -- is reopened the way one is opened
+(#1062): an empty tab (`Workspace.open_empty_graph_tab`), then a channel drop
+of its saved channels with their recipes, Tab cache files, places, pens and
+the tacho the user dropped onto one, then a read of its saved result sets
+(`Workspace.fill_new_tab`). A channel that cannot be brought back is left out
+with a line in the log; a tab left with nothing is not opened.
 
 One fact about a dock lives here instead of as an attribute written onto the
 widget, the *restored spec*: the whole saved `TabSpec` the tab was rebuilt from,
-kept while the tab stays a placeholder so its overlays and result sets survive a
-Save. A Dead link and a failed compute are the dock's own: its Tab label is
-built from them.
+kept while the tab is still landing -- so a Save made meanwhile writes what
+has not landed yet too.
 
-The names of the Tab cache files a tab's curves save are not kept here: `capture` takes them
-from the workspace's `tab_cache.TabCacheFiles`, and `restore` fills it with
-the names the saved traces carry.
+The names of the Tab cache files a tab's channels save are not kept here:
+`capture` takes them from the workspace's `tab_cache.TabCacheFiles`; a channel
+brings its name back with its drop.
 """
 
 import weakref
 from typing import Any, Dict, List, Optional
 
-from core.jobs import job_step
 from gui.workspace.graph_dock import GraphDock
 from gui.workspace.spectrogram_dock import SpectrogramDock
-from io_modules.measurement_files import canonical_path
-from core.channel_drop import RECIPE_KEY, TAB_CACHE_KEY, build_drop_descriptor
-from orchestration.live_compute import ComputeOrigin
-from orchestration.open_tabs import (
-    build_base_trace_spec, build_overlay_trace_specs, build_tab_spec,
-)
-from orchestration.tab_cache import TabCacheCurve
-from session.data_pool import DeadLink
-from session.open_tabs import TabSpec, TraceSpec, build_restore_plan
-from session.project import channel_label_for
+from orchestration.open_tabs import build_channel_drop_descriptor, build_channel_trace_specs, build_tab_spec
+from session.open_tabs import RestoreTab, TabSpec, TraceSpec, build_restore_plan
+from view_models.tab_label import build_tab_source
+
+
+# Held in the Filter panel's store for the whole synchronous reopen loop: a
+# tab's first focus draws a round before its id is known to hold.
+_REOPENING = "__reopening__"
+
 
 class OpenTabs:
     def __init__(self, workspace):
@@ -48,58 +48,38 @@ class OpenTabs:
     def restored_spec(self, dock) -> Optional[TabSpec]:
         return self._restored_specs.get(dock)
 
-    def mark_restored(self, dock, spec: TabSpec) -> None:
-        self._restored_specs[dock] = spec
-        self._ws.tab_cache_files.restore_tab(dock.dock_id, spec.traces)
+    def forget_restored(self, dock) -> bool:
+        """A reopened tab has landed everything it was given back, or closed:
+        from now on a Save writes what it holds, and the Filter panel's rounds
+        for it decide again. True when `dock` was still landing."""
+        if self._restored_specs.pop(dock, None) is None:
+            return False
+        store = self._filter_store()
+        if store is not None:
+            store.release_landed(dock.dock_id)
+        return True
+
+    def _filter_store(self):
+        panel = self._ws.filter_panel
+        return panel.selection_store if panel is not None else None
 
     # ---- capture ---------------------------------------------------------
-    def _base_trace_spec(self, dock) -> Optional[TraceSpec]:
-        """The live recipe for `dock`'s base curve, None while it has no run yet.
-        A graph opened with several channels at once has no run of its own and
-        is named by its base curve instead."""
-        if dock.run_index is None or dock.channel_meta is None:
-            if isinstance(dock, GraphDock):
-                return build_base_trace_spec(dock.curves, self._ws.app_context.pool.loaded_runs)
-            return None
-        compute_spec = None
-        model = dock.curves.model if isinstance(dock, GraphDock) else None
-        if model is not None:
-            base_trace = next((t for t in model.traces if t.is_base), None)
-            if base_trace is not None:
-                compute_spec = base_trace.compute_spec
-        elif isinstance(dock, SpectrogramDock) and dock.spectrogram.model is not None:
-            compute_spec = dock.spectrogram.model.compute_spec
-        return TraceSpec(
-            source_id=canonical_path(dock.run_index.file_path),
-            channel_name=channel_label_for(dock.run_index, dock.channel_meta),
-            compute_spec=compute_spec,
-            is_base=True,
-            tab_cache_file=self._ws.tab_cache_files.name(TabCacheCurve(dock.dock_id)),
-        )
-
-    def _overlay_trace_specs(self, dock) -> List[TraceSpec]:
-        """
-        Every non-base curve on `dock` as a `TraceSpec`, the identity its base
-        curve is saved under (#291). A `SpectrogramDock` has no `GraphCurves`
-        (one `ImageItem`, no overlay concept) -- it saves none.
-        """
-        if not isinstance(dock, GraphDock):
-            return []
-        return build_overlay_trace_specs(dock.curves, self._ws.app_context.pool.loaded_runs,
+    def _traces(self, dock) -> List[TraceSpec]:
+        """The live channels of `dock` in legend order, each with its recipe,
+        Tab cache file and pens (#1062) -- a graph's curves and a spectrogram's
+        channels alike, the tacho the user dropped onto one included (#1063)."""
+        holder = dock.curves if isinstance(dock, GraphDock) else dock.spectrogram
+        context = self._ws.app_context
+        return build_channel_trace_specs(holder, context.pool.loaded_runs,
+                                         context.project_session.source_location,
                                          self._ws.tab_cache_files.dropped_channel_names(dock.dock_id))
 
     def capture(self) -> List[Dict[str, Any]]:
         """
         The workspace's tabs -> one `TabSpec` dict per live analytical dock, in
-        tab order.
-
-        The startup placeholder is excluded on purpose (session persistence plan, "out of scope"). A dock loaded
-        with h5 content instead of a run+channel (ARCHITECTURE_DECISIONS
-        §1.30) is not excluded by identity any more -- it simply has no base
-        trace to recover here yet (_base_trace_spec returns None without a
-        run_index/channel_meta), the same way an empty dock does; today that
-        is only ever the placeholder itself (no other path opens a dock
-        without a base channel), so it never actually loses h5 content here.
+        tab order. The startup placeholder is excluded on purpose (session
+        persistence plan, "out of scope"); so is a tab that holds no channel
+        and no result set.
         """
         ws = self._ws
         placeholder = ws.placeholder_graph
@@ -111,24 +91,20 @@ class OpenTabs:
                 continue
             if not isinstance(dock, (GraphDock, SpectrogramDock)):
                 continue
-            # Until a restored graph's base curve lands, its saved overlays and
-            # result sets are not on the dock (#384).
-            awaiting_base = (
-                isinstance(dock, GraphDock)
-                and not (dock.curves.model is not None and any(t.is_base for t in dock.curves.model.traces))
-            )
+            is_graph = isinstance(dock, GraphDock)
+            restored = self.restored_spec(dock)
             spec = build_tab_spec(
                 analysis_kind=dock.analysis_kind,
                 dock_id=dock.dock_id,
-                base=self._base_trace_spec(dock),
-                dead_link=dock.dead_link,
-                restored=self.restored_spec(dock),
-                awaiting_base=awaiting_base,
-                overlays=self._overlay_trace_specs(dock),
+                traces=self._traces(dock),
+                restored=restored,
+                # Until a reopened tab has landed, its saved channels and
+                # result sets are not all on the dock (#384).
+                awaiting=restored is not None,
                 # A set whose read is still queued is saved too -- a Refresh
                 # puts every loaded set back in that state for a moment (#427).
                 loaded_result_set_ids=(
-                    sorted(dock.curves.loaded_or_pending_result_set_ids) if isinstance(dock, GraphDock) else []
+                    sorted(dock.curves.loaded_or_pending_result_set_ids) if is_graph else []
                 ),
                 filter_selections=(
                     panel.selection_store.export_local_selections_for_dock(dock.dock_id)
@@ -136,7 +112,8 @@ class OpenTabs:
                 ),
                 evaluation_config=dock.evaluation_config,
                 custom_label=dock.custom_tab_label,
-                legend_config=dock.curves.legend_config if isinstance(dock, GraphDock) else None,
+                legend_config=dock.curves.legend_config if is_graph else None,
+                auto_refresh_quiet=dock.auto_refresh_quiet,
             )
             if spec is not None:
                 specs.append(spec.to_dict())
@@ -145,23 +122,19 @@ class OpenTabs:
     # ---- restore ---------------------------------------------------------
     def restore(self) -> None:
         """
-        Rebuilds every dock the project's `open_tabs` (S5) recorded, split
-        the same way a fresh open already is (`build_shell` / `base_curve_compute.start`,
-        S4): every shell goes up first, synchronously, so the tab strip is
-        complete the moment the project opens; the background reads + DSP that
-        then fill each one in are paced through QtJobRunner rather than firing
-        all N at once -- a project reopened with eight tabs would otherwise
-        start eight disk reads in the same instant (PLAN.md §6 risk).
+        Rebuilds every dock the project's `open_tabs` (S5) recorded. Every tab
+        goes up first, synchronously, so the tab strip is complete the moment
+        the project opens.
 
-        The job's steps do no real work themselves -- no disk, no DSP; both
-        happen inside `base_curve_compute.start`, which touches Qt (dock titles,
-        `dock_tasks`) and so must run on the GUI thread, exactly where
-        QtJobRunner's `on_step` callback lands. The steps exist only so
-        QtJobRunner's own queue paces *when* each `start` call
-        happens, and so the restore shows up as one cancellable entry in the
-        Jobs dock instead of an instantaneous, unwatchable burst -- letting the
-        user close a tab that is still mid-restore the same way they could
-        cancel any other multi-file background job.
+        A tab is opened the way a new one is (#1062), a spectrogram too
+        (#1063): its saved channels are dropped on it at once -- a drop's work
+        already runs on the bounded interactive lane, so eight reopened tabs
+        do not read eight files in the same instant -- and its result sets are
+        read once they have settled. Each channel lands at its saved place with
+        its saved pens, whatever order the computes land in, and is computed
+        with its saved recipe -- a spectrogram's against the tacho the user
+        dropped onto it, when one was saved --, or shown from its Tab cache
+        file; none of it marks the project changed.
 
         Call once, right after the pool is populated -- `session.data_pool` needs `app_context.pool.loaded_runs` filled in, which
         `restore_pool_from_project` already does synchronously from the
@@ -175,68 +148,49 @@ class OpenTabs:
         if not raw_specs:
             return
 
-        restore_plan = build_restore_plan(raw_specs, ws.app_context.pool.loaded_runs)
+        restore_plan = build_restore_plan(raw_specs, ws.app_context.pool.loaded_runs,
+                                          ws.app_context.project_session.source_location)
         for notice in restore_plan.notices:
             if hasattr(ws.app_context, "log"):
                 ws.app_context.log(f"WARNING: {notice}")
+        store = self._filter_store()
+        if store is not None:
+            store.hold_while_landing(_REOPENING)
+        try:
+            for restored_tab in restore_plan.tabs:
+                self._reopen_tab(restored_tab)
+        finally:
+            if store is not None:
+                store.release_landed(_REOPENING)
 
-        panel = ws.filter_panel
-        docks = []
-        for restored_tab in restore_plan.tabs:
-            spec = restored_tab.spec
-            resolved = restored_tab.resolved
-            dock = ws.build_shell(
-                spec.analysis_kind, resolved,
-                evaluation_config=restored_tab.evaluation_config,
-                dock_id=spec.dock_id,
-                custom_tab_label=spec.custom_label,
-                legend_config=spec.legend_config,
-            )
-            # What `capture` writes back, whole, for as long as this tab stays
-            # a "Missing" placeholder -- resolved dead here or turned into one
-            # by a failed read (`BaseCurveCompute.fail`) -- so its overlays
-            # and result sets survive a Save along with it.
-            self.mark_restored(dock, spec)
-            if spec.filter_selections and panel is not None:
-                # build_shell already applied the active filter once, against
-                # this dock's still-empty (profile, dock) selection -- reapply
-                # now that its saved Local content has actually landed, or a
-                # restored graph would silently ignore its own saved filter
-                # until the user switched tabs away and back (T5).
-                panel.selection_store.import_local_selections_for_dock(
-                    dock.dock_id, spec.filter_selections)
-                if ws.filter_routing is not None:
-                    ws.filter_routing.apply_active_filter_to_dock(dock)
-            if not isinstance(resolved, DeadLink):
-                # Re-dropped / reloaded once the base curve lands
-                # (`_restore_pending_overlays`, the same consumer a Refresh
-                # feeds), each overlay from the channel the pool resolved it
-                # to now. A SpectrogramDock saves neither (S7).
-                if isinstance(dock, GraphDock) and (restored_tab.overlays or spec.loaded_result_set_ids):
-                    dock.curves.expect_saved_restore(
-                        overlays=[_overlay_descriptor(o) for o in restored_tab.overlays],
-                        result_set_ids=spec.loaded_result_set_ids,
-                    )
-                docks.append(dock)
-
-        if not docks:
-            return
-
-        steps = [job_step(dock.dock_id, lambda: None) for dock in docks]
-        ws.job_runner.submit(
-            f"Restoring workspace -- {len(docks)} tab(s)", steps, lane="batch",
-            on_step=lambda _payload, index: ws.base_curve_compute.start(
-                docks[index].dock_id, origin=ComputeOrigin.RESTORE),
+    def _reopen_tab(self, restored_tab: RestoreTab) -> None:
+        """An empty tab, its saved filter, then its channels and result sets."""
+        ws, spec = self._ws, restored_tab.spec
+        dock = ws.open_empty_graph_tab(
+            spec.analysis_kind,
+            [build_tab_source(c.run_index.file_name, c.channel_meta.name) for c in restored_tab.channels],
+            dock_id=spec.dock_id,
+            evaluation_config=restored_tab.evaluation_config,
+            custom_tab_label=spec.custom_label,
+            legend_config=spec.legend_config,
+            auto_refresh_quiet=spec.auto_refresh_quiet,
         )
+        # What `capture` writes for whatever has not landed yet (#384).
+        self._restored_specs[dock] = spec
+        store = self._filter_store()
+        if store is not None:
+            store.hold_while_landing(dock.dock_id)
+        self._import_filter(dock, spec)
+        ws.fill_new_tab(dock, [build_channel_drop_descriptor(c) for c in restored_tab.channels],
+                        result_set_ids=spec.loaded_result_set_ids)
 
-
-def _overlay_descriptor(overlay) -> dict:
-    """The drop descriptor a restored overlay is re-dropped with: its channel
-    and, when the project saved them, its own recipe (#726) and Tab cache
-    file (#729, ADR §1.178)."""
-    descriptor = build_drop_descriptor(overlay.run_index, overlay.channel_meta)
-    if overlay.compute_spec:
-        descriptor[RECIPE_KEY] = overlay.compute_spec
-    if overlay.tab_cache_file:
-        descriptor[TAB_CACHE_KEY] = overlay.tab_cache_file
-    return descriptor
+    def _import_filter(self, dock, spec: TabSpec) -> None:
+        """The tab's saved Local filter content, applied before anything lands
+        on it: the shell applied the active filter against a still-empty
+        (profile, dock) selection (T5)."""
+        ws, panel = self._ws, self._ws.filter_panel
+        if not spec.filter_selections or panel is None:
+            return
+        panel.selection_store.import_local_selections_for_dock(dock.dock_id, spec.filter_selections)
+        if ws.filter_routing is not None:
+            ws.filter_routing.apply_active_filter_to_dock(dock)

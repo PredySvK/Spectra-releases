@@ -9,7 +9,7 @@ the last-viewed folder).
 Owns loaded_runs, the pool's folders and the merged metadata schema, and
 keeps all three reconciled with the ProjectSession on every change (add,
 remove, remove-runs, restore). Also hosts trace resolution (DeadLink,
-ResolvedTrace, build_source_lookup, resolve_trace, resolve_traces) turning
+ResolvedTrace, build_source_lookup, resolve_trace) turning
 TraceSpecs back into live pool entries (#175). Lives in session/ because it
 orchestrates
 ProjectSession, metadata_schema, and canonical_path rather than being
@@ -25,17 +25,17 @@ the code moved 1:1 out of AppContext.
 import os
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from core.models import ChannelMetadata, MeasurementRunIndex, ReadProblems, UnreadableFile
 from core.project_model import NVHProject, SourceEntry, is_channel_layer
 from core.schema_conflict import LAYER_CONFLICT, TYPE_CONFLICT, SchemaConflict
-from io_modules.metadata_schema import NUMERIC_KINDS, infer_field_kind, parse_value, resolve_schema_field
+from core.metadata_value import parse_value
+from io_modules.metadata_schema import NUMERIC_KINDS, infer_field_kind, resolve_schema_field
 from io_modules.measurement_files import canonical_path
 from io_modules.scan_cache import ScannedDirectory
-from session.project import (
-    ProjectSession, correct_entry_channel, correct_run_channel,
-)
+from session.project import ProjectSession
+from session.source_entries import apply_source_assignment
 from io_modules.project_store import (
     PROJECT_METADATA_EXCEL_NAME,
     project_folder,
@@ -109,7 +109,7 @@ def merge_schema_baselines(baselines_by_root: Dict[str, Dict[str, Any]]) -> Dict
 
 
 def resolve_relevant_schema(baseline: Dict[str, Any],
-                            runs: List[MeasurementRunIndex]) -> Dict[str, Any]:
+                            runs: Sequence[MeasurementRunIndex]) -> Dict[str, Any]:
     """
     The baseline without the Raw metadata fields no channel in `runs` carries.
 
@@ -246,7 +246,11 @@ class Admission:
 
     @classmethod
     def in_pool(cls) -> "Admission":
-        """A Template edit's re-read: only what is in the pool already."""
+        """
+        A Template edit's re-read: what is in the pool, and the pool's members
+        the pool does not hold because their last scan could not read them --
+        never a file the project does not know or one taken out of the pool.
+        """
         return cls(AdmissionKind.IN_POOL)
 
     def named(self, admitted: Iterable[str]) -> Tuple[str, ...]:
@@ -286,6 +290,12 @@ def resolve_admitted_files(admission: Admission, in_pool: AbstractSet[str],
         # was reported as new, silently excluded, and its in_pool flipped to
         # False for good. A file the user took out stays out.
         wanted |= {path for path in read if recorded.get(path, True)}
+    elif admission.kind is AdmissionKind.IN_POOL:
+        # A template edit lets in no file the project does not know, but a
+        # member the last scan could not read (the edit before broke it) is
+        # back once it reads: without this it was read, not admitted, and its
+        # in_pool flipped to False for good -- a failed read became a removal.
+        wanted |= {path for path in read if recorded.get(path, False)}
     return frozenset(path for path in read if path in wanted)
 
 
@@ -296,13 +306,12 @@ class IntegrateResult:
 
     `is_new_folder` is decided by the pool (it holds pool_keys); the shell
     reads it to know whether to move the last-viewed folder and write the
-    startup pointer. `unit_corrections` / `metadata_synced` are counts the
+    startup pointer. `metadata_synced` is a count the
     shell logs -- the pool itself never touches the log panel.
     """
     gained: int
     is_new_folder: bool
     stored_path: str
-    unit_corrections: int
     metadata_synced: int
     # What this scan of the folder could not read, and whether that differs
     # from what its previous scan found; a quiet refresh logs it only then.
@@ -315,6 +324,10 @@ class IntegrateResult:
     # Every file path the admission let in from this scan, as the scan spelled
     # them: `entered` plus the runs re-scanned in place.
     admitted: Tuple[str, ...] = ()
+    # The files of the project that moved (Locate, a rename the index pass
+    # followed) and whose run the pool now holds: old canonical path -> that
+    # run. The open graphs re-point their curves of the old path at it.
+    moved_runs: Mapping[str, MeasurementRunIndex] = field(default_factory=dict)
 
 
 def run_from_entry(entry: SourceEntry, directory: str) -> Optional[MeasurementRunIndex]:
@@ -342,16 +355,7 @@ def run_from_entry(entry: SourceEntry, directory: str) -> Optional[MeasurementRu
     for label, facts in entry.channels.items():
         run.add_channel_metadata(label, ChannelMetadata.from_dict(facts))
 
-    for channel_label, unit in entry.unit_overrides.items():
-        correct_run_channel(run, channel_label, unit)
-        correct_entry_channel(entry, channel_label, unit)
-
-    for channel_meta in run.available_channels.values():
-        if entry.source_amplitude:
-            channel_meta.source_amplitude = entry.source_amplitude
-        if entry.import_template:
-            channel_meta.import_template = entry.import_template
-
+    apply_source_assignment(entry, run)
     return run
 
 
@@ -406,7 +410,7 @@ class ResolvedTrace:
     channel_meta: ChannelMetadata
 
 
-def build_source_lookup(loaded_runs: List[MeasurementRunIndex]) -> Dict[str, MeasurementRunIndex]:
+def build_source_lookup(loaded_runs: Sequence[MeasurementRunIndex]) -> Dict[str, MeasurementRunIndex]:
     """
     ``canonical_path(run.file_path) -> run`` for every loaded run.
 
@@ -449,13 +453,13 @@ def find_channel_by_name(run_index: MeasurementRunIndex, channel_name: str) -> O
     A channel may be named by its plain name or by its reader label. A plain
     name resolves only when unambiguous; duplicates keep their exact label.
     """
-    from selection.channel_identity import resolve_stripped_override
+    from selection.channel_identity import resolve_channel_label
 
     channels = run_index.available_channels
-    label = resolve_stripped_override(
+    label = resolve_channel_label(
         channel_name, ((key, meta.name) for key, meta in channels.items()),
     )
-    return channels.get(label)
+    return channels.get(label) if label is not None else None
 
 
 def find_dropped_channel(run_index: MeasurementRunIndex, channel_name: str,
@@ -479,16 +483,6 @@ def find_dropped_channel(run_index: MeasurementRunIndex, channel_name: str,
         return None
     channel = resolve_channel_at_index(run_index.available_channels, channel_index)
     return None if channel is None else channel[1]
-
-
-def resolve_traces(pairs: List[Tuple[str, str]],
-                   loaded_runs: List[MeasurementRunIndex]) -> List[Union[ResolvedTrace, DeadLink]]:
-    """
-    Resolve several ``(source_id, channel_name)`` pairs against ``loaded_runs``
-    in one pass -- the convenience form S4/S6 call for a whole ``TabSpec``.
-    """
-    source_lookup = build_source_lookup(loaded_runs)
-    return [resolve_trace(source_id, channel_name, source_lookup) for source_id, channel_name in pairs]
 
 
 class DataPool:
@@ -610,9 +604,10 @@ class DataPool:
         Untitled project to put it, so every data root falls back to whatever
         Metadata.xlsx sits next to its own files.
         """
-        if not self.project_session.has_file:
+        project_path = self.project_session.path
+        if project_path is None:
             return None
-        return os.path.join(project_folder(self.project_session.path), PROJECT_METADATA_EXCEL_NAME)
+        return os.path.join(project_folder(project_path), PROJECT_METADATA_EXCEL_NAME)
 
     def prepare_scan_inputs(self) -> dict:
         """
@@ -621,7 +616,7 @@ class DataPool:
         """
         session = self.project_session
         return {
-            "cache_dir": (scan_cache_folder(session.path) if session.has_file
+            "cache_dir": (scan_cache_folder(session.path) if session.path is not None
                           else untitled_scan_cache_folder()),
             "primary_excel_path": self.primary_excel_metadata_path,
             "project_path": session.path,
@@ -673,7 +668,7 @@ class DataPool:
         otherwise make every file of a Refresh look new.
         """
         if not directory_path:
-            return IntegrateResult(0, False, directory_path, 0, 0)
+            return IntegrateResult(0, False, directory_path, 0)
         runs_list, schema_master, index = scanned.runs, scanned.schema, scanned.index
 
         # A folder already in the pool keeps the spelling it was first added
@@ -712,7 +707,6 @@ class DataPool:
             if entry is not None:
                 session.set_import_template(entry.id, import_template)
         session.apply_source_assignments(runs_list)
-        corrected = session.apply_unit_overrides(runs_list)
 
         # The reverse direction: the scan just re-read each run's Level 1/2
         # metadata, and the project keeps its own copy so the Compare/Filter
@@ -762,15 +756,14 @@ class DataPool:
         else:
             self._read_problems.pop(key, None)
 
-        # The folder is in the pool exactly as long as it contributes something
-        # to it. Appending unconditionally meant a folder whose measurements
-        # the user had all removed came back on the next refresh -- with no
-        # runs, but with its metadata columns, and so with filter facets that
-        # can never match anything. Kept in the spelling it arrived in, not the
-        # canonical lower-case form used for comparisons: this list is handed
-        # on to add_data_directory and shown to the user, and a folder
-        # registered twice under two spellings is two data roots for one folder.
-        if folder_runs or read_problems.unreadable:
+        # Appending unconditionally meant a folder whose measurements the user
+        # had all removed came back on the next refresh -- with no runs, but
+        # with its metadata columns, and so with filter facets that can never
+        # match anything. Kept in the spelling it arrived in, not the canonical
+        # lower-case form used for comparisons: this list is handed on to
+        # add_data_directory and shown to the user, and a folder registered
+        # twice under two spellings is two data roots for one folder.
+        if key in self._contributing_folders():
             if key not in self.pool_keys():
                 self.pool_directories.append(directory_path)
             # An empty scan (folder unmounted, files deleted) must not wipe the
@@ -786,23 +779,40 @@ class DataPool:
         # next time the project was opened. Both directions are written: a
         # scan sees every file in the folder, and the ones it did not admit
         # are as much a statement as the ones it did.
-        scanned = {canonical_path(run.file_path) for run in runs_list}
+        scanned_paths = {canonical_path(run.file_path) for run in runs_list}
         session.set_pool_membership(incoming.keys(), True)
-        session.set_pool_membership(scanned - set(incoming), False)
+        session.set_pool_membership(scanned_paths - set(incoming), False)
         self._merged_schema = None
+
+        # Taken here, with the runs in the pool, so a curve is re-pointed at
+        # the run's own spelling of its path -- the one a Refresh lands with.
+        lookup = self.source_lookup()
+        moved_runs = {old: lookup[new] for old, new in session.take_source_moves(lookup).items()}
 
         return IntegrateResult(
             gained=max(gained, 0),
             is_new_folder=is_new_folder,
             stored_path=directory_path,
-            unit_corrections=corrected,
             metadata_synced=synced,
             read_problems=read_problems,
             read_problems_changed=read_problems_changed,
             entered=tuple(run.file_path for path, run in incoming.items()
                           if path not in already_here),
             admitted=tuple(run.file_path for run in incoming.values()),
+            moved_runs=moved_runs,
         )
+
+    def _contributing_folders(self) -> set:
+        """
+        The canonical keys of the folders that contribute to the pool: those
+        holding a run the pool has or an Unreadable file. A folder is in the
+        pool exactly as long as it is one of these; a scan and the
+        removal of measurements both ask here, so the two cannot drift apart.
+        An Unreadable file counts because it keeps its Pool membership: drop
+        its folder and the next open of the project brings the folder back.
+        """
+        folders = {canonical_path(os.path.dirname(run.file_path)) for run in self.loaded_runs}
+        return folders | {key for key, problems in self._read_problems.items() if problems.unreadable}
 
     def _forget_pool_directory(self, key: str) -> None:
         """
@@ -835,7 +845,7 @@ class DataPool:
         Drops a folder's measurements from the pool.
 
         The folder stays registered with the project: its sources carry the
-        user's metadata, unit corrections and test-setup assignments, and every
+        user's metadata and test-setup assignments, and every
         result set already computed refers to them by id. Removing the entries
         would orphan all of that to save a few kilobytes of JSON. What goes is
         the in-memory working set and the folder's columns from the merged
@@ -865,7 +875,8 @@ class DataPool:
 
         A folder left with nothing in it goes too, along with its columns: a
         schema still offering fields from a folder the user has emptied would
-        put facets in the filter panel that can never match anything.
+        put facets in the filter panel that can never match anything. A folder
+        still holding an Unreadable file stays (_contributing_folders).
         """
         targets = {canonical_path(path) for path in file_paths}
         if not targets:
@@ -876,7 +887,7 @@ class DataPool:
                         if canonical_path(run.file_path) not in targets])
         self.project_session.set_pool_membership(targets, False)
 
-        still_used = {canonical_path(os.path.dirname(run.file_path)) for run in self.loaded_runs}
+        still_used = self._contributing_folders()
         for key in list(self.pool_keys()):
             if key in still_used:
                 continue
@@ -908,8 +919,8 @@ class DataPool:
 
         self.clear_pool()
         session = self.project_session
-        # load_project_file leaves the path <-> entry snapshot empty; until the
-        # first scan lands, unit corrections and pool-membership edits need it.
+        # install_project_file leaves the path <-> entry snapshot empty; until the
+        # first scan lands, pool-membership edits need it.
         session.refresh_source_location(read_root_directories(session.path, session.project.data_roots))
         restored = []
         for directory, runs in runs_by_directory(session.project, session.path).items():
@@ -918,7 +929,6 @@ class DataPool:
             restored.extend(runs)
 
         self._set_runs(restored)
-        session.apply_unit_overrides(self.loaded_runs)
         self._merged_schema = None
         return list(self.pool_directories)
 

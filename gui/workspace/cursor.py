@@ -224,7 +224,7 @@ class CursorMixin:
         if mouse_px is not None and not button_pressed and (cursor_enabled or highlight_enabled):
             transforms = self._cursor_transforms()
         return self._cursor_state.hover_graph(
-            self.visible_traces(),
+            self.shown_traces(),
             transforms,
             mouse_px,
             radius_px=CURSOR_RADIUS_PX,
@@ -248,7 +248,7 @@ class CursorMixin:
         if model is None:
             return self._cursor_state.hide()
         return self._cursor_state.refresh_graph(
-            self.visible_traces(),
+            self.shown_traces(),
             x_display=self._x_axis.scale,
             cursor_enabled=self._cursor_enabled(),
             config=self._cursor_config(),

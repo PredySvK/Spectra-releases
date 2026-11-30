@@ -24,7 +24,7 @@ The same split UFF dataset 58 makes with func_type + ordinate_data_type +
 abscissa_spacing as three independent codes rather than 27 record types.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 
@@ -197,7 +197,7 @@ def validate(block: Any) -> None:
             f"got {len(block.axes)}."
         )
 
-    for position, (axis, allowed) in enumerate(zip(block.axes, spec.axis_quantities)):
+    for position, (axis, allowed) in enumerate(zip(block.axes, spec.axis_quantities, strict=True)):
         options = allowed.split(_ALTERNATIVES)
         if axis.quantity not in options:
             raise ValueError(

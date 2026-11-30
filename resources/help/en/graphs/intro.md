@@ -24,4 +24,6 @@ For controls that affect curve rendering, see [Graph Rendering](topic:settings/g
 
 For the hover readout and the selected-curve highlight, see [Cursor and Highlight](topic:tools/cursor).
 
+Click a curve's sample in the legend to hide the curve, and click it again to show it. A hidden curve is skipped by the [Cursor Box, Highlight](topic:tools/cursor) and [Track cursor](topic:tools/track_cursor) and stays in Evaluation. The next redraw of the graph — a unit, Format or Trace filter change, or a Refresh — shows it again, and a saved project does not remember it.
+
 To choose which parts name each curve in the legend, right-click the graph and choose **Legend Settings…** ([Legend Settings](topic:graphs/legend_settings)).

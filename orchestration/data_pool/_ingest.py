@@ -61,7 +61,7 @@ from orchestration.data_pool._source_amplitude import (
 from orchestration.jobs import JobRunner
 from io_modules.scan_cache import ScannedDirectory, read_pool_folder
 from session.data_pool import Admission, IntegrateResult
-from session.project import apply_setup_label
+from session.source_entries import apply_setup_label
 from session.source_location import build_source_location
 
 INGEST_SLOT_KEY = "pool_ingest"
@@ -495,7 +495,7 @@ class PoolIngestUseCase:
         if not outcome.completed:
             return None
         if outcome.offer_to_library is not None and askers.save_to_library is not None:
-            askers.save_to_library(outcome.offer_to_library)
+            askers.save_to_library(outcome.offer_to_library, tuple(self._session.resolve_import_templates()))
         if not outcome.report_misfits:
             return None
         return plan_misfit_fix(self._session, outcome.misfits, askers)

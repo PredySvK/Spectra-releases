@@ -114,7 +114,6 @@ class AppTokens:
 class GraphTokens:
     """Plot-area colours for one `GraphLook`."""
     background: str
-    base_curve: str
     axis: str  # axes, their labels and the legend text: pyqtgraph's own default foreground
     cursor_box_line: str
     cursor_box_fill: Tuple[int, int, int, int]
@@ -233,7 +232,6 @@ _LIGHT_APP = AppTokens(
 
 _DARK_GRAPH = GraphTokens(
     background="#000000",
-    base_curve="#ffcc00",
     axis="#969696",
     cursor_box_line="#e8edf2",
     cursor_box_fill=(18, 24, 31, 230),
@@ -248,7 +246,6 @@ _DARK_GRAPH = GraphTokens(
 
 _LIGHT_GRAPH = GraphTokens(
     background="#ffffff",
-    base_curve="#806600",
     axis="#505050",
     cursor_box_line="#202830",
     cursor_box_fill=(245, 248, 252, 230),

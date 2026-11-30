@@ -67,6 +67,7 @@ class JobRunner(Protocol):
                cancel_token_keyword: Optional[str] = None,
                progress_keyword: Optional[str] = None,
                step_sizes: Optional[List[int]] = None,
+               delay_ms: int = 0,
                on_step: Optional[Callable[[object, int], None]] = None,
                on_error: Optional[Callable[[str, int], None]] = None,
                on_done: Optional[Callable[[JobRecord], None]] = None) -> int:
@@ -78,6 +79,12 @@ class JobRunner(Protocol):
         the GUI: an ingest wants one folder at a time and no status-bar noise,
         a batch wants the batch lane. An implementation without threads may
         ignore all three without changing the result.
+
+        `delay_ms` holds the job back that long before its first step starts,
+        so a burst of submissions onto one `slot_key` (a user typing) runs only
+        the last one: a newer job on the slot supersedes the waiting one and
+        the pause starts again. It changes when the result lands, never what
+        it is, so an implementation without threads may ignore it too.
 
         `step_sizes` makes the job count units instead of steps: step `i` is
         worth `step_sizes[i]` (its channels), and its `progress_fn(done, total)`
@@ -119,8 +126,9 @@ class SynchronousJobRunner:
                max_parallel: Optional[int] = None, quiet: bool = False,
                cancel_token_keyword: Optional[str] = None,
                progress_keyword: Optional[str] = None,
-               step_sizes: Optional[List[int]] = None,
+               step_sizes: Optional[List[int]] = None, delay_ms: int = 0,
                on_step=None, on_error=None, on_done=None) -> int:
+        # `delay_ms` is ignored: the job runs now, as if the pause had passed.
         if slot_key is not None:
             self.cancel_slot(slot_key)
 

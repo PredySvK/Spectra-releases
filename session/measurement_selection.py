@@ -11,12 +11,14 @@ for a new Selection, the stored rule's checkmarks for an Edit. The editor then
 draws once. An Edit also widens the editor's column card by every column the
 rule restricts, so no part of the rule is invisible, and keeps the rule it
 opened, so a column whose checkmarks are left unchanged keeps its saved
-restriction (#700). Nothing in the project changes here: storing the card and
+restriction (#700) -- also on a column it cannot offer because the field's
+Active Status is off (#1089). Nothing in the project changes here: storing the card and
 the accepted Selection is the caller's business.
 """
+from dataclasses import replace
 from typing import Iterable, Mapping, Optional
 
-from core.filter_card_config import BUILTIN_COLUMN_KEYS, FilterCardConfig, add_column
+from core.filter_card_config import BUILTIN_COLUMN_KEYS, COLUMN_CHANNEL, FilterCardConfig, add_column
 from core.measurement_selection import MeasurementSelection
 from core.project_model import FilterSelection
 from selection.measurement_selection import (
@@ -61,7 +63,7 @@ class MeasurementSelectionDraft:
         self.store = FilterSelectionStore()
         self.store.set_scope(SELECTION_CARD_ID, "global")
         self.card: FilterCardConfig = card
-        self.facets: Optional[ResolvedFacets] = None
+        self.facets: ResolvedFacets  # set by set_card below
         self.set_card(_with_rule_columns(card, self._original_column_values, schema)
                       if selection else card)
         if selection is not None:
@@ -96,10 +98,21 @@ class MeasurementSelectionDraft:
         return resolve_selection_cardinalities(counts, self.pool_sources)
 
     def resolve_selection(self) -> MeasurementSelection:
-        """The rule the current checkmarks describe, under the draft's name."""
-        return build_selection_from_checks(
+        """The rule the current checkmarks describe, under the draft's name.
+
+        A restriction on a column the card holds but the editor does not offer
+        -- its field's Active Status is off -- is carried over unchanged: the
+        user could not see it, so could not have changed it (#1089). A column
+        removed in Configure is off the card and drops its restriction."""
+        selection = build_selection_from_checks(
             self.name.strip(), self.checks, self.facets,
             original_column_values=self._original_column_values)
+        offered = {*self.facets.metadata, *self.facets.identity, COLUMN_CHANNEL}
+        hidden = {key: values for key, values in self._original_column_values.items()
+                  if key not in offered and self.card.has_column(key)}
+        if not hidden:
+            return selection
+        return replace(selection, column_values={**hidden, **selection.column_values})
 
     def problem(self, resolution: Optional[SelectionResolution]) -> str:
         """Why OK is refused, or "" -- `resolution` is the last count, None while counting."""

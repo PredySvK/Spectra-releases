@@ -22,6 +22,7 @@ from typing import Iterable, Optional
 import numpy as np
 from PySide6.QtWidgets import QWidget
 
+from orchestration.dock_tasks import DockTasks
 from view_models.plot import build_compute_spec
 from orchestration.result_sets import plan_result_set_load, run_result_set_load
 
@@ -52,7 +53,6 @@ def _append_curve_to_dock(dock, curve: dict) -> None:
         compute_spec=compute_spec,
         x_quantity=x_quantity,
         result_set_id=result_set_id,
-        title=curve.get("label", ""),
     )
 
 
@@ -61,10 +61,12 @@ class ResultContentHandler:
     Coordinates loading result sets into docks.
     """
 
-    def __init__(self, app_context, find_dock, job_runner, parent_widget: Optional[QWidget] = None):
+    def __init__(self, app_context, find_dock, dock_tasks: DockTasks,
+                 parent_widget: Optional[QWidget] = None):
         self.app_context = app_context
         self.find_dock = find_dock
-        self.job_runner = job_runner
+        # The workspace's: a dock's result-set read is one of its tasks (#1057).
+        self.dock_tasks = dock_tasks
         self.parent_widget = parent_widget
 
     def load_into_dock(self, dock, ref_ids: Iterable[str]) -> None:
@@ -118,7 +120,7 @@ class ResultContentHandler:
             return live.curves if live is not None else None
 
         run_result_set_load(
-            plan, session, self.job_runner, dock_id=dock_id,
+            plan, session, self.dock_tasks, dock_id=dock_id,
             find_curves=_find_curves,
             # The run draws only after _find_curves found this dock open.
             draw_curve=lambda curve: _append_curve_to_dock(dock, curve),
@@ -132,12 +134,12 @@ def unload_result_sets_from_dock(dock, ref_ids: Iterable[str]) -> None:
     path h5 content leaves a dock by, the mirror of ResultContentHandler.load_into_dock.
 
     Drops the traces whose result_set_id is in `ref_ids` off GraphCurves
-    (GraphCurves.unload_result_sets), which recomputes _overlay_curve_count,
+    (GraphCurves.unload_result_sets), which recomputes the pen slots,
     the plotted descriptors and the Local mask from scratch. If nothing is
     left, the canvas is emptied outright (dock.clear_plot()) rather than
     rendered half-drawn -- GraphCurves itself has no notion of "clear the
     canvas", only of holding curves or not. A curve with no result_set_id --
-    a dropped channel, a live compute, a base curve off a measurement -- is
+    a dropped channel, a live compute, a curve off a measurement -- is
     never touched. Pens are not reassigned: a pen is fixed when its curve is
     built and removing other curves does not recolour what stays
    .

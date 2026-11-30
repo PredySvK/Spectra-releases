@@ -34,11 +34,12 @@ class AnalysisKind:
     that is only read (time) has neither. `cache_hit_settings` is what a
     cache hit's log line says matched. `tacho_missing_message` is the refusal,
     with a `{file_name}` slot, of a kind that cannot go without a tacho (empty:
-    it can); `tacho_only_in_rpm_mode` limits that to rpm tracking.
+    it can); a lane tracked against time needs none. `follows_first_curve`
+    says a new channel dropped on a tab of the kind takes the settings of the
+    graph's first curve while "new curve takes the trace's settings" is on.
     """
     name: str
     display_name: str
-    title_prefix: str
     block_kind: str
     icon: str = ""
     max_channels: Optional[int] = None
@@ -46,7 +47,7 @@ class AnalysisKind:
     refresh_title: str = ""
     cache_hit_settings: str = "FFT settings"
     tacho_missing_message: str = ""
-    tacho_only_in_rpm_mode: bool = False
+    follows_first_curve: bool = False
 
     @property
     def display_only_params(self) -> Tuple[str, ...]:
@@ -56,34 +57,37 @@ class AnalysisKind:
 
 ANALYSIS_KINDS: Tuple[AnalysisKind, ...] = (
     AnalysisKind(
-        name=ANALYSIS_TIME, display_name="Time", title_prefix="",
+        name=ANALYSIS_TIME, display_name="Time",
         block_kind=KIND_TIME_RESPONSE, icon="⏱",
     ),
     AnalysisKind(
-        name=ANALYSIS_SPECTRUM, display_name="Spectrum", title_prefix="📈 1D: ",
+        name=ANALYSIS_SPECTRUM, display_name="Spectrum",
         block_kind=KIND_SPECTRUM, icon="📈",
         refresh_action="Refresh Spectrum", refresh_title="⏳ Recalculating 1D Spectrum...",
+        follows_first_curve=True,
     ),
     AnalysisKind(
-        name=ANALYSIS_SPECTROGRAM, display_name="Spectrogram", title_prefix="📦 Spec: ",
+        name=ANALYSIS_SPECTROGRAM, display_name="Spectrogram",
         block_kind=KIND_SPECTROGRAM, icon="📦", max_channels=1,
         refresh_action="Refresh Spectrogram", refresh_title="⏳ Recalculating...",
+        tacho_missing_message=(
+            "ERROR: Spectrogram tracked against RPM needs a Tacho channel in '{file_name}'. "
+            "Set the ribbon to Time mode to view this channel."),
     ),
     AnalysisKind(
-        name=ANALYSIS_ORDERS, display_name="Order tracking", title_prefix="⚡ Orders: ",
+        name=ANALYSIS_ORDERS, display_name="Order tracking",
         block_kind=KIND_ORDER_CUT, icon="⚡",
         refresh_action="Extract Order Cuts", refresh_title="⏳ Reading channel...",
         tacho_missing_message="ERROR: Order Tracking strictly requires a Tacho channel in '{file_name}'.",
     ),
     AnalysisKind(
-        name=ANALYSIS_OVERALL_LEVEL, display_name="Overall Level", title_prefix="📶 Overall Level: ",
+        name=ANALYSIS_OVERALL_LEVEL, display_name="Overall Level",
         block_kind=KIND_OVERALL_LEVEL, icon="📶",
         refresh_action="Refresh Overall Level", refresh_title="⏳ Reading channel...",
         cache_hit_settings="settings",
         tacho_missing_message=(
             "ERROR: Overall Level tracked against RPM needs a Tacho channel in '{file_name}'. "
             "Switch Tracking Mode to 'Free Run (Time)' to view this channel."),
-        tacho_only_in_rpm_mode=True,
     ),
 )
 

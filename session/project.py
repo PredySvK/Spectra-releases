@@ -23,15 +23,13 @@ in English.
 
 import logging
 import os
-from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Container, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from core.axis_projections import X_AXIS_NATIVE, X_AXIS_UNITS
 from core.measurement_selection import MeasurementSelection
 from core.models import ChannelIdentity
-from core.project_model import DataRoot, NVHProject, SourceEntry, is_channel_layer
-from core.source_amplitude import VALID_SOURCE_AMPLITUDES
+from core.project_model import DataRoot, NVHProject
 from core.workflow_graph import Workflow
 from selection.measurement_selection import WHOLE_POOL_SELECTION_NAME
 from io_modules.project_store import (
@@ -40,10 +38,8 @@ from io_modules.project_store import (
     index_root_listing,
     load_project,
     reanchor_roots,
-    read_root_directories,
     reconcile_root,
     resolve_root,
-    resolve_root_in,
     save_project,
     tab_cache_folder,
 )
@@ -53,11 +49,10 @@ from io_modules.import_template import (
 )
 from io_modules.tab_cache import remove_unreferenced_tab_cache_files
 from .tab_cache import build_referenced_tab_cache_names
-from core.units import determine_channel_type
-from io_modules.measurement_files import canonical_path, file_exists, file_stamp
 from session.project_folder import ProjectFolderMixin, ProjectFolderCopy
 from session.result_sets import ResultSetsMixin
-from session.source_location import SourceLocation, build_source_location
+from session.source_entries import SourceEntriesMixin
+from session.source_location import SourceLocation, build_source_location, resolve_moved_entries
 
 UNTITLED_NAME = "Untitled"
 
@@ -104,54 +99,7 @@ class _WorkflowHistory:
     cursor: int = -1
 
 
-def correct_run_channel(run, channel_label: str, unit: str) -> bool:
-    """
-    The channel a stored unit correction belongs to, by label or by name.
-
-    Corrections are keyed by whatever available_channels was keyed by when
-    the user made them, and that is not one thing: a scanned run is keyed
-    by the reader's bookkeeping label ("Set #5: Acc_X"), while a run
-    rebuilt from the project snapshot (session.data_pool) is keyed
-    by the channel's plain name. A correction made against one form was
-    silently never re-applied to the other -- it stayed in the project
-    looking saved while the unit reverted on every load. The same fallback
-    also survives a re-measured file whose dataset numbering shifted --
-    but only when the name is unique in the run; two same-named channels
-    must not both claim a correction meant for just one of them (#423).
-    """
-    from selection.channel_identity import resolve_stripped_override
-
-    channels = getattr(run, "available_channels", {})
-    target = resolve_stripped_override(
-        channel_label,
-        ((label, getattr(meta, "name", "")) for label, meta in channels.items()),
-    )
-    if target is None:
-        return False
-    meta = channels[target]
-    meta.unit = unit
-    meta.type = determine_channel_type(unit, meta.name)
-    return True
-
-
-def correct_entry_channel(entry: SourceEntry, channel_label: str, unit: str) -> bool:
-    """Same correction, applied to the entry's channel snapshot (`entry.channels`)."""
-    from selection.channel_identity import resolve_stripped_override, strip_reader_label_prefix
-
-    target = resolve_stripped_override(
-        channel_label,
-        ((key, facts.get("name", "")) for key, facts in entry.channels.items()),
-    )
-    if target is None:
-        return False
-    facts = entry.channels[target]
-    facts["unit"] = unit
-    ch_name = facts.get("name") or strip_reader_label_prefix(channel_label)
-    facts["type"] = determine_channel_type(unit, ch_name)
-    return True
-
-
-class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
+class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
     """
     Holds the open project, where it is stored, and whether it needs saving.
 
@@ -187,6 +135,9 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         self._save_warning_log: Optional[SaveWarningLog] = None
         self._workflow_history: Dict[str, _WorkflowHistory] = {}
         self._source_location = SourceLocation()
+        # The canonical path a file left -> its entry's id, until the pool
+        # holds the run of where it went (take_source_moves).
+        self._source_moves: Dict[str, str] = {}
 
     # ---- state --------------------------------------------------------
 
@@ -207,15 +158,48 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         """
         Rebuilds the snapshot from `root_directories` (read_root_directories(),
         taken off the GUI thread) and the project's current sources. Reads no disk.
+
+        Every way a file of the project gets a new path ends here -- Locate
+        (`relocate_source`) and a rename the index pass followed
+        (`add_data_directory`) -- so this is where the move is noted, for
+        `take_source_moves`.
         """
+        before = self._source_location
         self._source_location = build_source_location(
             self._project.data_roots, self._project.sources, root_directories)
+        self._source_moves.update(resolve_moved_entries(before, self._source_location))
         return self._source_location
+
+    def take_source_moves(self, landed: Container[str]) -> Dict[str, str]:
+        """
+        The files of the project that moved, old canonical path -> new
+        canonical path, of those whose new path is in `landed` (the pool's
+        canonical paths): the open graphs' curves of the old path are the
+        curves of the run at the new one (S63-1). Taken once; a move whose run
+        has not landed yet waits for the next call. A file moved twice goes
+        to where it is now, one that moved back is no move.
+        """
+        taken = {}
+        for old_path, entry_id in list(self._source_moves.items()):
+            new_path = self._source_location.path_for_entry(entry_id)
+            if new_path == old_path:
+                del self._source_moves[old_path]
+            elif new_path is not None and new_path in landed:
+                taken[old_path] = new_path
+                del self._source_moves[old_path]
+        return taken
 
     @property
     def has_file(self) -> bool:
         """Whether the project has ever been saved."""
         return self._path is not None
+
+    @property
+    def _saved_path(self) -> str:
+        """The project file's path, where only a saved project can get (a caller error otherwise)."""
+        if self._path is None:
+            raise ValueError("Project has never been saved; a path is required.")
+        return self._path
 
     @property
     def is_dirty(self) -> bool:
@@ -367,21 +351,9 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         self._path = None
         self._dirty = False
         self._source_location = SourceLocation()
+        self._source_moves = {}
         self._install_import_templates()
         return self._project
-
-    def load_project_file(self, project_path: str) -> None:
-        """
-        Loads a project's stored state without reading its data folders.
-
-        The GUI opens a project the same way, in two steps (read_project_file,
-        then install_project_file, so a failed read changes nothing), and then
-        re-indexes the folders in the background (orchestration/project_swap), which is what
-        keeps a project whose measurements sit on a slow or unmounted drive from
-        freezing the window on open. Each folder's re-index lands through
-        add_data_directory.
-        """
-        self.install_project_file(project_path, self.read_project_file(project_path))
 
     @staticmethod
     def read_project_file(project_path: str) -> NVHProject:
@@ -400,6 +372,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         self._path = os.path.abspath(project_path)
         self._dirty = False
         self._source_location = SourceLocation()
+        self._source_moves = {}
         self._install_import_templates()
         self._remove_unreferenced_tab_cache()
 
@@ -412,7 +385,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         """
         self._write()
         self._finish_write(self._remove_unreferenced_tab_cache)
-        return self._path
+        return self._saved_path
 
     def _write(self) -> None:
         """
@@ -464,7 +437,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         outside `cache/tabs/`.
         """
         remove_unreferenced_tab_cache_files(
-            tab_cache_folder(self._path),
+            tab_cache_folder(self._saved_path),
             build_referenced_tab_cache_names(self._project.open_tabs))
 
     def current_open_tabs(self) -> List[Dict]:
@@ -605,27 +578,6 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
 
     # ---- metadata -----------------------------------------------------
 
-    def set_unit_override(self, source_id: str, channel_label: str, unit: str) -> bool:
-        """
-        Corrects a channel whose file-declared unit is wrong.
-
-        The correction lives in the project so the raw measurement stays as it
-        was recorded, and so it travels with the project to whoever opens it.
-        """
-        entry = self._project.source_by_id(source_id)
-        if entry is None:
-            return False
-        entry.unit_overrides[channel_label] = unit
-
-        # Keep entry.channels in sync so background batch workers (run_from_entry)
-        # and selection resolution (_channels_for) see the corrected unit and type
-        # immediately without needing a re-scan.
-        correct_entry_channel(entry, channel_label, unit)
-
-        self.mark_work_changed()
-        return True
-
-
     def set_metadata_schema(self, schema: Dict) -> None:
         """
         Stores which metadata fields are shown and what they are called.
@@ -645,24 +597,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
     def set_channel_pairs(self, channel_pairs) -> None:
         self._channel_pairs = [tuple(pair) for pair in channel_pairs]
 
-    # ---- applying project decisions to loaded data --------------------
-
-    def set_source_amplitude(self, source_id: str, source_amplitude: str) -> bool:
-        """
-        Records what the amplitude in an Imported result file means ("rms" | "peak").
-
-        A user decision about the file, so it lives here and never in the file
-        itself. Returns True when the stored answer changed, so asking again
-        with the same answer does not mark the project dirty.
-        """
-        if source_amplitude not in VALID_SOURCE_AMPLITUDES:
-            raise ValueError(f"Unknown source amplitude {source_amplitude!r}.")
-        entry = self._project.source_by_id(source_id)
-        if entry is None or entry.source_amplitude == source_amplitude:
-            return False
-        entry.source_amplitude = source_amplitude
-        self.mark_work_changed()
-        return True
+    # ---- Import templates (the project's copies) ----------------------
 
     def resolve_import_templates(self) -> Mapping[str, ImportTemplate]:
         """The project's copies of Import templates by name, as its readers use them (a snapshot; do not edit)."""
@@ -673,7 +608,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         return resolve_installed_template(name)
 
     def _install_import_templates(self) -> None:
-        """Hands the project's copies to the readers (readers §1.233): after every change of the copies."""
+        """Hands the project's copies to the readers (import-template §1.233): after every change of the copies."""
         install_project_templates(self._project.import_templates)
 
     def adopt_import_template(self, template) -> bool:
@@ -707,168 +642,6 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
         self._install_import_templates()
         self.mark_work_changed()
         return True
-
-    def set_import_template(self, source_id: str, import_template: str) -> bool:
-        """Assigns an Import template (by name) to a source. A Work change; False if nothing changed."""
-        entry = self._project.source_by_id(source_id)
-        if entry is None or entry.import_template == import_template:
-            return False
-        entry.import_template = import_template
-        self.mark_work_changed()
-        return True
-
-    def apply_source_assignments(self, runs) -> int:
-        """
-        Lays the project's Source amplitude answers and assigned Import
-        templates over freshly loaded runs, the way apply_unit_overrides lays
-        unit corrections: the scan reports the file, the project restates what
-        the user said about it. Returns how many runs were touched.
-        """
-        touched = 0
-        for run in runs:
-            entry = self._source_location.entry_for_run(run)
-            if entry is None or not (entry.source_amplitude or entry.import_template):
-                continue
-            for channel_meta in getattr(run, "available_channels", {}).values():
-                if entry.source_amplitude:
-                    channel_meta.source_amplitude = entry.source_amplitude
-                if entry.import_template:
-                    channel_meta.import_template = entry.import_template
-            touched += 1
-        return touched
-
-    def record_unit_override(self, run, channel_label: str, unit: str) -> bool:
-        """
-        Remembers a unit correction against the measurement the channel is in.
-
-        Takes the loaded run rather than a source id because that is what the
-        explorer has in hand. Returns False when the file is not part of the
-        project, which is the case while no data folder has been registered.
-        """
-        entry = self._source_location.entry_for_run(run)
-        if entry is None:
-            return False
-        return self.set_unit_override(entry.id, channel_label, unit)
-
-    def apply_unit_overrides(self, runs) -> int:
-        """
-        Lays the project's unit corrections over freshly loaded runs.
-
-        This is what keeps the correction out of the measurement file and out
-        of the folder cache: both keep saying whatever was originally recorded,
-        and the project restates it on every load. Deleting the cache costs a
-        re-scan and nothing else.
-
-        Returns how many channels were corrected.
-        """
-        corrected = 0
-        for run in runs:
-            entry = self._source_location.entry_for_run(run)
-            if entry is None or not entry.unit_overrides:
-                continue
-
-            for channel_label, unit in entry.unit_overrides.items():
-                # A channel gone from the file keeps its correction in case it
-                # comes back rather than being quietly dropped.
-                if correct_run_channel(run, channel_label, unit):
-                    corrected += 1
-
-        return corrected
-
-    def sync_source_metadata(self, runs) -> int:
-        """
-        Writes everything a scan just discovered about each run into its
-        SourceEntry: the linked Level 2 Excel row, the file's own Level 1
-        facts (id1..id5 today, whatever a future reader adds besides), and a
-        snapshot of every channel's metadata (label, unit, sampling rate...).
-
-        Runs the opposite direction from apply_unit_overrides: the scan is the
-        source of truth here, and the project is what gets updated, so the
-        comparator's filters can see a file's metadata without its data root
-        being mounted. Only entries that actually changed are touched, so
-        re-scanning an untouched folder never marks the project dirty on its
-        own.
-        """
-        synced = 0
-        for run in runs:
-            entry = self._source_location.entry_for_run(run)
-            if entry is None:
-                continue
-
-            excel_metadata = dict(getattr(run, "metadata", None) or {})
-            file_metadata = run.file_level_facts() if hasattr(run, "file_level_facts") else {}
-
-            # Keyed by the channel's name rather than the dict's own key, so
-            # the snapshot matches what cache lookup and channel selection key
-            # off of elsewhere. Two channels sharing a name (an ASC export with
-            # two "Mic" columns) are each keyed by the run's own unique label
-            # instead: keyed by name, the second silently replaced the first
-            # (#320).
-            snapshot = [
-                (label, channel_meta.to_dict())
-                for label, channel_meta in getattr(run, "available_channels", {}).items()
-            ]
-            name_counts = Counter(facts["name"] for _, facts in snapshot)
-            channels = {
-                (label if name_counts[facts["name"]] > 1 else facts["name"]): facts
-                for label, facts in snapshot
-            }
-
-            changed = (
-                excel_metadata != entry.excel_metadata
-                or file_metadata != entry.file_metadata
-                or channels != entry.channels
-            )
-            if changed:
-                entry.excel_metadata = excel_metadata
-                entry.file_metadata = file_metadata
-                entry.channels = channels
-                synced += 1
-
-        if synced:
-            # A folder re-scan syncing derived metadata is a structural change,
-            # not a user decision -- on an Untitled project (no has_file guard
-            # in mark_work_changed()) it must not manufacture unsaved-changes state
-            # out of the very first browse.
-            self.mark_view_changed()
-        return synced
-
-    def sync_parsed_metadata(self, schema: Dict) -> int:
-        """
-        Rebuilds every source's typed `parsed_metadata` from its raw Level 1/2
-        dicts and the given (merged) schema.
-
-        Kept apart from sync_source_metadata because it needs the schema after
-        it has been merged across folders and reconciled with the user's kind
-        overrides -- which happens later, in DataPool.schema(), than the
-        per-folder scan that fills the raw dicts. Re-run whenever either the
-        raw metadata or the schema's kinds change. Returns how many entries
-        actually changed.
-
-        Never marks the project dirty: parsed_metadata is purely derived from
-        excel_metadata/file_metadata plus the schema (see its field comment in
-        core.project_model.SourceEntry) and is rebuilt identically on every
-        load, so a stale stored copy -- e.g. a schema field dropped in a later
-        app version -- would otherwise flag the project unsaved forever with
-        nothing the user could actually save away. The one caller that changes
-        the schema on purpose (ProjectDocumentHandler.open_metadata_editor)
-        already marks dirty itself via set_metadata_schema before calling this.
-        """
-        from io_modules.metadata_schema import parsed_metadata_for_row
-
-        # Channel-layer fields are per channel: typed source metadata
-        # carries only Excel- and file-layer fields.
-        file_schema = {key: config for key, config in (schema or {}).items()
-                       if not is_channel_layer(config)}
-        changed = 0
-        for entry in self._project.sources:
-            raw_by_key = {**entry.file_metadata, **entry.excel_metadata}
-            parsed = parsed_metadata_for_row(raw_by_key, file_schema)
-            if parsed != entry.parsed_metadata:
-                entry.parsed_metadata = parsed
-                changed += 1
-
-        return changed
 
     # ---- measurement selections -----------------------------
 
@@ -1014,95 +787,6 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
             self.mark_work_changed()
         return removed
 
-    def relocate_source(self, source_id: str, new_absolute_path: str) -> bool:
-        """
-        Points an entry at a file that has moved, keeping everything attached to it.
-
-        A project carries relative and absolute paths so it survives being
-        copied between machines, but neither helps when the data itself was
-        moved or renamed on the far side. Rebuilding the entry from scratch
-        would be easy and wrong: its id is what every computed result set
-        refers to, and its metadata, unit corrections and test setup exist
-        nowhere else. So the entry stays and only its location changes.
-
-        A file in a folder the project does not know yet brings a new data
-        root with it. Relocating onto a file the project already has an entry
-        for is refused -- two entries for one measurement would give it two
-        sets of metadata and two histories.
-        """
-        entry = self._project.source_by_id(source_id)
-        if entry is None or not new_absolute_path:
-            return False
-
-        absolute = os.path.abspath(new_absolute_path)
-        if not file_exists(absolute):
-            return False
-
-        root_directories = read_root_directories(self._path, self._project.data_roots)
-        existing = self._source_location.entry_for_path(absolute)
-        if existing is not None and existing.id != entry.id:
-            return False
-
-        directory = os.path.dirname(absolute)
-        root, _ = reconcile_root(
-            self._project, self._path, directory,
-            root_directories=root_directories)
-        if self._project.source_by_id(source_id) is not entry:
-            # Finding the root folded a duplicate of the target folder away,
-            # and this entry went with it into the one kept for the file.
-            self.mark_work_changed()
-            return False
-
-        stamp = file_stamp(absolute)
-        entry.root_id = root.id
-        entry.relpath = os.path.relpath(absolute, directory)
-        if stamp is not None:
-            entry.size_bytes = stamp["size"]
-            entry.mtime_ns = stamp["mtime_ns"]
-        entry.in_pool = True
-
-        self.refresh_source_location(root_directories)
-        self.mark_work_changed()
-        return True
-
-    def set_pool_membership(self, paths, in_pool: bool) -> int:
-        """
-        Records which measurements are in the Data Pool.
-
-        Takes paths rather than ids because that is what the pool deals in --
-        it holds runs read off disk, not project entries. Returns how many
-        entries actually changed, so a re-scan that admits the same files it
-        admitted last time does not mark the project dirty.
-        """
-        changed = 0
-        for path in paths:
-            entry = self._source_location.entry_for_path(path)
-            if entry is None or entry.in_pool == in_pool:
-                continue
-            entry.in_pool = in_pool
-            changed += 1
-
-        if changed:
-            self.mark_view_changed()
-        return changed
-
-    def set_setup_label(self, source_id: str, setup_label: str) -> bool:
-        """
-        Files a measurement under a test setup -- the top level of the Data Pool.
-
-        A grouping the user invents, so it is recorded here rather than derived
-        from the folder layout, and it marks the project dirty like any other
-        decision that exists nowhere else.
-        """
-        entry = self._project.source_by_id(source_id)
-        if entry is None:
-            return False
-        if entry.setup_label == setup_label:
-            return True
-        entry.setup_label = setup_label
-        self.mark_work_changed()
-        return True
-
     def cache_finder(self) -> Callable:
         """
         The result-set lookup for a worker thread: "is this
@@ -1134,45 +818,3 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin):
                                       write_index=False, channel_index=channel_index)
 
         return finder
-
-
-# ---- test setup assignment (gui/file_explorer/actions/assign_test_setup.py) --
-
-def apply_setup_label(session: ProjectSession, file_paths, label: str):
-    """Records a test setup label against each file's project entry."""
-    location = session.source_location
-
-    assigned = 0
-    unknown = 0
-    for path in file_paths:
-        entry = location.entry_for_path(path)
-        if entry is None:
-            unknown += 1
-            continue
-        if session.set_setup_label(entry.id, label):
-            assigned += 1
-
-    return assigned, unknown
-
-
-# ---- unit corrections (gui/file_explorer/actions/edit_unit.py) --------------
-
-def channel_label_for(run_index, channel_meta) -> str:
-    """
-    The key a channel is filed under in its run.
-
-    Corrections are stored against this label rather than the display name,
-    because that is what apply_unit_overrides looks the channel up by when the
-    project is reopened.
-    """
-    for label, meta in run_index.available_channels.items():
-        if meta is channel_meta:
-            return label
-    return channel_meta.name
-
-
-def apply_unit_override(session: ProjectSession, run_index, channel_meta, label: str, unit: str) -> bool:
-    """Updates the live channel and records the decision in the project."""
-    channel_meta.unit = unit
-    channel_meta.type = determine_channel_type(unit, channel_meta.name)
-    return session.record_unit_override(run_index, label, unit)

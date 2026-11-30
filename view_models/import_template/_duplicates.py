@@ -53,7 +53,7 @@ def _rms_curve(channel: TemplateChannel, data_kind: str) -> np.ndarray:
     return np.column_stack((pairs[:, 0] * resolve_x_factor(data_kind, channel.x_unit),
                             resolve_linear_values(channel) * (
                                 1.0 if data_kind == DATA_KIND_TIME_SIGNAL
-                                else resolve_rms_factor(channel.source_amplitude))))
+                                else resolve_rms_factor(channel.source_amplitude, channel.source_format))))
 
 
 def _equal_curves(first: np.ndarray, second: np.ndarray) -> bool:
@@ -113,7 +113,7 @@ def build_template_keeping(template: ImportTemplate, workbook: Workbook, groups:
     left out as whole sheets where a sheet has no channel left, else as channels.
     """
     dropped = {(copy.sheet, copy.column)
-               for group, keep in zip(groups, kept) if keep is not None
+               for group, keep in zip(groups, kept, strict=True) if keep is not None
                for index, copy in enumerate(group.copies) if index != keep}
     if not dropped:
         return template
@@ -123,7 +123,7 @@ def build_template_keeping(template: ImportTemplate, workbook: Workbook, groups:
     for channel in reading.channels:
         if (channel.sheet, channel.y_column) not in dropped:
             left_per_sheet.setdefault(channel.sheet, []).append(channel.y_column)
-    read = resolve_read_sheets(workbook.sheet_names, template)
+    read = resolve_read_sheets(workbook.file_sheet_names, template)
     sheets = tuple(sheet for sheet in read if sheet in left_per_sheet)
     skipped = tuple(sorted((sheet, column) for sheet, column in dropped if sheet in sheets))
     return dataclasses.replace(

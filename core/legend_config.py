@@ -18,9 +18,6 @@ from core.filter_card_config import COLUMN_CHANNEL, COLUMN_FILE_NAME
 
 FIELD_RESULT_NAME = "value.result_name"
 FIELD_UNIT = "value.unit"
-# The legend-only value keys; every other key is a Filter card column key.
-LEGEND_VALUE_FIELDS = frozenset((FIELD_RESULT_NAME, FIELD_UNIT))
-
 DEFAULT_LEGEND_FIELDS: Tuple[str, ...] = (COLUMN_FILE_NAME, COLUMN_CHANNEL, FIELD_RESULT_NAME, FIELD_UNIT)
 
 

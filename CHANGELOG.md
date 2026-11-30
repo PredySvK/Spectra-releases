@@ -4,6 +4,13 @@ What changed in Spectra, written for users. Rules for writing it: [docs/agents/r
 
 ## Unreleased
 
+## 0.3.1 - 2026-11-30
+
+- Simcenter Testlab `.ldsf` version 10 (TecWare ConForm) data format as input is supported.
+- Auto Refresh: a checkbox under Refresh recomputes the graph as soon as you change a parameter.
+- Fix Unit was removed.
+- Many bug fixes.
+
 ## 0.3.0 - 2026-11-10
 
 - Import Wizard for importing any data from XLSX, TXT and CSV files.

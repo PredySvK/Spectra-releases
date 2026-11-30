@@ -20,7 +20,7 @@ from io_modules.import_template import (
     Workbook, build_template_reading, resolve_cell_text, resolve_chip_source_text, resolve_header_column,
     resolve_header_unit, resolve_read_sheets, resolve_source_amplitude,
 )
-from view_models.import_template._chip_cuts import SourceCuts, apply_chip_cuts
+from view_models.import_template._chip_cuts import apply_chip_cuts
 from view_models.import_template._sample_chips import (
     ChannelTexts, SampleChips, build_chip_source, build_sample_chips, resolve_chip_sources,
 )
@@ -91,7 +91,8 @@ class SamplePreview:
     """
     Every tab, every channel and skipped sheet, the files that do not fit at
     all (path, why), the units each sample states, the amplitude heading cells
-    that say only "Amplitude", and the channel type the first channel would be
+    that say only "Amplitude", the ones that state a Source amplitude (with
+    it), and the channel type the first channel would be
     given automatically (with the unit it is read in). `chips` are the
     texts of `channels`, in the same order, split for step 3.
     """
@@ -102,6 +103,7 @@ class SamplePreview:
     misfits: Tuple[Tuple[str, str], ...] = ()
     units: Tuple[SampleUnits, ...] = ()
     bare_amplitude_headers: Tuple[str, ...] = ()
+    stated_amplitude_headers: Tuple[Tuple[str, str], ...] = ()
     automatic_channel_type: str = ""
     automatic_channel_unit: str = ""
     chips: SampleChips = SampleChips()
@@ -135,19 +137,19 @@ def _channel_texts(workbook: Workbook, sheet: str, rows, heading_row: int, templ
     return ChannelTexts(workbook.path, sheet, heading_row, column, x_column, y_column, texts)
 
 
-def build_sample_preview(samples: Sequence[Workbook], template: ImportTemplate,
-                         cuts: SourceCuts = ()) -> SamplePreview:
-    """The preview of `template` on every sample, in sample order; `cuts` are the own cuts of the chips (#1033)."""
+def build_sample_preview(samples: Sequence[Workbook], template: ImportTemplate) -> SamplePreview:
+    """The preview of `template` on every sample, in sample order; the chips are split by its own cuts (#1033)."""
     sheets: List[SampleSheet] = []
     channels: List[SampleChannel] = []
     skipped: List[SkippedSampleSheet] = []
     misfits: List[Tuple[str, str]] = []
     units: List[SampleUnits] = []
     bare: List[str] = []
+    stated: List[Tuple[str, str]] = []
     texts: List[ChannelTexts] = []
     for workbook in samples:
         reading = build_template_reading(workbook, template)
-        read_by_rule = set(resolve_read_sheets(workbook.sheet_names, template))
+        read_by_rule = set(resolve_read_sheets(workbook.file_sheet_names, template))
         skipped_by_sheet = {sheet.sheet: sheet.reason for sheet in reading.skipped_sheets}
         readings = {sheet.sheet: sheet for sheet in reading.sheets}
         if reading.misfit:
@@ -171,7 +173,10 @@ def build_sample_preview(samples: Sequence[Workbook], template: ImportTemplate,
                 if channel.x_column >= 0:
                     x_units.append(resolve_header_unit(_cell(rows, found.heading_row, channel.x_column)))
                 amplitude_units.append(resolve_header_unit(amplitude_cell))
-                if not resolve_source_amplitude(amplitude_cell, ""):
+                said = resolve_source_amplitude(amplitude_cell, "")
+                if said:
+                    stated.append((resolve_cell_text(amplitude_cell), said))
+                else:
                     bare.append(resolve_cell_text(amplitude_cell))
                 channels.append(SampleChannel(
                     workbook.path, name, channel.name, channel.x_unit, channel.unit, channel.order,
@@ -183,9 +188,11 @@ def build_sample_preview(samples: Sequence[Workbook], template: ImportTemplate,
     first = channels[0] if channels else None
     with_sheet = any(channel.sheet != os.path.splitext(os.path.basename(channel.path))[0] for channel in channels)
     rows_up = max((channel.heading_row for channel in texts), default=-1) + 1
+    cuts = tuple((source.key, own) for source in template.texts for own in source.cut_chips)
     chips = build_sample_chips(texts, apply_chip_cuts(resolve_chip_sources(rows_up, with_sheet), cuts))
     return SamplePreview(
         sheets=tuple(sheets), channels=tuple(channels), skipped_sheets=tuple(skipped), misfits=tuple(misfits),
         units=tuple(units), bare_amplitude_headers=tuple(dict.fromkeys(bare)),
+        stated_amplitude_headers=tuple(dict.fromkeys(stated)),
         automatic_channel_type=determine_channel_type(first.unit, first.name) if first is not None else "",
         automatic_channel_unit=first.unit if first is not None else "", chips=chips)

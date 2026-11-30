@@ -106,6 +106,32 @@ def integrate_band(energy_spectrum: np.ndarray, frequencies: np.ndarray, *,
     return integral
 
 
+def integrate_density_band(density: np.ndarray, frequencies: np.ndarray, *, f_start=None, f_stop=None) -> float:
+    """
+    The integral of a density (PSD) over [f_start, f_stop]: each line's value
+    times the part of its width inside the band. A line spans half the distance
+    to each neighbour (the end lines as far outwards as inwards), so lines that
+    are not evenly spaced -- an imported spectrum's -- are integrated as they
+    stand; on an even grid it is `integrate_band(..., spectrum_format="psd")`.
+
+    Only lines the band covers are read, so a NaN line outside it does not leak
+    in; one inside makes the result NaN. 0.0 for an empty band.
+    """
+    frequencies = np.asarray(frequencies, dtype=np.float64)
+    density = np.asarray(density, dtype=np.float64)
+    if len(frequencies) < 2 or len(density) == 0:
+        return 0.0
+    middles = (frequencies[1:] + frequencies[:-1]) / 2.0
+    edges = np.concatenate(([2.0 * frequencies[0] - middles[0]], middles, [2.0 * frequencies[-1] - middles[-1]]))
+    lower = -np.inf if f_start is None else float(f_start)
+    upper = np.inf if f_stop is None else float(f_stop)
+    covered = np.clip(np.minimum(upper, edges[1:]) - np.maximum(lower, edges[:-1]), 0.0, None)
+    inside = covered > 0.0
+    if not np.any(inside):
+        return 0.0
+    return float(np.sum(covered[inside] * density[inside]))
+
+
 def integrate_band_rows(energy_matrix: np.ndarray, frequencies: np.ndarray, *,
                         spectrum_format: str = "canonical", f_start=None,
                         f_stop=None) -> np.ndarray:
@@ -222,7 +248,7 @@ def integrate_band_rows_outside_moving_bands(
     # added once it is closed, so the covered fractions never double up.
     covered = np.zeros_like(energy_matrix)
     cur_lo, cur_hi = lo[0], hi[0]
-    for start, stop in zip(lo[1:], hi[1:]):
+    for start, stop in zip(lo[1:], hi[1:], strict=True):
         closed = start > cur_hi
         covered += _coverage(cur_lo, np.where(closed, cur_hi, cur_lo))
         cur_lo = np.where(closed, start, cur_lo)

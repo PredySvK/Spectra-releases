@@ -2,7 +2,7 @@
 # FILE: io_modules/atomic_write.py
 # =====================================================================
 """
-Atomic text-file writes shared by filesystem-facing io_modules.
+Atomic file writes shared by filesystem-facing io_modules.
 
 `project_store.save_project`, `_cache_index.write_cache_index` and
 `_cache_writer.write_set_manifest` each grew their own copy of the same
@@ -18,7 +18,7 @@ fail because of the filesystem lives".
 """
 import json
 import os
-from typing import Any, Callable, Optional, TextIO
+from typing import Any, BinaryIO, Callable, Optional, TextIO
 
 
 def write_text_atomic(path: str, write: Callable[[TextIO], None], *,
@@ -31,10 +31,20 @@ def write_text_atomic(path: str, write: Callable[[TextIO], None], *,
     replace removes the temporary file and leaves the previous file untouched.
     `encoding=None` uses the platform default, matching `open(path, "w")`.
     """
+    return _write_atomic(path, write, "w", encoding)
+
+
+def write_bytes_atomic(path: str, write: Callable[[BinaryIO], None]) -> str:
+    """`write_text_atomic` for a binary format, such as an xlsx workbook."""
+    return _write_atomic(path, write, "wb", None)
+
+
+def _write_atomic(path: str, write: Callable[[Any], None], mode: str,
+                  encoding: Optional[str]) -> str:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     temp_path = path + ".tmp"
     try:
-        with open(temp_path, "w", encoding=encoding) as handle:
+        with open(temp_path, mode, encoding=encoding) as handle:
             write(handle)
             handle.flush()
             os.fsync(handle.fileno())

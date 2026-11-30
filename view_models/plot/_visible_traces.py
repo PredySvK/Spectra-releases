@@ -18,7 +18,7 @@ from ._plot_model import PlotModel, Trace
 
 # =====================================================================
 # Which traces are visible -- the one decision _draw_all() and the
-# incremental overlay path (graph_dock.add_curve) share,
+# incremental added-curve path (graph_dock.add_curve) share,
 # so the same graph can't read two ways ("drawn now, gone after the next
 # render"). Pure: a PlotModel + a mask predicate + the dock's X domain in,
 # a draw list plus the reason anything is missing out. See issue #70.
@@ -39,15 +39,15 @@ class HiddenReason(enum.Enum):
     NONE = "none"
     MASK = "mask"          # the user's filter hid them
     X_DOMAIN = "x_domain"  # nothing survives the X projection
-    FORMAT = "format"      # a block has no view in the Format shown: Linear average is Linear only (§1.283)
+    FORMAT = "format"      # a block has no view in the Format shown (§1.283, §1.320)
     THIRD_AXIS = "third_axis"  # a third incompatible secondary unit, no ViewBox for it
 
 
 class AcceptOutcome(enum.Enum):
-    """What the incremental overlay path should do with one newly appended
+    """What the incremental added-curve path should do with one newly appended
     trace, per ``VisibleTraces.accepts``."""
 
-    DRAWN = "drawn"              # draw it, bump the overlay count
+    DRAWN = "drawn"              # draw it
     HIDDEN_MASK = "hidden_mask"  # mask hid it but others still show -- silently skip
     NEEDS_RENDER = "needs_render"  # fall back to a full _draw_all() so it writes the title
 
@@ -93,7 +93,7 @@ def drop_third_axis_unit(traces: List[Trace]) -> Tuple[List[Trace], int, Optiona
 @dataclass
 class VisibleTraces:
     """The outcome of the visibility decision for one full render pass, and
-    -- via ``accepts`` -- the running state the incremental overlay path
+    -- via ``accepts`` -- the running state the incremental added-curve path
     checks each new curve against without an O(N^2) full re-resolve."""
 
     draw: List[Trace] = field(default_factory=list)
@@ -101,6 +101,7 @@ class VisibleTraces:
     total: int = 0
     mask_passed: int = 0
     format_dropped: int = 0
+    format_reasons: Tuple[str, ...] = ()
     third_axis_dropped: int = 0
     established_secondary_unit: Optional[str] = None
 
@@ -109,7 +110,7 @@ class VisibleTraces:
         already drawn? Same checks as ``resolve_visible_traces``, in the same
         order (mask -> X domain -> Format -> third secondary unit). On ``DRAWN`` the
         trace is appended to ``draw`` and may claim the secondary axis, so a
-        second overlay curve sees it."""
+        curve added after it sees it."""
         if mask is not None and not mask(trace):
             return AcceptOutcome.HIDDEN_MASK if self.draw else AcceptOutcome.NEEDS_RENDER
         if not trace_fits_x_domain(trace, x_domain) or not trace_has_format_view(trace):
@@ -142,6 +143,9 @@ def resolve_visible_traces(model: PlotModel, mask: Mask, x_domain: str) -> Visib
     fitting = [t for t in passed if trace_fits_x_domain(t, x_domain)]
     shown = [t for t in fitting if trace_has_format_view(t)]
     format_dropped = len(fitting) - len(shown)
+    format_reasons = tuple(dict.fromkeys(
+        trace.block.find_missing_view_reason(trace.spectrum_format)
+        for trace in fitting if not trace_has_format_view(trace)))
     kept, dropped, established = drop_third_axis_unit(shown)
 
     if total and not kept:
@@ -164,6 +168,7 @@ def resolve_visible_traces(model: PlotModel, mask: Mask, x_domain: str) -> Visib
         total=total,
         mask_passed=mask_passed,
         format_dropped=format_dropped,
+        format_reasons=format_reasons,
         third_axis_dropped=dropped,
         established_secondary_unit=established,
     )

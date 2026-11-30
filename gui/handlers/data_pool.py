@@ -82,6 +82,7 @@ class DataPoolHandler(QObject):
         self.app_context = app_context
         self.parent_widget = parent_widget
         self.explorer_panel = None
+        self._on_moved_runs = None
         self.job_runner = job_runner
         self._missing_check = MissingMeasurementCheck(
             app_context.pool, job_runner, on_checked=self._on_missing_checked
@@ -96,6 +97,11 @@ class DataPoolHandler(QObject):
     def set_explorer_panel(self, explorer_panel) -> None:
         """Hands over the Explorer dock once the composition root has built it."""
         self.explorer_panel = explorer_panel
+
+    def set_moved_runs_listener(self, listener) -> None:
+        """Plugs in what the open graphs do when a scan landed the run of a
+        file of the project that moved (`Workspace.apply_moved_runs`)."""
+        self._on_moved_runs = listener
 
     @property
     def is_running(self) -> bool:
@@ -238,9 +244,9 @@ class DataPoolHandler(QObject):
         from gui.dialogs.import_template_dialog import show_misfit_report
         return show_misfit_report(self.parent_widget, misfits, list(fixable))
 
-    def _save_to_library(self, template) -> None:
+    def _save_to_library(self, template, taken_names) -> None:
         from gui.dialogs.import_template_dialog import ask_save_to_library
-        saved = ask_save_to_library(self.parent_widget, template)
+        saved = ask_save_to_library(self.parent_widget, template, taken_names=taken_names)
         if saved:
             self.app_context.log(f"POOL: {saved}")
 
@@ -311,6 +317,8 @@ class DataPoolHandler(QObject):
         if report.integrated is None:
             return
         self.app_context.apply_integrate_effects(report.integrated)
+        if report.integrated.moved_runs and self._on_moved_runs is not None:
+            self._on_moved_runs(report.integrated.moved_runs)
         # Redrawn per folder so a long queue shows its progress in the tree
         # itself, not only in the dialog.
         self._refresh_explorer()

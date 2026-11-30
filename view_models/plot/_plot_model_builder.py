@@ -47,16 +47,15 @@ from view_models.analysis_kinds import (
     ANALYSIS_TIME,
 )
 
-from core.theme import GraphLook, graph_tokens
 from ._block_values import build_trace_shown_as, resolve_block_values, resolve_curve_values, to_decibels
 from ._display_settings import DisplaySettings
 from ._trace_display import (
-    NO_BASE_CURVE,
-    resolve_base_curve,
-    base_trace_index,
+    NO_PRIMARY_AXIS,
+    resolve_primary_axis,
     resolve_ordinate,
     resolve_ordinate_quantity,
     build_trace_in_display_settings,
+    build_trace_in_x_domain,
 )
 from ._plot_model import (
     Pen,
@@ -66,9 +65,9 @@ from ._plot_model import (
     ViewSpec,
 )
 
-# The base pen a builder starts with; build_base_model
-# repaint it in the graph's own base_curve_color.
-_BASE_CURVE_COLOR = graph_tokens(GraphLook.DARK).base_curve
+# The pen of an empty graph's first curve: the first carousel slot, as any
+# curve takes the lowest free one (#1072).
+_FIRST_PEN = Pen(color="", width=1.0, slot=0)
 
 # result_blocks names a computed block after what it was computed from --
 # f"1D Spectrum({name})", f"Waterfall({name})", f"Order {n} [{name}]",
@@ -97,7 +96,7 @@ def _legend_channel_name(name: str, block: Optional[Any]) -> str:
     """The channel name a curve's Trace carries for its legend: with a block the
     legend names the curve itself (build_legend_text) on the identity name;
     without one the full name is all the curve has, and a display rebuild reads
-    it back off the trace -- the same as base curve, as overlay and after any
+    it back off the trace -- the same as first curve, as a later one and after any
     rebuild (#755, #757)."""
     if block is None:
         return strip_channel_name_prefix(name)
@@ -127,7 +126,7 @@ def build_compute_spec(block) -> Dict[str, Any]:
     needs the same derivation for a caller that hands over `block`
     without a `compute_spec` of its own (issue: Local Filter's Order/Analysis
     type/Parameter set facets going empty for an order-tracking curve added by
-    drag-and-drop onto a dock that already has a base curve).
+    drag-and-drop onto a dock that already holds a curve).
     """
     spec = resolve_curve_recipe(block) or {}
     order = block.provenance.params.get(PARAM_ORDER) if block.provenance else None
@@ -153,7 +152,7 @@ def traces_kept_after_unload(traces: Sequence[Trace], ref_ids) -> List[Trace]:
     """
     Which of `traces` survive removing every curve read from `ref_ids`
     (result_content.unload_result_sets_from_dock) -- a curve with no
-    `result_set_id` (a dropped channel, a live compute, a base curve off a
+    `result_set_id` (a dropped channel, a live compute, a curve off a
     measurement) is never touched. An Adopted curve stays as the user's own
     curve (no set, numbers and pen untouched, the channel still dropped), so
     unticking a set switches the set off, not the channel (§1.243).
@@ -192,8 +191,8 @@ def _curve_trace(*, x: np.ndarray, y: np.ndarray, source_label: str,
                  source_meta: Optional[Dict[str, Any]], block: Optional[Any]) -> Trace:
     """
     The identity of a curve -- file, channel, channel type, meta, block -- with
-    its raw ``x`` / ``y``, before it is shown: the one rule behind the base
-    curve and every overlay (#891), so a channel has the same legend and Local
+    its raw ``x`` / ``y``, before it is shown: the one rule behind the first
+    curve and every later one (#891), so a channel has the same legend and Local
     Filter channel wherever it lands. A ``source_label`` of a channel drop,
     "[file] channel", names the file and the channel apart.
     """
@@ -217,18 +216,15 @@ def build_time_model(
     block: Optional[Any] = None,
     db_squared: Optional[bool] = None,
 ) -> PlotModel:
-    """One base curve with no band RMS cursors -- a time record, or (with
+    """One curve with no band RMS cursors -- a time record, or (with
     ``db_squared`` set) a spectrum shown in dB."""
-    clean_name = strip_channel_name_prefix(sensor_name)
-
     trace = build_trace_in_display_settings(
         replace(_curve_trace(x=x, y=y, source_label=sensor_name, source_meta=source_meta, block=block),
-                pen=Pen(color=_BASE_CURVE_COLOR, width=1.0)),
+                pen=replace(_FIRST_PEN)),
         y, y_unit, prefs or UnitPreferences(), db_squared=db_squared,
     )
     y_label, y_unit_label = resolve_ordinate(trace)
     view = ViewSpec(
-        title=f"Sensor Record: {clean_name}",
         x_label="Time",
         x_unit="s",
         y_label=y_label,
@@ -236,7 +232,8 @@ def build_time_model(
         y_quantity=resolve_ordinate_quantity(trace),
     )
 
-    return PlotModel(traces=[trace], view=view, analysis_kind=ANALYSIS_TIME)
+    model = PlotModel(traces=[trace], view=view, analysis_kind=ANALYSIS_TIME)
+    return model
 
 
 def build_spectrum_model(block, settings: DisplaySettings = DisplaySettings()) -> PlotModel:
@@ -259,9 +256,6 @@ def build_spectrum_model(block, settings: DisplaySettings = DisplaySettings()) -
         db_squared=values.db_squared,
     )
 
-    clean_name = strip_channel_name_prefix(block.name)
-
-    model.view.title = f"Spectrum: {clean_name}"
     model.view.x_label = "Frequency"
     model.view.x_unit = axis.unit
     if len(axis.values) > 0:
@@ -309,7 +303,6 @@ def build_order_cut_model(
     )
     model.view.x_label = "Speed"
     model.view.x_unit = block.primary_axis.unit
-    model.view.title = f"Order Tracking: {block.source.file_name}"
     model.analysis_kind = ANALYSIS_ORDERS
     model.traces[0] = replace(
         build_trace_shown_as(model.traces[0], values), x_raw=x, x_quantity=x_quantity,
@@ -353,8 +346,8 @@ def _level_trace(block, settings: DisplaySettings) -> Tuple[Trace, np.ndarray, s
     """
     An Overall Level or Residual block as the graph shows it, before it is
     placed: its identity as a ``Trace`` and its linear values with RMS/Peak
-    applied -- the one preparation behind the base curve and every
-    overlay, so the same data can never get two Peak scalings or two legends.
+    applied -- the one preparation behind the first curve and every
+    later one, so the same data can never get two Peak scalings or two legends.
     The unit, axis and legend come from ``build_trace_in_display_settings``; the pen is the
     placing builder's.
     """
@@ -371,18 +364,18 @@ def _level_trace(block, settings: DisplaySettings) -> Tuple[Trace, np.ndarray, s
     return trace, values.values, values.unit
 
 
-def build_overall_level_overlay_trace(
-    model: PlotModel, *, overlay_index: int, block, settings: DisplaySettings = DisplaySettings(),
+def build_added_level_curve_trace(
+    model: PlotModel, *, pen_slot: int, block, settings: DisplaySettings = DisplaySettings(),
     result_set_id: str = "", source_meta: Optional[Dict[str, Any]] = None,
 ) -> Trace:
     """
-    One Overall Level overlay curve (issue #125), dropped from a channel --
+    One further Overall Level curve (issue #125), dropped from a channel --
     possibly from a different file -- onto an already-open Overall Level dock,
     or read off a Result Pool set (``result_set_id`` non-empty, ADR §1.62 point
-    22 / issue #128). Same legend rule as the base curve
+    22 / issue #128). Same legend rule as a first curve
     (``build_overall_level_model``) and the same primary/secondary axis split
-    every other overlay takes, so a unit that will
-    not reconcile with the base curve still lands somewhere visible instead of
+    every other further curve takes, so a unit that will
+    not reconcile with the primary axis still lands somewhere visible instead of
     being silently rescaled onto it. Amplitude RMS/Peak is a display setting,
     same sqrt(2) rule and unit convention (``core.units.format_order_unit``,
     applied only for Peak) as an order cut.
@@ -390,8 +383,8 @@ def build_overall_level_overlay_trace(
     trace, display_y, display_unit = _level_trace(block, settings)
     if result_set_id:
         trace = replace(trace, result_set_id=result_set_id, meta_ref=_set_curve_meta(trace.meta_ref, source_meta))
-    return _place_overlay(model, trace, display_y, display_unit,
-                          settings.prefs, overlay_index=overlay_index)
+    return _place_added_curve(model, trace, display_y, display_unit,
+                              settings.prefs, pen_slot=pen_slot)
 
 
 def build_overall_level_model(block, settings: DisplaySettings = DisplaySettings(),
@@ -410,13 +403,12 @@ def build_overall_level_model(block, settings: DisplaySettings = DisplaySettings
     """
     trace, display_y, display_unit = _level_trace(block, settings)
     trace = build_trace_in_display_settings(
-        replace(trace, pen=Pen(color=_BASE_CURVE_COLOR, width=1.0), result_set_id=result_set_id),
+        replace(trace, pen=replace(_FIRST_PEN), result_set_id=result_set_id),
         display_y, display_unit, settings.prefs,
     )
     axis = block.primary_axis
     y_label, y_unit = resolve_ordinate(trace)
     view = ViewSpec(
-        title=f"Overall Level: {trace.channel_name}",
         x_label="Speed" if axis.quantity == "rpm" else "Time", x_unit=axis.unit,
         y_label=y_label, y_unit=y_unit, y_quantity=resolve_ordinate_quantity(trace),
     )
@@ -426,15 +418,15 @@ def build_overall_level_model(block, settings: DisplaySettings = DisplaySettings
     return model
 
 
-def _spectrum_base(block, settings: DisplaySettings, **_curve) -> PlotModel:
+def _spectrum_first_curve(block, settings: DisplaySettings, **_curve) -> PlotModel:
     return build_spectrum_model(block, settings)
 
 
-def _overall_level_base(block, settings: DisplaySettings, **_curve) -> PlotModel:
+def _overall_level_first_curve(block, settings: DisplaySettings, **_curve) -> PlotModel:
     return build_overall_level_model(block, settings)
 
 
-def _time_base(block, settings: DisplaySettings, *, x, y, source_label, incoming_unit,
+def _time_first_curve(block, settings: DisplaySettings, *, x, y, source_label, incoming_unit,
                source_meta, compute_spec, x_quantity) -> PlotModel:
     model = build_time_model(
         x=x, y=y, sensor_name=source_label, y_unit=incoming_unit, source_meta=source_meta,
@@ -452,19 +444,19 @@ def _time_base(block, settings: DisplaySettings, *, x, y, source_label, incoming
     return model
 
 
-# Which builder an empty graph's base curve gets, by block kind -- the one
+# Which builder an empty graph's first curve gets, by block kind -- the one
 # place a kind's view (title, X axis) and analysis kind are chosen, whichever way
 # the curve reaches the graph (#891). A Residual is drawn as an order cut is
-#; no block, or any other block kind, is a time record (_time_base).
-_BASE_MODEL_BUILDERS = {
-    KIND_SPECTRUM: _spectrum_base,
+#; no block, or any other block kind, is a time record (_time_first_curve).
+_FIRST_CURVE_MODEL_BUILDERS = {
+    KIND_SPECTRUM: _spectrum_first_curve,
     KIND_ORDER_CUT: build_order_cut_model,
     KIND_ORDER_RESIDUAL: build_order_cut_model,
-    KIND_OVERALL_LEVEL: _overall_level_base,
+    KIND_OVERALL_LEVEL: _overall_level_first_curve,
 }
 
 
-def build_base_model(
+def build_first_curve_model(
     block,
     settings: DisplaySettings,
     *,
@@ -476,24 +468,20 @@ def build_base_model(
     compute_spec: Optional[Dict[str, Any]] = None,
     x_quantity: str = "",
     result_set_id: str = "",
-    title: Optional[str] = None,
-    base_curve_color: str,
 ) -> PlotModel:
     """
-    The model of an empty graph, its one base curve built by the block kind of ``block``
-    (``_BASE_MODEL_BUILDERS``). ``x`` .. ``x_quantity`` are the curve as the
+    The model of an empty graph, its first curve built by the block kind of ``block``
+    (``_FIRST_CURVE_MODEL_BUILDERS``): the curve's frame -- title, X axis, analysis
+    kind -- and the first carousel pen. ``x`` .. ``x_quantity`` are the curve as the
     caller hands it over, already filled in from ``block``; a spectrum and an
-    Overall Level are built from the block alone. ``title`` and
-    ``result_set_id``, when given, are stamped on whatever the builder made.
+    Overall Level are built from the block alone. ``result_set_id``, when given,
+    is stamped on whatever the builder made.
     """
-    build = _BASE_MODEL_BUILDERS.get(getattr(block, "kind", None), _time_base)
+    build = _FIRST_CURVE_MODEL_BUILDERS.get(getattr(block, "kind", None), _time_first_curve)
     model = build(
         block, settings, x=x, y=y, source_label=source_label, incoming_unit=incoming_unit,
         source_meta=source_meta, compute_spec=compute_spec, x_quantity=x_quantity,
     )
-    model.traces[0].pen = replace(model.traces[0].pen, color=base_curve_color)
-    if title:
-        model.view.title = title
     if result_set_id:
         model.traces[0] = replace(model.traces[0], result_set_id=result_set_id,
                                   meta_ref=_set_curve_meta(model.traces[0].meta_ref, source_meta))
@@ -511,27 +499,27 @@ def _legend_source(source_label: str, source_meta: Optional[Dict[str, Any]]) -> 
     return _file_name(source_meta), source_label
 
 
-def _place_overlay(model: PlotModel, trace: Trace, linear_y: np.ndarray, linear_unit: str,
-                   prefs: UnitPreferences, *, overlay_index: int,
-                   db_squared: Optional[bool] = None) -> Trace:
-    """``trace`` as an overlay of ``model``: on the carousel pen of
-    ``overlay_index`` (not ``len(model.traces)``, so the Nth overlay always gets
-    the Nth look regardless of how the base curve is counted), shown by
-    ``build_trace_in_display_settings`` against the model's base curve."""
-    # A model without curves has no base to place against: the curve stands alone.
-    against = (resolve_base_curve(model.traces[base_trace_index(model)], prefs)
-               if model.traces else NO_BASE_CURVE)
+def _place_added_curve(model: PlotModel, trace: Trace, linear_y: np.ndarray, linear_unit: str,
+                       prefs: UnitPreferences, *, pen_slot: int,
+                       db_squared: Optional[bool] = None) -> Trace:
+    """``trace`` as a further curve of ``model``: on the carousel pen of
+    ``pen_slot`` (not ``len(model.traces)``: the lowest slot no held curve
+    uses), its X projected onto the model's X domain (``build_trace_in_x_domain``),
+    shown by ``build_trace_in_display_settings`` against the primary axis the
+    model's first curve puts up."""
+    # A model without curves has no primary axis to place against: the curve stands alone.
+    against = resolve_primary_axis(model.traces[0], prefs) if model.traces else NO_PRIMARY_AXIS
     return build_trace_in_display_settings(
-        replace(trace, pen=Pen(color="", width=1.0, slot=overlay_index)),
+        build_trace_in_x_domain(replace(trace, pen=Pen(color="", width=1.0, slot=pen_slot)), model.x_domain),
         linear_y, linear_unit, prefs, db_squared=db_squared, against=against,
         legend_config=model.legend_config,
     )
 
 
-def build_overlay_trace(
+def build_added_curve_from_values(
     model: PlotModel,
     *,
-    overlay_index: int,
+    pen_slot: int,
     x: np.ndarray,
     y: np.ndarray,
     source_label: str,
@@ -545,22 +533,22 @@ def build_overlay_trace(
     db_squared: Optional[bool] = None,
 ) -> Trace:
     """
-    One overlay curve for ``model``, without rebuilding the rest of it -- order
-    cuts and an overlay drop both add curves one at a time in a loop.
+    One further curve for ``model``, without rebuilding the rest of it -- order
+    cuts and a channel drop both add curves one at a time in a loop.
     ``db_squared`` set shows the curve in dB (with the dB formula it names).
 
-    ``overlay_index`` (not ``len(model.traces)``) is the pen's carousel slot.
+    ``pen_slot`` (not ``len(model.traces)``) is the pen's carousel slot.
     """
     trace = replace(_curve_trace(x=x, y=y, source_label=source_label, source_meta=source_meta, block=block),
                     compute_spec=compute_spec, x_quantity=x_quantity, result_set_id=result_set_id)
-    return _place_overlay(model, trace, y, incoming_unit, prefs or UnitPreferences(),
-                          overlay_index=overlay_index, db_squared=db_squared)
+    return _place_added_curve(model, trace, y, incoming_unit, prefs or UnitPreferences(),
+                              pen_slot=pen_slot, db_squared=db_squared)
 
 
-def build_scaled_overlay_trace(
+def build_added_curve_trace(
     model: PlotModel,
     *,
-    overlay_index: int,
+    pen_slot: int,
     x: np.ndarray,
     y: np.ndarray,
     source_label: str,
@@ -573,8 +561,8 @@ def build_scaled_overlay_trace(
     settings: DisplaySettings = DisplaySettings(),
 ) -> Trace:
     """
-    One overlay curve added to an already-open dock (channel drop, order
-    overlay, Result Pool load, live compute) -- raw `x`/`y`/`incoming_unit`
+    One curve added to a graph that already holds one (channel drop, order
+    cut, Result Pool load, live compute) -- raw `x`/`y`/`incoming_unit`
     plus an optional `block`, shown in the dock's display `settings` by the
     one rule a curve of its block kind is shown by (`resolve_curve_values`).
 
@@ -584,23 +572,23 @@ def build_scaled_overlay_trace(
     mis-fire for a caller that broke it instead. A block with no
     compute_spec/x_quantity of the caller's own gets them derived here
     (`build_compute_spec`), so Local Filter's Order/Analysis type/Parameter
-    set facets gate on it like the dock's base curve instead of dropping it
+    set facets gate on it like the graph's first curve instead of dropping it
     into "(Empty)".
     """
     if block is not None and spec_for(block.kind).is_level:
         # A level curve is built from the block itself, same as the dock's
-        # own base curve (build_overall_level_model), rather than from
+        # own first curve (build_overall_level_model), rather than from
         # x/y/source_label (issue #125). Amplitude RMS/Peak applies the same way a
         # dropped/loaded order cut applies its own (§1.62 point 22, issue #128).
-        return build_overall_level_overlay_trace(
-            model, overlay_index=overlay_index, block=block, settings=settings,
+        return build_added_level_curve_trace(
+            model, pen_slot=pen_slot, block=block, settings=settings,
             result_set_id=result_set_id, source_meta=source_meta,
         )
     compute_spec, x_quantity = _derive_from_block(block, compute_spec, x_quantity)
     values = resolve_curve_values(block, settings, y, incoming_unit)
-    trace = build_overlay_trace(
+    trace = build_added_curve_from_values(
         model,
-        overlay_index=overlay_index,
+        pen_slot=pen_slot,
         x=x,
         y=values.values,
         source_label=source_label,

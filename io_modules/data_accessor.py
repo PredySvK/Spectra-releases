@@ -14,6 +14,7 @@ from core.benchmark import benchmark_step
 from core.data_block import Acquisition, NVHDataBlock, build_source_ref
 from core.models import MeasurementRunIndex, ChannelMetadata
 from core.source_amplitude import SOURCE_AMPLITUDE_RMS, resolve_rms_factor
+from core.source_format import SOURCE_FORMAT_LINEAR
 
 
 class DataAccessor:
@@ -43,12 +44,19 @@ class DataAccessor:
                 description = resolve_reader_description(run_index.file_path, channel_meta.import_template)
                 raw = open_measurement_reader(run_index.file_path, channel_meta.import_template
                                               ).read_single_channel_data(channel_meta.index)
+            # A channel indexed under an earlier version of its Import template
+            # (an edit that renumbered the channels, its rescan cancelled) would
+            # otherwise return another column under this name and unit (#1091).
+            if channel_meta.import_template and raw.name != channel_meta.name:
+                raise ValueError(
+                    f"channel '{channel_meta.name}' no longer fits the Import template "
+                    f"'{channel_meta.import_template}'; Refresh its folder")
 
             if description is not None and description.imported_result:
                 # An Imported result arrives as a finished block of its kind in
                 # the file's own amplitude; the classification, the source and
                 # the conversion to RMS are decided here -- the one place.
-                return replace(raw, values=raw.values * DataAccessor._resolve_rms_factor(description, channel_meta),
+                return replace(raw, values=raw.values * DataAccessor._resolve_rms_factor(description, channel_meta, raw),
                                value_unit=channel_meta.unit, channel_type=channel_meta.type,
                                source=build_source_ref(run_index, channel_meta))
 
@@ -66,12 +74,17 @@ class DataAccessor:
             raise IOError(f"DATA_ACCESS_FAILURE: Failed to read file structure: {str(e)}") from e
 
     @staticmethod
-    def _resolve_rms_factor(description, channel_meta: ChannelMetadata) -> float:
-        """The project's answer for this file, else the template's or the reader's default (Source amplitude)."""
+    def _resolve_rms_factor(description, channel_meta: ChannelMetadata, raw: NVHDataBlock) -> float:
+        """
+        The project's answer for this file, else the template's or the reader's
+        default (Source amplitude), squared for a block stored as Power or PSD
+        (its Source format).
+        """
         source_amplitude = (getattr(channel_meta, "source_amplitude", "")
                             or description.default_source_amplitude
                             or SOURCE_AMPLITUDE_RMS)
-        return resolve_rms_factor(source_amplitude)
+        processing = raw.processing
+        return resolve_rms_factor(source_amplitude, processing.spectrum_format if processing else SOURCE_FORMAT_LINEAR)
 
     @staticmethod
     def _build_acquisition(raw_acquisition: Acquisition, channel_meta: ChannelMetadata) -> Acquisition:

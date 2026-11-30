@@ -10,7 +10,7 @@ is `text_clicked` (an X/Y pair's header cells span both its columns). The
 tints are laid over the theme, so the text stays readable on a dark theme too.
 """
 
-from typing import Callable, Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPalette
@@ -18,12 +18,12 @@ from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QMenu, QStyle, QStyledItemDelegate, QTabBar, QTableView, QVBoxLayout, QWidget,
 )
 
-from core.import_template import SOURCE_FILE_NAME, SOURCE_FOLDER, SOURCE_HEADER, SOURCE_SHEET, ChipRef
-from view_models.import_template import (
-    CHIP_ROLE_KINDS, SampleChips, SamplePreview, SampleRoles, SampleSheet, resolve_chip_kinds, resolve_chip_marks,
-)
+from core.import_template import SOURCE_FILE_NAME, SOURCE_FOLDER, SOURCE_SHEET
+from view_models.import_template import CHIP_ROLE_KINDS, RoleSlots, RolesView, SamplePreview, SampleSheet, TextView
 
-from ._role_chips import ROLE_LABELS, RoleTextButton, paint_role_chips, resolve_shifted_marks, role_tint_over_base
+from ._role_chips import (
+    CHANGE_LABELS, ROLE_LABELS, RoleTextButton, paint_role_chips, role_tint_over_base,
+)
 
 # Readable on a light and on a dark theme.
 RED = "#e5534b"
@@ -37,7 +37,7 @@ MODE_ROLES = "roles"        # step 3: the chips with a role marked, the texts cl
 
 # The marks (start, end, role kinds) of a header cell, for the delegate.
 MARKS_ROLE = Qt.ItemDataRole.UserRole + 1
-_OUTER_TEXTS = ((SOURCE_SHEET, "Sheet"), (SOURCE_FILE_NAME, "File"), (SOURCE_FOLDER, "Folder"))
+_OUTER_LABELS = {SOURCE_SHEET: "Sheet", SOURCE_FILE_NAME: "File", SOURCE_FOLDER: "Folder"}
 # What the grid needs to know of a header cell on step 3: (channel, source key, marks, tooltip).
 RoleCell = Tuple[int, Tuple[str, int], tuple, str]
 
@@ -172,15 +172,10 @@ class _RoleChipsDelegate(QStyledItemDelegate):
         paint_role_chips(painter, option.rect, text, marks, option.font, option.palette.color(QPalette.ColorRole.Text))
 
 
-def _chips_tooltip(chips: SampleChips, roles: SampleRoles, channel: int, key: Tuple[str, int],
-                   describe: Callable[[ChipRef], str]) -> str:
+def _chips_tooltip(text: TextView) -> str:
     """Every chip of one channel's text: its roles and how it changes across the samples."""
-    lines = []
-    for found in chips.resolve_chips(channel, key).chips:
-        ref = ChipRef(key[0], key[1], found.chip, found.piece)
-        held = " + ".join(ROLE_LABELS[kind] for kind in resolve_chip_kinds(chips, roles, channel, ref)) or "no role"
-        lines.append(f"'{found.text}' → {held}  ({describe(ref)})")
-    return "\n".join(lines)
+    return "\n".join(f"'{chip.text}' → {' + '.join(ROLE_LABELS[kind] for kind in chip.kinds) or 'no role'}  "
+                     f"({CHANGE_LABELS.get(chip.change, '')})" for chip in text.chips)
 
 
 class SampleGridPane(QWidget):
@@ -201,10 +196,8 @@ class SampleGridPane(QWidget):
         self.preview: Optional[SamplePreview] = None
         self.shown: Optional[SheetKey] = None
         self.selected_columns: Tuple[int, ...] = ()
-        self.chips: Optional[SampleChips] = None
-        self.roles = SampleRoles()
-        self.selected_channel = -1
-        self.describe: Callable[[ChipRef], str] = lambda _ref: ""
+        self.role_slots: Optional[RoleSlots] = None
+        self.roles_view: Optional[RolesView] = None
         self.role_kinds: Tuple[str, ...] = CHIP_ROLE_KINDS
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -297,13 +290,10 @@ class SampleGridPane(QWidget):
             self.tabs.blockSignals(False)
             self._show(key)
 
-    def show_roles(self, chips: Optional[SampleChips], roles: SampleRoles, selected: int,
-                   describe: Callable[[ChipRef], str], kinds: Tuple[str, ...] = CHIP_ROLE_KINDS) -> None:
-        """
-        Step 3: the chips with a role marked; `selected` is the selected channel,
-        `describe(ref)` how a chip changes, `kinds` the roles step 3 offers (the legend's).
-        """
-        self.chips, self.roles, self.selected_channel, self.describe = chips, roles, selected, describe
+    def show_roles(self, slots: Optional[RoleSlots], view: Optional[RolesView]) -> None:
+        """Step 3: the chips with a role marked, as RoleSlots' `view` of the selected channel says (None: nothing)."""
+        self.role_slots, self.roles_view = slots, view
+        kinds = view.kinds if view is not None else CHIP_ROLE_KINDS
         if kinds != self.role_kinds:
             self.role_kinds = kinds
             self._show_legend()
@@ -314,10 +304,9 @@ class SampleGridPane(QWidget):
             sheet = self.preview.sheets[index]
             self.selected_columns = ()
             self._show((sheet.path, sheet.sheet))
-            if self.model.mode == MODE_ROLES and self.chips is not None:
-                first = next((number for number, channel in enumerate(self.chips.channels)
-                              if (channel.path, channel.sheet) == (sheet.path, sheet.sheet)), None)
-                if first is not None:
+            if self.model.mode == MODE_ROLES and self.roles_view is not None:
+                first = self.role_slots.resolve_sheet_texts(sheet.path, sheet.sheet).first_channel
+                if first >= 0:
                     self.channel_clicked.emit(first)
 
     def _show(self, key: Optional[SheetKey]) -> None:
@@ -349,42 +338,30 @@ class SampleGridPane(QWidget):
 
     # ---- step 3 ----------------------------------------------------------------------------
 
+    def _sheet_texts(self, sheet: Optional[SampleSheet]):
+        if sheet is None or sheet.skipped or self.roles_view is None:
+            return None
+        return self.role_slots.resolve_sheet_texts(sheet.path, sheet.sheet)
+
     def _role_cells(self, sheet: Optional[SampleSheet]) -> Tuple[Dict[Tuple[int, int], RoleCell], Dict[int, int]]:
         """The header cells of the shown sheet's channels, and which channel each data column is."""
         cells: Dict[Tuple[int, int], RoleCell] = {}
-        channel_at: Dict[int, int] = {}
-        chips = self.chips
-        if sheet is None or chips is None or sheet.skipped:
-            return cells, channel_at
-        for number, channel in enumerate(chips.channels):
-            if (channel.path, channel.sheet) != (sheet.path, sheet.sheet):
+        texts = self._sheet_texts(sheet)
+        if texts is None:
+            return cells, {}
+        for cell in texts.cells:
+            if cell.row >= len(sheet.cells) or cell.column >= len(sheet.cells[cell.row]):
                 continue
-            for column in (channel.x_column, channel.y_column):
-                if column >= 0:
-                    channel_at.setdefault(column, number)
-            for key, text in channel.texts:
-                if key[0] != SOURCE_HEADER:
-                    continue
-                row = channel.heading_row - key[1]
-                column = channel.y_column if key[1] == 0 else channel.header_column
-                if not 0 <= row < len(sheet.cells) or column >= len(sheet.cells[row]):
-                    continue
-                marks = resolve_shifted_marks(sheet.cells[row][column], text,
-                                              resolve_chip_marks(chips, self.roles, number, key))
-                cells[(row, column)] = (number, key, marks or (),
-                                        _chips_tooltip(chips, self.roles, number, key, self.describe))
-        return cells, channel_at
+            cells[(cell.row, cell.column)] = (cell.text.channel, cell.text.key, cell.text.marks,
+                                              _chips_tooltip(cell.text))
+        return cells, dict(texts.channel_at)
 
     def _show_spans(self, sheet: Optional[SampleSheet]) -> None:
         """On step 3 an X/Y pair's header cells above the heading row span both its columns."""
         self.view.clearSpans()
-        if self.model.mode != MODE_ROLES or sheet is None or self.chips is None or sheet.skipped:
-            return
-        for channel in self.chips.channels:
-            if ((channel.path, channel.sheet) == (sheet.path, sheet.sheet) and channel.x_column >= 0
-                    and channel.header_column == channel.x_column and channel.y_column == channel.x_column + 1):
-                for row in range(channel.heading_row):
-                    self.view.setSpan(row, channel.x_column, 1, 2)
+        texts = self._sheet_texts(sheet) if self.model.mode == MODE_ROLES else None
+        for row, column in texts.spans if texts is not None else ():
+            self.view.setSpan(row, column, 1, 2)
 
     def _show_text_bar(self) -> None:
         """The selected channel's sheet, file and folder texts above the grid, on step 3."""
@@ -392,18 +369,13 @@ class SampleGridPane(QWidget):
             widget = self.text_bar.takeAt(0).widget()
             if widget is not None:
                 widget.deleteLater()
-        chips, selected = self.chips, self.selected_channel
-        if self.model.mode != MODE_ROLES or chips is None or not 0 <= selected < len(chips.channels):
+        view = self.roles_view
+        if self.model.mode != MODE_ROLES or view is None:
             return
-        channel = chips.channels[selected]
-        for source, label in _OUTER_TEXTS:
-            key = (source, 0)
-            text = channel.resolve_text(key)
-            if text is None or chips.resolve_source(key) is None:
-                continue
-            button = RoleTextButton(label, text, resolve_chip_marks(chips, self.roles, selected, key), False)
-            button.setToolTip(_chips_tooltip(chips, self.roles, selected, key, self.describe))
-            button.clicked.connect(lambda _=False, key=key: self.text_clicked.emit(self.selected_channel, key))
+        for text in view.outer_texts:
+            button = RoleTextButton(_OUTER_LABELS[text.key[0]], text.text, text.marks, False)
+            button.setToolTip(_chips_tooltip(text))
+            button.clicked.connect(lambda _=False, text=text: self.text_clicked.emit(text.channel, text.key))
             self.text_bar.addWidget(button)
         self.text_bar.addStretch(1)
 

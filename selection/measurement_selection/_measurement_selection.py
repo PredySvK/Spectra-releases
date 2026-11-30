@@ -44,7 +44,7 @@ def _bounds_are_text(bounds: Tuple[Any, Any]) -> bool:
 def _saved_facet_plan(column_values: Mapping[str, Any],
                       ranges: Mapping[str, Tuple[Any, Any]],
                       schema: Mapping[str, Any],
-                      ) -> Tuple[Dict[str, List[str]], Dict[str, Tuple[Any, Any]], Tuple[str, ...]]:
+                      ) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, Tuple[Any, Any]], Tuple[str, ...]]:
     """
     Split a saved query into constraints that can still be evaluated and ones
     that cannot.
@@ -54,13 +54,13 @@ def _saved_facet_plan(column_values: Mapping[str, Any],
     field, or one whose kind no longer matches the constraint, is named instead
     of being skipped in silence.
     """
-    categorical: Dict[str, List[str]] = {}
+    categorical: Dict[str, Tuple[str, ...]] = {}
     ranged: Dict[str, Tuple[Any, Any]] = {}
     notes: List[str] = []
 
     for key, values in (column_values or {}).items():
         if key in POOL_IDENTITY_COLUMNS:
-            categorical[key] = list(values)
+            categorical[key] = tuple(values)
             continue
         config = schema.get(key)
         if not isinstance(config, dict):
@@ -71,7 +71,7 @@ def _saved_facet_plan(column_values: Mapping[str, Any],
             notes.append(_constraint_note(
                 key, f"the field kind is {kind!r}, not categorical"))
             continue
-        categorical[key] = list(values)
+        categorical[key] = tuple(values)
 
     for key, bounds in (ranges or {}).items():
         if not bounds:

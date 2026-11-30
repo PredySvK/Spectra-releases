@@ -7,14 +7,26 @@ chips with a role stay in sight. Tints are laid over the theme, so the text
 keeps the theme's colour on a dark theme too.
 """
 
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Sequence, Tuple
 
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import QAbstractButton, QApplication
 
 from core.import_template import ROLE_AXIS, ROLE_FIELDS, ROLE_NAME, ROLE_ORDER, ROLE_SAMPLE_RATE
+from view_models.import_template import (
+    CHIP_BETWEEN_FILES, CHIP_BETWEEN_SHEETS, CHIP_IN_COLUMNS, CHIP_MISSING, CHIP_ONE_VALUE, CHIP_SAME,
+)
 
+# How a chip changes across the samples, as its tooltip and the chip menu say it.
+CHANGE_LABELS = {
+    CHIP_IN_COLUMNS: "changes in the columns",
+    CHIP_BETWEEN_SHEETS: "changes between the sheets",
+    CHIP_BETWEEN_FILES: "changes between the files",
+    CHIP_SAME: "the same everywhere",
+    CHIP_ONE_VALUE: "one value in this sample",
+    CHIP_MISSING: "missing somewhere",
+}
 ROLE_COLORS = {ROLE_NAME: "#4f8ef7", ROLE_AXIS: "#a66cf0", ROLE_ORDER: "#f0953a", ROLE_SAMPLE_RATE: "#d14d72",
                ROLE_FIELDS: "#3fb37a"}
 ROLE_LABELS = {ROLE_NAME: "Channel name", ROLE_AXIS: "Axis", ROLE_ORDER: "Order", ROLE_SAMPLE_RATE: "Sample rate",
@@ -148,10 +160,3 @@ class RoleTextButton(QAbstractButton):
         paint_role_chips(painter, rest, self.shown_text, self.marks, self.font(),
                          palette.color(QPalette.ColorRole.WindowText))
 
-
-def resolve_shifted_marks(cell_text: str, text: str, marks: Sequence[Mark]) -> Optional[Tuple[Mark, ...]]:
-    """The marks of `text` moved to where it is in the cell's text (a heading cell keeps its "(unit)"); None when it is not there."""
-    at = cell_text.find(text) if text else -1
-    if at < 0:
-        return None
-    return tuple((start + at, end + at, kinds) for start, end, kinds in marks)

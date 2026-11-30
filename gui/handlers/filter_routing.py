@@ -46,7 +46,7 @@ from PySide6.QtWidgets import QWidget
 from core.filter_card_config import FilterCardConfig, duplicate as duplicate_card
 from orchestration.trace_filter import build_identity_context, plan_mask_application, save_filter_card
 from selection.trace_filter import (
-    OfferedFacets, resolve_card, resolve_card_cardinalities, resolve_panel_facets,
+    resolve_card, resolve_card_cardinalities, resolve_panel_facets,
 )
 from session.trace_filter import build_filter_state_snapshot, read_filter_state_snapshot
 from gui.workspace.graph_dock import GraphDock
@@ -254,21 +254,6 @@ class FilterRoutingHandler:
                     traces.append(trace)
         return traces
 
-    def refresh_data_pool_filter(self) -> None:
-        """
-        Re-applies the Data Pool tree's visibility so it reflects the current
-        filter selection; the tree itself is not rebuilt.
-
-        The only implementation there is: `MainWindowFrame` carried an identical
-        one until #234, and the hop through the frame it existed for is what this
-        handler drops. A no-op in effect when the Data Pool filter is switched
-        off -- the tree works out what to hide from the panel itself (see
-        DataPoolPanel._facet_filter), so there is nothing to pass in here.
-        """
-        explorer = self.explorer_panel
-        if explorer is not None:
-            explorer.pool_panel.apply_visibility()
-
     # =========================================================================
     # PANEL
     # =========================================================================
@@ -308,7 +293,8 @@ class FilterRoutingHandler:
         if card_override is not None and card_override.id == profile_id:
             # Configure Filters' Auto apply preview (§1.37): the working card is
             # rendered straight, never written to the project, so Cancel / a no-op /
-            # a declined save revert by simply refreshing with no override.
+            # a declined save revert the card by refreshing with no override (and
+            # the checks by the selection store's save point, #1090).
             card = card_override
         else:
             card = resolve_card(session, profile_id, schema)
@@ -336,8 +322,8 @@ class FilterRoutingHandler:
         dock now has focus, gated on that dock's own R6' staleness key.
 
         `card_override` is Configure Filters' Auto apply preview (§1.37): the
-        working card is rendered without ever reaching the project, so reverting is
-        a plain call with no override.
+        working card is rendered without ever reaching the project, so reverting the
+        card is a plain call with no override.
         """
         dock = self._focused_dock()
         self.refresh_filter_panel(card_override=card_override)
@@ -424,12 +410,11 @@ class FilterRoutingHandler:
         self.app_context.project_session.mark_view_changed()
 
     def toggle_data_pool_filter(self, enabled: bool) -> None:
-        """Switches the Data Pool tree's own filter on or off (DataPoolPanel
-        reads the active selection directly -- this just asks it to
-        re-apply visibility); does not change what the Filter panel's facets offer."""
+        """Switches the Data Pool tree's own filter on or off. The tree redraws
+        itself on the panel's pool_query_changed (#1075); this rebuilds the
+        facets and persists the switch."""
         context = self.app_context
         self.refresh_filter_panel()
-        self.refresh_data_pool_filter()
 
         self._persist_filter_state()
 
@@ -449,7 +434,6 @@ class FilterRoutingHandler:
         context = self.app_context
         self.reapply_active_filter_everywhere()
         self.refresh_filter_panel()
-        self.refresh_data_pool_filter()
         self._persist_filter_state()
         context.log(
             "FILTER: Show all on -- every graph and the Data Pool show everything; "
@@ -496,12 +480,16 @@ class FilterRoutingHandler:
 
         # Auto apply (§1.37): while the dialog is open, each edit is previewed on the
         # focused dock through the normal apply path -- but the working card is
-        # passed as a transient override, never written to the project. Reverting on
-        # Cancel, a no-op edit or a declined save is then just a refresh with no
-        # override, since the project was never touched.
+        # passed as a transient override, never written to the project. Its render
+        # rounds do write the card's checks and offering, though (a column the
+        # working card drops is forgotten, §1.175), so those go back to the save
+        # point once the dialog closes, whatever the outcome (#1090): the final
+        # card is then rendered against the selection the user opened it with,
+        # never against whatever the preview passed through on the way.
         def _preview_card(working_card) -> None:
             self.refresh_and_apply_for_focused_dock(card_override=working_card)
 
+        save_point = panel.selection_store.save_point_for(profile_id, panel.current_dock_id())
         dialog = FilterFieldSelectionDialog(
             schema, self.parent_widget,
             settings=getattr(context, "settings", None),
@@ -515,6 +503,7 @@ class FilterRoutingHandler:
         finally:
             # Parented to the main window, so nothing else would ever destroy it.
             dialog.deleteLater()
+            panel.selection_store.return_to(save_point)
 
         if not accepted or updated == card:
             # Cancel, or a no-op edit (possibly previewed then undone): a no-op must

@@ -2,9 +2,10 @@
 Trace in display settings -- the one rule that turns a curve's linear values into
 the finished ``Trace`` a graph draws.
 
-The base curve builders, the overlay builders and the in-memory rebuilds (units,
-RMS/Peak, dB) all end in ``build_trace_in_display_settings`` instead of each carrying their own copy
-of global-unit conversion, dB-last and primary/secondary axis routing.
+The builders of a graph's first curve and of every curve after it, and the in-memory
+rebuilds (units, RMS/Peak, dB), all end in ``build_trace_in_display_settings`` instead of
+each carrying their own copy of global-unit conversion, dB-last and primary/secondary
+axis routing.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import Any, Mapping, Optional, Tuple
 
 import numpy as np
 
+from core.axis_projections import can_project, project_x
 from core.legend_config import LegendConfig
 from core.channel_types import (
     CHANNEL_TYPE_ACCELEROMETER, CHANNEL_TYPE_MICROPHONE, CHANNEL_TYPE_TACHO, CHANNEL_TYPE_VOLTAGE,
@@ -29,7 +31,7 @@ from core.units import (
 
 from ._block_values import to_decibels
 from ._legend_settings import build_legend_text, format_display_unit
-from ._plot_model import PlotModel, Trace
+from ._plot_model import Trace
 
 # Ordinate-axis title per channel type (core.units.determine_channel_type).
 # "general_dynamic" and anything unmapped fall back to the neutral "Amplitude".
@@ -45,53 +47,64 @@ def y_axis_label(channel_type: str) -> str:
     return _AXIS_QUANTITY_LABELS.get(channel_type, "Amplitude")
 
 
-def base_trace_index(model: PlotModel) -> int:
-    """Index of the base curve in ``model``, falling back to 0 if none has is_base (#356)."""
-    return next((i for i, t in enumerate(model.traces) if t.is_base), 0 if model.traces else -1)
-
-
-def resolve_overlay_axis(
-    base_unit: Optional[str],
-    overlay_unit: str,
+def resolve_curve_axis(
+    primary_unit: Optional[str],
+    unit: str,
     *,
-    base_is_db: bool = False,
-    overlay_is_db: bool = False,
+    primary_is_db: bool = False,
+    is_db: bool = False,
 ) -> str:
-    """Decide whether an overlay trace belongs on the 'primary' or 'secondary' axis (#355).
+    """Decide whether a curve in ``unit`` belongs on the 'primary' or 'secondary' axis (#355).
 
-    An overlay shares the primary axis when both the base and overlay curves are
-    shown in dB, or when both are linear and their units are compatible
-    (e.g. g RMS and m/s^2 RMS). In all other cases (different physical quantities
-    or dB mixed with linear), the overlay is routed to the secondary axis.
+    A curve shares the primary axis when both it and the primary axis are in
+    dB, or when both are linear and their units are compatible (e.g. g RMS and
+    m/s^2 RMS). In all other cases (different physical quantities or dB mixed
+    with linear), the curve is routed to the secondary axis.
     """
-    if base_is_db and overlay_is_db:
+    if primary_is_db and is_db:
         return "primary"
-    if not base_is_db and not overlay_is_db and base_unit and check_units_compatibility(base_unit, overlay_unit):
+    if not primary_is_db and not is_db and primary_unit and check_units_compatibility(primary_unit, unit):
         return "primary"
     return "secondary"
 
 
 @dataclass(frozen=True)
-class BaseCurve:
-    """What an overlay is placed against: the base curve's linear display unit
-    (before any dB) and whether it is shown in dB."""
+class PrimaryAxis:
+    """What a curve is placed against: the primary axis's linear display unit
+    (before any dB) and whether it is shown in dB. The graph's first curve
+    fixes it (``resolve_primary_axis``)."""
 
     unit: str
     is_db: bool
 
 
-# What an overlay is placed against while no base curve exists yet: everything
-# routes to the secondary axis.
-NO_BASE_CURVE = BaseCurve("", False)
+# The primary axis while a graph holds no curve: everything routes to the
+# secondary axis.
+NO_PRIMARY_AXIS = PrimaryAxis("", False)
 
 
-def resolve_base_curve(trace: Trace, prefs: UnitPreferences) -> BaseCurve:
-    """``trace`` as the base curve overlays are placed against. A dB trace has
+def resolve_primary_axis(first: Trace, prefs: UnitPreferences) -> PrimaryAxis:
+    """The primary axis the graph's first curve ``first`` puts up. A dB trace has
     lost its linear unit, so it is derived again from the trace's own raw unit."""
-    if trace.unit != "dB":
-        return BaseCurve(trace.unit, False)
-    _, unit = convert_signal_to_global_unit(np.zeros(1), trace.source_unit, trace.channel_type, prefs)
-    return BaseCurve(sanitize_unit_string(unit), True)
+    if first.unit != "dB":
+        return PrimaryAxis(first.unit, False)
+    _, unit = convert_signal_to_global_unit(np.zeros(1), first.source_unit, first.channel_type, prefs)
+    return PrimaryAxis(sanitize_unit_string(unit), True)
+
+
+def build_trace_in_x_domain(trace: Trace, domain: str) -> Trace:
+    """``trace`` with its ``x`` its native ``x_raw`` projected onto the graph's X
+    ``domain`` (dock §1.30): the one rule a curve added to a graph, a curve
+    renumbered in place and a domain rebuild all put X through, so the
+    projection the X gate lets a curve in by is also what it is drawn with.
+    A curve already on ``domain``, with no declared quantity, or that cannot
+    be projected is returned as it is -- whether it is drawn is the gate's call."""
+    if not domain or not trace.x_quantity or trace.x_raw is None or trace.x_quantity == domain:
+        return trace
+    params = trace.compute_spec or {}
+    if not can_project(trace.x_quantity, domain, params):
+        return trace
+    return replace(trace, x=project_x(trace.x_raw, trace.x_quantity, domain, params))
 
 
 def build_trace_in_display_settings(
@@ -101,7 +114,7 @@ def build_trace_in_display_settings(
     prefs: UnitPreferences,
     *,
     db_squared: Optional[bool] = None,
-    against: Optional[BaseCurve] = None,
+    against: Optional[PrimaryAxis] = None,
     legend_config: LegendConfig = LegendConfig(),
 ) -> Trace:
     """
@@ -109,10 +122,10 @@ def build_trace_in_display_settings(
     values it is shown with, from its ``linear_y`` / ``linear_unit``:
 
     1. physical conversion to the global unit of ``prefs``;
-    2. the axis -- ``against`` None makes it the base curve on the primary axis;
-       otherwise a curve in a unit compatible with the base's shares the primary
-       axis and is converted onto the base unit, anything else goes to the
-       secondary axis (#355);
+    2. the axis -- ``against`` None makes it the graph's first curve, which puts
+       up the primary axis; otherwise a curve in a unit compatible with the
+       primary axis shares it and is converted onto its unit, anything else
+       goes to the secondary axis (#355);
     3. dB last, from the converted values against the dB reference of ``prefs``
        (``db_squared`` not None: the 10*log10 formula for a squared format, else
        20*log10; issues #354, #947);
@@ -127,7 +140,7 @@ def build_trace_in_display_settings(
     if against is None:
         axis = "primary"
     else:
-        axis = resolve_overlay_axis(against.unit, unit, base_is_db=against.is_db, overlay_is_db=is_db)
+        axis = resolve_curve_axis(against.unit, unit, primary_is_db=against.is_db, is_db=is_db)
         if axis == "primary" and against.unit and check_units_compatibility(against.unit, unit):
             render_y = convert_numeric_array(render_y, from_unit=unit, to_unit=against.unit)
             unit = against.unit
@@ -137,7 +150,7 @@ def build_trace_in_display_settings(
 
     label = build_trace_legend(trace, unit, legend_config)
     return replace(
-        trace, y=render_y, unit=unit, label=label, axis=axis, is_base=against is None,
+        trace, y=render_y, unit=unit, label=label, axis=axis,
         y_raw=linear_y, source_unit=linear_unit,
     )
 
@@ -156,8 +169,8 @@ def resolve_ordinate_quantity(trace: Trace) -> str:
     return "rpm" if trace.channel_type == CHANNEL_TYPE_TACHO else ""
 
 
-def resolve_ordinate(base: Trace) -> Tuple[str, str]:
-    """The (label, unit) of the ordinate axis for ``base`` as the base curve."""
-    if base.unit == "dB":
+def resolve_ordinate(first: Trace) -> Tuple[str, str]:
+    """The (label, unit) of the ordinate axis the graph's first curve ``first`` puts up."""
+    if first.unit == "dB":
         return "Amplitude", "dB"
-    return y_axis_label(base.channel_type or ""), format_display_unit(base.unit)
+    return y_axis_label(first.channel_type or ""), format_display_unit(first.unit)

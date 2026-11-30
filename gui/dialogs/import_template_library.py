@@ -51,12 +51,14 @@ class ImportTemplateLibraryDialog(QDialog):
     """
     Lists built-in and library templates; `library_folder` is the user's
     library when None. With `edit_project_template` (called with a name) the
-    open project's copies (`project_templates`, name -> template) are listed
-    too, and editing one goes through it.
+    open project's copies are listed too, and editing one goes through it.
+    `resolve_project_templates` hands the copies (name -> template) as the
+    project holds them now: the window asks again on every refresh and export,
+    so a copy edited while it is open is listed and exported as edited (#1092).
     """
 
     def __init__(self, parent, job_runner: JobRunner, *, library_folder=None,
-                 project_templates: Optional[Mapping[str, ImportTemplate]] = None,
+                 resolve_project_templates: Optional[Callable[[], Mapping[str, ImportTemplate]]] = None,
                  edit_project_template: Optional[Callable[[str], None]] = None):
         super().__init__(parent)
         self.setWindowTitle("Import templates")
@@ -64,7 +66,8 @@ class ImportTemplateLibraryDialog(QDialog):
         self.job_runner = job_runner
         self.library_folder = library_folder
         self.edit_project_template = edit_project_template
-        self._project_templates = dict(project_templates or {}) if edit_project_template else {}
+        self.resolve_project_templates: Callable[[], Mapping[str, ImportTemplate]] = (
+            resolve_project_templates if edit_project_template and resolve_project_templates else dict)
         self._templates: List[ImportTemplate] = []
         self._origins: List[str] = []
         self._builtin_names: List[str] = []  # lower-case, as the wizard compares names
@@ -110,12 +113,12 @@ class ImportTemplateLibraryDialog(QDialog):
         builtins = read_builtin_templates()
         self._builtin_names = [template.name.lower() for template in builtins]
         library = read_library_templates(self.library_folder)
-        project = sorted(self._project_templates.values(), key=lambda template: template.name.lower())
+        project = sorted(self.resolve_project_templates().values(), key=lambda template: template.name.lower())
         self._templates = builtins + library + project
         self._origins = ([_BUILTIN_MARK] * len(builtins) + ["library"] * len(library)
                          + [_PROJECT_MARK] * len(project))
         self.listing.clear()
-        for template, origin in zip(self._templates, self._origins):
+        for template, origin in zip(self._templates, self._origins, strict=True):
             item = QListWidgetItem(f"{template.name}   ({template.file_pattern}, {origin})")
             item.setData(Qt.ItemDataRole.UserRole, template.name)
             self.listing.addItem(item)
@@ -161,6 +164,8 @@ class ImportTemplateLibraryDialog(QDialog):
         template = self.selected_template()
         if template is None:
             return "Select a template."
+        if self.selected_is_project_copy():
+            template = self.resolve_project_templates().get(template.name, template)
         try:
             write_template_file(template, Path(path))
         except OSError as error:
@@ -215,6 +220,7 @@ class ImportTemplateLibraryDialog(QDialog):
             return
         if self.selected_is_project_copy():
             self.edit_project_template(template.name)
+            self.refresh(select=template.name)
             return
         samples = self._ask_samples("Sample files to edit the template on")
         if samples:

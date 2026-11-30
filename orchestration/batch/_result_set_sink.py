@@ -47,9 +47,6 @@ class ResultSetSink:
         self.all_channels = all_channels
         self.overwrite_result_set_id = overwrite_result_set_id
         self.what = what
-        # What the committed set is actually called. Differs from the draft's
-        # label on an overwrite, where the existing set keeps its own name.
-        self.result_label: str = draft.label
         # The id of the committed set, once `finish` wrote one: a Batch run
         # waiting to overwrite it is pointed here when its turn comes (#967).
         self.result_set_id: Optional[str] = None
@@ -112,7 +109,6 @@ class ResultSetSink:
             self.abort()
             return False, [f"ERROR: {self.what} failed to write: {error}"]
 
-        self.result_label = result_set.label
         self.result_set_id = result_set.id
         channel_count = sum(len(entry.get("channels") or []) for entry in entries)
         verb = "Overwrote" if self.overwrite_result_set_id else "Saved"

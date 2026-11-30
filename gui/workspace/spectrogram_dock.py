@@ -6,23 +6,21 @@ from dataclasses import replace
 import pyqtgraph as pg
 import numpy as np
 from PySide6.QtWidgets import QHBoxLayout
-from PySide6.QtCore import Qt
-from typing import Optional
+from typing import Dict, Optional
 
 from core.benchmark import benchmark_step
 from core.axis_projections import X_AXIS_NATIVE
 from core.evaluation import EvaluationConfig
 from core.data_block import NVHDataBlock
-from core.models import MeasurementRunIndex, ChannelMetadata
 from gui.workspace.plot_title import set_plot_title
 from gui.workspace.channel_drop_target import ChannelDropTargetMixin
 from gui.workspace.cursor import SpectrogramCursorMixin
 from core.units import UnitPreferences
 from gui.workspace.display_prefix_axis import DisplayPrefixAxisItem
-from gui.workspace.plot_area import style_plot_area
+from gui.workspace.plot_area import style_colour_bar, style_plot_area
 from gui.workspace.workspace_dock import WorkspaceDock
 from orchestration.channel_drop import PendingDrops
-from view_models.analysis_kinds import ANALYSIS_SPECTROGRAM
+from view_models.analysis_kinds import ANALYSIS_SPECTROGRAM, resolve_analysis_kind
 from view_models.plot import (
     DisplaySettings,
     DrawnSpectrogram,
@@ -45,15 +43,18 @@ class SpectrogramDock(ChannelDropTargetMixin, SpectrogramCursorMixin, WorkspaceD
         self.dock_id: str = f"spectrogram-{uuid.uuid4().hex}"
         # See GraphDock.analysis_kind. A spectrogram only ever shows one thing.
         self.analysis_kind: str = ANALYSIS_SPECTROGRAM
-        self.run_index: Optional[MeasurementRunIndex] = None
-        self.channel_meta: Optional[ChannelMetadata] = None
-        self.vib_block: Optional[NVHDataBlock] = None
-        # The spectrogram this dock holds. Every change ends
-        # in _on_spectrogram_changed, the one place it reaches the screen.
-        self.spectrogram = GraphSpectrogram(on_change=self._on_spectrogram_changed)
+        # The spectrogram this dock holds and the channels it is computed from,
+        # a list with the Analysis kind's limit. Every
+        # change ends in _on_spectrogram_changed, the one place it reaches the screen.
+        self.spectrogram = GraphSpectrogram(
+            on_change=self._on_spectrogram_changed,
+            capacity=resolve_analysis_kind(ANALYSIS_SPECTROGRAM).max_channels)
         # The spectrogram as it is on screen; the Cursor reads this same one (#893).
         self.drawn_spectrogram: Optional[DrawnSpectrogram] = None
-        self.tacho_block: Optional[NVHDataBlock] = None
+        # The tachos the channel drops of this dock read, by file, as on a
+        # GraphDock (#1061): a Refresh reads no tacho again. A tacho the user
+        # dropped onto a channel is held with that channel instead.
+        self.held_tachos: Dict[str, NVHDataBlock] = {}
         self.pending_drops = PendingDrops()
 
         # Evaluation configuration.
@@ -97,7 +98,14 @@ class SpectrogramDock(ChannelDropTargetMixin, SpectrogramCursorMixin, WorkspaceD
         self.lut_widget.setImageItem(self.image_item)
         self.lut_widget.setFixedWidth(100)
         item = self.lut_widget.item
-        item.layout.removeItem(item.axis)
+        # The replaced axis is a child of the item and linked to its view: drop it from
+        # the scene too, or it keeps drawing a second, stale scale (S67-1).
+        replaced = item.axis
+        item.layout.removeItem(replaced)
+        replaced.unlinkFromView()
+        replaced.setParentItem(None)
+        if replaced.scene() is not None:
+            replaced.scene().removeItem(replaced)
         item.axis = DisplayPrefixAxisItem(
             'left',
             unit_preferences_provider=self._unit_preferences,
@@ -106,6 +114,7 @@ class SpectrogramDock(ChannelDropTargetMixin, SpectrogramCursorMixin, WorkspaceD
             parent=item,
         )
         item.layout.addItem(item.axis, 0, 0)
+        style_colour_bar(self.lut_widget)
         layout.addWidget(self.lut_widget)
 
         pos = np.array([0.0, 0.11, 0.34, 0.65, 0.89, 1.0])
@@ -162,6 +171,16 @@ class SpectrogramDock(ChannelDropTargetMixin, SpectrogramCursorMixin, WorkspaceD
 
     def _on_spectrogram_changed(self, model: SpectrogramModel) -> None:
         """
+        The one place a change to self.spectrogram reaches the screen, and the
+        one place the dock announces it: drawn first, then
+        sig_content_or_mask_changed once -- as GraphDock does for its curves --
+        so the Evaluation card follows a Refresh or a dropped channel (S01-1).
+        """
+        self._draw_model(model)
+        self.sig_content_or_mask_changed.emit()
+
+    def _draw_model(self, model: SpectrogramModel) -> None:
+        """
         Draw a SpectrogramModel -- the one place a waterfall is put on screen.
 
         The dB/log colour transform already happened in the builder; this only
@@ -179,7 +198,7 @@ class SpectrogramDock(ChannelDropTargetMixin, SpectrogramCursorMixin, WorkspaceD
         """Redraw the held waterfall for a changed global X axis unit."""
         model = self.spectrogram.model
         if model is not None:
-            self._on_spectrogram_changed(model)
+            self._draw_model(model)
 
     def apply_unit_preferences(self) -> None:
         """Rebuild the held waterfall in the changed global units (its colour
@@ -202,10 +221,13 @@ class SpectrogramDock(ChannelDropTargetMixin, SpectrogramCursorMixin, WorkspaceD
             spectrogram=getattr(self.app_context, "spectrogram_settings", None),
         )
 
-    def plot_block(self, block: NVHDataBlock) -> None:
-        """Shows ``block`` as this dock's waterfall, in this dock's display settings."""
+    def land_channel(self, descriptor: dict, block: NVHDataBlock, tacho_block=None, *,
+                     only_if_held: bool = False) -> bool:
+        """The computed waterfall of a dropped channel, in this dock's display
+        settings (``GraphSpectrogram.land_channel``); True when it landed."""
         self._clear_cursor()
-        self.spectrogram.show_block(block, self._display_settings())
+        return self.spectrogram.land_channel(descriptor, block, self._display_settings(),
+                                             tacho_block=tacho_block, only_if_held=only_if_held)
 
     def rebuild_with_display_settings(
         self,

@@ -24,12 +24,12 @@ from PySide6.QtWidgets import (
 )
 
 from core.filter_card_config import FilterCardConfig
-from core.jobs import job_step
+from core.jobs import JobState, job_step
 from core.measurement_selection import MeasurementSelection
 from selection.measurement_selection import SELECTION_EXCLUDED_COLUMNS, SelectionResolution, resolve
 from selection.trace_filter import resolve_card
 from session.measurement_selection import SELECTION_CARD_ID, MeasurementSelectionDraft
-from view_models.measurement_selection import describe_counts
+from view_models.measurement_selection import COUNT_CANCELLED, describe_counts
 
 from gui.dialogs.dialog_state import remember_dialog_geometry
 from gui.filter_panel.facet_grid import FacetGrid
@@ -102,6 +102,10 @@ class MeasurementSelectionDialog(QDialog):
         from gui.dialogs.filter_field_selection_dialog import FilterFieldSelectionDialog
 
         card = self._draft.card
+        # The Auto apply preview renders through the draft's own store, which
+        # records offerings and lays checks like any round; the final card is
+        # shown against the checks the editor had before Configure (#1090).
+        save_point = self._draft.store.save_point_for(*self._draft.selection_key)
         dialog = FilterFieldSelectionDialog(
             self._schema, self, settings=self._settings, card=card,
             cardinalities=self._draft.resolve_cardinalities(),
@@ -110,6 +114,7 @@ class MeasurementSelectionDialog(QDialog):
             updated = dialog.result_card() if dialog.exec() else card
         finally:
             dialog.deleteLater()
+            self._draft.store.return_to(save_point)
         if updated != card:
             self._session.put_filter_card(updated)
         self._show_card(updated)
@@ -129,7 +134,14 @@ class MeasurementSelectionDialog(QDialog):
             [job_step("Count", resolve, self.selection(), self._draft.pool_sources, self._schema)],
             lane="interactive", slot_key=_COUNT_SLOT, quiet=True,
             on_step=lambda resolution, _index: self._show_count(resolution),
+            on_done=self._count_ended,
         )
+
+    def _count_ended(self, record) -> None:
+        # OK stays off: there is no count. A superseded count leaves
+        # "Counting…" to the newer one.
+        if record.state is JobState.CANCELLED:
+            self.lbl_count.setText(COUNT_CANCELLED)
 
     def _show_count(self, resolution: SelectionResolution) -> None:
         self._resolution = resolution

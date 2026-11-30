@@ -35,11 +35,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from gui.file_explorer.actions.edit_unit import (
-    execute_fix_unit,
-    execute_bulk_fix_unit,
-    execute_selected_fix_unit,
-)
 from core.channel_drop import build_drop_descriptor
 from io_modules.measurement_files import canonical_path
 from view_models.data_pool import (
@@ -303,6 +298,11 @@ class DataPoolPanel(QWidget):
         self._pool_tree = PoolTree()
 
         self.init_ui()
+        # What to hide is pulled from the panel at draw time (_facet_filter);
+        # when to redraw is the panel's to announce -- it owns every input of
+        # pool_query(), so no caller rebuilding it has to remember the pool (#1075).
+        if filter_panel is not None:
+            filter_panel.pool_query_changed.connect(self.apply_visibility)
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -426,41 +426,12 @@ class DataPoolPanel(QWidget):
         # Nodes, not items: a rebuild during the menu or a dialog deletes the
         # items, and the actions used to read them back afterwards (finding 4.2).
         selected = [_node(item) for item in self.tree.selectedItems()]
-        channels = [node for node in selected if node.kind == NODE_CHANNEL]
+        # Channels have no menu of their own; a selection that holds one gets none.
+        if any(node.kind == NODE_CHANNEL for node in selected):
+            return
         measurements = [node for node in selected if node.kind == NODE_MEASUREMENT]
-
-        if channels:
-            self._show_channel_menu(position, channels)
-        elif measurements:
+        if measurements:
             self._show_run_menu(position, [node.run for node in measurements])
-
-    def _show_channel_menu(self, position: QPoint, channels: list):
-        menu = QMenu(self)
-
-        if len(channels) > 1:
-            payloads = [_channel_triple(node) for node in channels]
-            fix_selected_action = menu.addAction(f"🔧 Fix Unit for all {len(channels)} selected channels...")
-            selected_action = menu.exec(self.tree.mapToGlobal(position))
-
-            if selected_action == fix_selected_action:
-                execute_selected_fix_unit(self.app_context, self, payloads)
-            return
-
-        run_index, channel_meta = channels[0].run, channels[0].channel
-
-        fix_action = menu.addAction("🔧 Fix Unit (This Channel Only)...")
-        bulk_label = f"📦 Fix Unit for all {channel_meta.type}s in this file..."
-        bulk_action = menu.addAction(bulk_label)
-
-        selected_action = menu.exec(self.tree.mapToGlobal(position))
-
-        if not selected_action:
-            return
-
-        if selected_action == fix_action:
-            execute_fix_unit(self.app_context, self, run_index, channel_meta)
-        elif selected_action == bulk_action:
-            execute_bulk_fix_unit(self.app_context, self, run_index, channel_meta.type, channel_meta.unit)
 
     def _show_run_menu(self, position: QPoint, runs: list):
         from gui.file_explorer.actions.assign_test_setup import execute_assign_test_setup

@@ -22,10 +22,10 @@ from PySide6.QtWidgets import (
     QInputDialog, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
-from core.jobs import job_step
+from core.jobs import JobState, job_step
 from selection.measurement_selection import resolve
 from selection.source_facets import all_pool_sources
-from view_models.measurement_selection import describe_counts
+from view_models.measurement_selection import NOT_COUNTED, describe_counts
 
 from gui.dialogs.measurement_selection_dialog import MeasurementSelectionDialog
 from gui.workspace.channel_drop_target import SELECTION_DRAG_MIME
@@ -87,7 +87,13 @@ class MeasurementSelectionsPanel(QWidget):
                       all_pool_sources(session.project), self._schema())],
             lane="interactive", slot_key=_COUNT_SLOT, quiet=True,
             on_step=lambda rows, _index: self._show_counts(rows),
+            on_done=lambda record: self._count_ended(record, selections),
         )
+
+    def _count_ended(self, record, selections) -> None:
+        # A newer count supersedes this one and fills the list itself.
+        if record.state is JobState.CANCELLED:
+            self._fill([(s.name, NOT_COUNTED) for s in selections])
 
     def _show_counts(self, rows) -> None:
         self._fill(rows)

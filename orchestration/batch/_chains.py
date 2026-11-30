@@ -152,7 +152,7 @@ def apply_overwrites(chains: Sequence[WorkflowChainBatch],
         return aim
 
     return tuple(chain if not found else _with_save_blocks(chain, aimed_by(found))
-                 for chain, found in zip(chains, candidates))
+                 for chain, found in zip(chains, candidates, strict=True))
 
 
 def build_upcoming_result_sets(chains: Sequence[WorkflowChainBatch], *, series: int, note: str,

@@ -99,7 +99,7 @@ def order_cut_from_spectrogram(
 def compute_tracked_order_cuts(
         vib_data: np.ndarray, fs: float, orders_to_extract: List[float],
         order_width: float, fft_size: int, window_type: str,
-        amplitude_mode: str = "rms", plan: TrackingPlan = None,
+        amplitude_mode: str = "rms", plan: Optional[TrackingPlan] = None,
 ) -> Tuple[np.ndarray, Dict[float, np.ndarray]]:
     """Rpm axis (from `plan`) and one Linear RMS amplitude array per requested order."""
     rpm_axis, order_cuts, _, _ = _tracked_order_cuts(
@@ -112,7 +112,7 @@ def compute_tracked_order_cuts(
 def compute_tracked_order_cuts_with_overall_level(
         vib_data: np.ndarray, fs: float, orders_to_extract: List[float],
         order_width: float, fft_size: int, window_type: str, *,
-        f_start: float, f_stop: float, plan: TrackingPlan = None,
+        f_start: float, f_stop: float, plan: Optional[TrackingPlan] = None,
 ) -> Tuple[np.ndarray, Dict[float, np.ndarray], np.ndarray, np.ndarray]:
     """
     `compute_tracked_order_cuts` plus the Overall Level of [f_start, f_stop]
@@ -122,19 +122,21 @@ def compute_tracked_order_cuts_with_overall_level(
     Residual leaves out every bin share inside at least one order's band
     (point 2), so explained² + Residual² = Overall Level².
     """
-    return _tracked_order_cuts(
+    rpm_axis, order_cuts, levels, residual = _tracked_order_cuts(
         vib_data, fs, orders_to_extract, order_width, fft_size, window_type,
         "rms", plan, overall_band=(f_start, f_stop),
     )
+    assert levels is not None and residual is not None  # an overall band was given
+    return rpm_axis, order_cuts, levels, residual
 
 
 def _tracked_order_cuts(
         vib_data: np.ndarray, fs: float, orders_to_extract: List[float],
         order_width: float, fft_size: int, window_type: str,
-        amplitude_mode: str, plan: TrackingPlan,
+        amplitude_mode: str, plan: Optional[TrackingPlan],
         overall_band: Optional[Tuple[float, float]],
 ) -> Tuple[np.ndarray, Dict[float, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
-    require_plan(plan)
+    plan = require_plan(plan)
 
     if amplitude_mode != "rms":
         normalize_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")

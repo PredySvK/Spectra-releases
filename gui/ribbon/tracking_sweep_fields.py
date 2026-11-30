@@ -18,22 +18,22 @@ The Tracking range is one pair of fields showing the range of the shown mode.
 Empty means auto (None). A pair whose minimum is at or above its maximum is
 refused as it is entered: the field just edited goes back to its last accepted
 value and a tooltip says why, so a computation that cannot succeed is never
-started. Only the shown mode's range reaches the config; the inactive one is
+started. A bound is held as a number and shown with every digit it has
+(`NumberEdit`): the config gets exactly what was entered (S27-1). Only the shown mode's range reaches the config; the inactive one is
 core's to set to auto (`resolve_tracking_sweep`).
 """
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from PySide6.QtCore import QObject, QRegularExpression, Qt, Signal
-from PySide6.QtGui import QRegularExpressionValidator
-from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QGridLayout, QLabel, QLineEdit,
-                               QToolTip, QVBoxLayout)
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QGridLayout, QLabel, QToolTip, QVBoxLayout
 
+from gui.number_edit import NumberEdit
 from gui.ribbon.ribbon_widgets import RibbonGroup, labeled_column
 
 # Digits with an optional decimal part, or nothing at all (auto). A
 # QDoubleValidator treats an empty field as unfinished and never reports it as
 # entered, so clearing a field back to auto would not take.
-_NUMBER_OR_EMPTY = QRegularExpression(r"^(\d{1,7}(\.\d{0,3})?)?$")
+_NUMBER_OR_EMPTY = r"^(\d{1,7}([.,]\d{0,3})?)?$"
 
 # tracking mode -> its wording and the config fields / QSettings suffixes of its range
 _MODES = {
@@ -61,15 +61,6 @@ _TOOLTIP_WITH_FREE_RUN = (
 _TOOLTIP_RPM_ONLY = "RPM step, ramp and rpm range the tacho is followed over"
 
 
-def _format(value: Optional[float]) -> str:
-    return "" if value is None else f"{float(value):g}"
-
-
-def _parse(text: str) -> Optional[float]:
-    text = text.strip()
-    return float(text) if text else None
-
-
 def _resolve_saved_bound(text) -> Optional[float]:
     """A bound as QSettings kept it: empty (auto) or unreadable is None."""
     try:
@@ -90,7 +81,7 @@ class TrackingSweepFields(QObject):
         self._dsp_choices = dsp_choices
         self._settings = settings
         self._modes = tuple(mode for mode, _ in dsp_choices.step_rules)
-        self._accepted = ("", "")
+        self._accepted: Tuple[Optional[float], Optional[float]] = (None, None)
 
         self.combo_tracking_mode: Optional[QComboBox] = None
         if len(self._modes) > 1:
@@ -98,6 +89,8 @@ class TrackingSweepFields(QObject):
 
         self.lbl_step = QLabel()
         self.spin_step = QDoubleSpinBox()
+        # A typed step commits on Enter or leaving the field (#1054).
+        self.spin_step.setKeyboardTracking(False)
         self.lbl_direction = QLabel("Ramp")
         self.combo_direction = build_choice_combo("direction", self._key("direction"))
         self.lbl_min = QLabel()
@@ -124,7 +117,7 @@ class TrackingSweepFields(QObject):
         }
         if self.combo_tracking_mode is not None:
             fields["tracking_mode"] = mode
-        fields.update(zip(_MODES[mode]["range_fields"], self.resolve_range()))
+        fields.update(zip(_MODES[mode]["range_fields"], self.resolve_range(), strict=True))
         return fields
 
     def resolve_tracking_mode(self) -> str:
@@ -135,7 +128,7 @@ class TrackingSweepFields(QObject):
 
     def resolve_range(self) -> Tuple[Optional[float], Optional[float]]:
         """The accepted (min, max) of the shown mode; None is auto."""
-        return _parse(self._accepted[0]), _parse(self._accepted[1])
+        return self._accepted
 
     def reset_to_defaults(self) -> None:
         """
@@ -168,10 +161,9 @@ class TrackingSweepFields(QObject):
         if self._settings:
             self._settings.setValue(key, value)
 
-    def _build_edit(self) -> QLineEdit:
-        edit = QLineEdit()
+    def _build_edit(self) -> NumberEdit:
+        edit = NumberEdit(_NUMBER_OR_EMPTY)
         edit.setPlaceholderText("auto")
-        edit.setValidator(QRegularExpressionValidator(_NUMBER_OR_EMPTY, edit))
         edit.setMaximumWidth(80)
         edit.editingFinished.connect(lambda: self._on_range_edited(edit))
         return edit
@@ -238,12 +230,12 @@ class TrackingSweepFields(QObject):
         low, high = (_resolve_saved_bound(self._get(key, "")) for key in self._range_keys)
         if low is not None and high is not None and low >= high:
             low = high = None
-        self._show_range(_format(low), _format(high))
+        self._show_range(low, high)
 
-    def _show_range(self, low: str, high: str) -> None:
+    def _show_range(self, low: Optional[float], high: Optional[float]) -> None:
         self._accepted = (low, high)
-        self.edit_min.setText(low)
-        self.edit_max.setText(high)
+        self.edit_min.set_number(low)
+        self.edit_max.set_number(high)
 
     def _on_mode_changed(self, label: str) -> None:
         self._set(self._key("tracking_mode"), label)
@@ -258,18 +250,17 @@ class TrackingSweepFields(QObject):
         self._set(self._key("direction"), label)
         self.sig_changed.emit()
 
-    def _on_range_edited(self, edit: QLineEdit) -> None:
-        typed = (self.edit_min.text().strip(), self.edit_max.text().strip())
-        if typed == self._accepted:
+    def _on_range_edited(self, edit: NumberEdit) -> None:
+        low, high = self.edit_min.number(), self.edit_max.number()
+        if (low, high) == self._accepted:
             return
-        low, high = _parse(typed[0]), _parse(typed[1])
         if low is not None and high is not None and low >= high:
             self._show_range(*self._accepted)
             QToolTip.showText(edit.mapToGlobal(edit.rect().bottomLeft()), self._refusal, edit)
             return
-        self._show_range(_format(low), _format(high))
+        self._show_range(low, high)
         # Both bounds are saved before one emit: a config holding the new
         # minimum with the old maximum is never published in between.
-        for key, value in zip(self._range_keys, (low, high)):
+        for key, value in zip(self._range_keys, (low, high), strict=True):
             self._set(key, "" if value is None else value)
         self.sig_changed.emit()

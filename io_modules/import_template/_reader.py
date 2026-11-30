@@ -6,13 +6,19 @@ The reader protocol is the one every reader keeps (MeasurementReader): channels
 are listed at scan, a channel is read on demand as a finished block of the
 template's data kind (order cut, spectrum, Overall Level or order residual,
 none with a SpectralProcessing) in the file's own amplitude (DataAccessor
-converts the Source amplitude).
+converts the Source amplitude). A spectrum whose Source format is Power or PSD
+carries it as the SpectralProcessing of a pre-scaled block (no window), so the
+block knows the Format it is stored in (dsp §1.320); a Linear one has none.
 
 What a template finds in a file is `build_template_reading` (_table.py), the
 same call the import wizard's preview makes. A channel the template cannot
 name, order or unit makes the file unreadable at scan, so a misfit never
 reaches the pool half read. A row of a channel that is not two numbers is a
 Lost part (§1.177). The channel index is its number across the read sheets.
+
+An Imported result has a rising axis: its pairs are sorted by x, whatever
+order the file's rows are in, so a curve exported from the top frequency down
+integrates and draws as the one the file describes (S25-1).
 
 A time signal is no Imported result: its channels are read like a `.unv` one
 (RawChannel, no Source amplitude), carry their sample rate, and the channel
@@ -29,7 +35,9 @@ import numpy as np
 from core.block_kinds import (
     KIND_ORDER_CUT, KIND_ORDER_RESIDUAL, KIND_OVERALL_LEVEL, KIND_SPECTRUM, STEP_READ,
 )
-from core.data_block import Acquisition, NVHDataBlock, Provenance, RawChannel
+from core.data_block import Acquisition, NVHDataBlock, Provenance, RawChannel, SpectralProcessing
+from core.source_amplitude import SOURCE_AMPLITUDE_RMS
+from core.source_format import SOURCE_FORMAT_LINEAR
 from core.import_template import (
     DATA_KIND_ORDER_CUT, DATA_KIND_ORDER_RESIDUAL, DATA_KIND_OVERALL_LEVEL, DATA_KIND_SPECTRUM,
     DATA_KIND_TIME_SIGNAL, ImportTemplate,
@@ -168,17 +176,27 @@ class AccReaderImportTemplate:
                 name=channel.name, values=pairs[:, 1], times=x,
                 acquisition=Acquisition(dt=1.0 / channel.sample_rate, abscissa_min=float(x[0]),
                                         num_pts=len(pairs), recorded_unit=channel.unit))
-        common = dict(name=channel.name, values=resolve_linear_values(channel), value_unit=channel.unit, processing=None,
+        rising = np.argsort(x, kind="stable")
+        x = x[rising]
+        common = dict(name=channel.name, values=resolve_linear_values(channel)[rising], value_unit=channel.unit,
+                      processing=None,
                       acquisition=Acquisition(num_pts=len(pairs), recorded_unit=channel.unit),
                       provenance=Provenance(step=STEP_READ))
         if kind == DATA_KIND_ORDER_CUT:
             return NVHDataBlock.order_cut(rpm=x, order=channel.order, **common)
         if kind == DATA_KIND_SPECTRUM:
-            return NVHDataBlock.spectrum(frequencies=x, **common)
+            return NVHDataBlock.spectrum(frequencies=x, **{**common, "processing": self._spectrum_processing()})
         if kind == DATA_KIND_ORDER_RESIDUAL:
             return NVHDataBlock.order_residual(rpm=x, **common)
         return NVHDataBlock.read_overall_level(
             rpm=x, **{key: value for key, value in common.items() if key != "processing"})
+
+    def _spectrum_processing(self):
+        """The stored Format of a Power or PSD spectrum, RMS once DataAccessor has converted it; None for Linear."""
+        source_format = self.template.source_format
+        if source_format == SOURCE_FORMAT_LINEAR:
+            return None
+        return SpectralProcessing(window_type="", amplitude_mode=SOURCE_AMPLITUDE_RMS, spectrum_format=source_format)
 
     def _reading(self) -> TemplateReading:
         """What the template reads in the file; ValueError naming the template when it does not fit."""

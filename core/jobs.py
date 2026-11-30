@@ -94,11 +94,6 @@ class JobState(Enum):
     CANCELLED = "cancelled"
     SUPERSEDED = "superseded"
 
-    @property
-    def is_terminal(self) -> bool:
-        return self in (JobState.DONE, JobState.FAILED,
-                        JobState.CANCELLED, JobState.SUPERSEDED)
-
 
 @dataclass
 class JobRecord:

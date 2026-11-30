@@ -4,7 +4,7 @@
 
 ## Co projekt obsahuje
 
-- **datové složky** (kořeny [Data Pool](topic:data_management/intro)) a záznam o každém nalezeném souboru s měřením, včetně metadat, oprav jednotek a nastavení testu ([Import dat](topic:import/intro));
+- **datové složky** (kořeny [Data Pool](topic:data_management/intro)) a záznam o každém nalezeném souboru s měřením, včetně metadat a nastavení testu ([Import dat](topic:import/intro));
 - seznam **sad výsledků** (result sets), které byly spočteny a uloženy ([Result Pool](topic:results/intro));
 - uložené [výběry](topic:selections/intro), workflow, **Filter cards** ([Filtrování](topic:filtering/intro)) a schéma metadat ([Metadata](topic:import/metadata));
 - rozložení oken, otevřené záložky a [jednotku osy X](topic:units/intro).
@@ -27,8 +27,7 @@ Výsledek se použije, jen když platí **všechno** z toho:
 4. všechna nastavení výpočtu se shodují **přesně** (velikost FFT, okno, překryv, průměrování, trackování, pásmo a další);
 5. soubor s měřením má stále **stejnou velikost v bajtech**;
 6. požadovaný kanál a každý požadovaný řád v souboru je;
-7. byla spočtena v **aktuální jednotce** kanálu (viz [Fix Unit](topic:units/intro));
-8. když soubor obsahuje dva kanály stejného jména, uložená křivka pochází ze stejného kanálu (stejný index).
+7. když soubor obsahuje dva kanály stejného jména, uložená křivka pochází ze stejného kanálu (stejný index).
 
 Pokud cokoli chybí, celý požadavek se spočte normálně -- uložená a čerstvá data se nikdy nemíchají. Když vyhovuje víc sad, vyhrává ta uložená se **všemi kanály**, potom nejnovější.
 
@@ -62,4 +61,4 @@ Cache jsou odvozená data. `cache/index.json`, který umožňuje hledání zamí
 
 ### Scan cache
 
-Odděleně od výsledků: pro každou datovou složku drží `cache/scan/` přečtený soupis kanálů a metadata, takže opakovaný sken znovu čte jen soubory, jejichž velikost nebo čas změny se změnily. Cache zapsaná starším formátem se zahodí. Smazání stojí jen nový sken a nic víc (opravy jednotek jsou v projektu, ne tady). Projekt bez souboru drží scan cache v dočasné oblasti počítače (`Spectra\untitled_scan`); ty starší než 14 dní se při startu odstraní.
+Odděleně od výsledků: pro každou datovou složku drží `cache/scan/` přečtený soupis kanálů a metadata, takže opakovaný sken znovu čte jen soubory, jejichž velikost nebo čas změny se změnily. Cache zapsaná starším formátem se zahodí. Smazání stojí jen nový sken a nic víc. Projekt bez souboru drží scan cache v dočasné oblasti počítače (`Spectra\untitled_scan`); ty starší než 14 dní se při startu odstraní.

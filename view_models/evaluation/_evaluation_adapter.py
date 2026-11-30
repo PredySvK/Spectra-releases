@@ -86,7 +86,7 @@ def curve_identities_for_traces(
     records = build_curve_metadata(traces, sources_by_path, result_set_labels, schema or {})
 
     curves = []
-    for trace, record in zip(traces, records):
+    for trace, record in zip(traces, records, strict=True):
         curve_identity = CurveIdentity(
             channel=record.get(COLUMN_CHANNEL, ""),
             direction=record.get(COLUMN_DIRECTION, ""),

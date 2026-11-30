@@ -21,11 +21,11 @@ from core.filter_card_config import (
     FilterCardConfig, FilterColumnConfig,
     LIVE_IDENTITY_FACET_COLUMNS, default_widget_for_kind, renumbered,
 )
-from core.project_model import NVHProject
-from selection.field_offer import schema_field_group
+from core.project_model import NVHProject, is_channel_layer
+from selection.field_offer import active_schema_fields, schema_field_group
 from selection.source_facets import (
     FieldCardinality, all_pool_sources, build_channel_facet,
-    build_order_facet, field_cardinality, filter_field_cardinalities,
+    build_order_facet, curve_field_value, field_cardinality, filter_field_cardinalities,
 )
 from selection.parameter_sets import build_parameter_sets, parameter_sets_from_traces
 from ._trace_filter import TraceIdentity, global_calculated_facets
@@ -227,7 +227,7 @@ def builtin_column_cardinalities_from_traces(identities: List[TraceIdentity],
     (`result_kind` / `order`), the same source `facets_from_traces` builds the
     actual checkboxes from -- not `trace.result_set_id`, which only a curve
     loaded back out of a saved Result Set carries. A live-computed curve (an
-    order-tracking or Compare overlay never saved as a Result Set) has no
+    order-tracking or compared curve never saved as a Result Set) has no
     `result_set_id`, so counting through it used to show "(0)" here while the
     real facet still offered every value.
     """
@@ -259,6 +259,10 @@ def local_card_cardinalities(identities: Iterable[TraceIdentity],
     for a Local card -- read off the focused dock's own traces and their
     resolved sources, not the pool. Returns (schema_cardinalities,
     builtin_cardinalities), both keyed the same way the pool-wide versions are.
+
+    A channel-layer field counts the values of the drawn channels only, the
+    ones the Local offer lists; a file-level field is still one
+    value per source, so "unique per measurement" keeps its meaning.
     """
     identities_list = list(identities)
     dock_sources = []
@@ -270,5 +274,13 @@ def local_card_cardinalities(identities: Iterable[TraceIdentity],
             dock_sources.append(source)
 
     schema_cardinalities = filter_field_cardinalities(dock_sources, schema, pool_label=pool_label)
+    for key, config in active_schema_fields(schema).items():
+        if is_channel_layer(config):
+            values = (curve_field_value(identity.source, schema, key, identity.channel_identity,
+                                        identity.channel_index)
+                      for identity in identities_list if identity.source is not None)
+            schema_cardinalities[key] = field_cardinality(
+                (None if value is None else str(value) for value in values),
+                per_measurement=False, pool_label=pool_label)
     builtin_cardinalities = builtin_column_cardinalities_from_traces(identities_list, pool_label=pool_label)
     return schema_cardinalities, builtin_cardinalities

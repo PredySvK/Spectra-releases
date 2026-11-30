@@ -158,7 +158,7 @@ def _time_one_click(app, workspace, jobs, rows, deadline):
     Raises when a job of the click failed: its short time is no speed-up."""
     seen = {record.job_id for record in jobs.all_records()}
     start = time.perf_counter()
-    with record_benchmark_steps(read_process_rss_mb) as steps, _failed_computes(workspace) as messages:
+    with record_benchmark_steps(read_process_rss_mb) as steps, _failed_tabs(workspace) as messages:
         with benchmark_step("create_tab"):
             workspace.open_channels_tab(rows)
         with benchmark_step("gui_wait"):
@@ -178,15 +178,30 @@ def _time_one_click(app, workspace, jobs, rows, deadline):
 
 
 @contextlib.contextmanager
-def _failed_computes(workspace):
-    """The messages of every compute the workspace reported as failed meanwhile.
-    A live compute returns its failure instead of raising: its job ends DONE."""
-    messages = []
-    stop_watching = workspace.base_curve_compute.watch_failures(messages.append)
+def _failed_tabs(workspace):
+    """A line for every tab that settled with a failure meanwhile, with what the
+    System Log was told meanwhile: that is where the failure says why. A live compute
+    returns its failure instead of raising, and one failed channel of
+    a comparison leaves its drop job DONE: only the settled report says (#1057)."""
+    messages, logged = [], []
+    context = workspace.app_context
+    forward = context.log
+
+    def _log(message):
+        logged.append(message)
+        forward(message)
+
+    def _note_failed_tab(settled):
+        if settled.failed:
+            messages.append(f"tab {settled.dock_id} settled with a failure: " + " | ".join(logged))
+
+    context.log = _log
+    stop_watching = workspace.dock_tasks.watch_settled(_note_failed_tab)
     try:
         yield messages
     finally:
         stop_watching()
+        del context.log  # the class's own log again
 
 
 def _settle(app, jobs, deadline) -> bool:

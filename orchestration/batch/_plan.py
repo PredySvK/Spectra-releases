@@ -69,10 +69,14 @@ class SelectionsInput:
 
 @dataclass(frozen=True)
 class DataPoolScope:
-    """What a `DataPoolInput` covers in the loaded Data Pool."""
+    """What a `DataPoolInput` covers in the loaded Data Pool.
+
+    `dropped_without_channels` counts measurements left out for having none of
+    the channel types (`SelectionResolution`)."""
     channel_types: frozenset = frozenset()
     measurement_count: int = 0
     channel_count: int = 0
+    dropped_without_channels: int = 0
 
 
 @dataclass(frozen=True)
@@ -81,11 +85,14 @@ class SelectionScope:
     What one saved Selection covers in the loaded Data Pool, tacho left out.
     `channel_types` is what the count was narrowed to and what the planned save
     block keeps, so the dialog and the plan read one set of types.
+    `dropped_without_channels` counts matched measurements with no channel of
+    those types (`SelectionResolution`).
     """
     name: str
     measurement_count: int = 0
     channel_count: int = 0
     channel_types: frozenset = MAIN_INPUT_CHANNEL_TYPES
+    dropped_without_channels: int = 0
 
 
 @dataclass(frozen=True)
@@ -158,7 +165,8 @@ def resolve_data_pool_scope(
     """
     channel_types = frozenset(data_pool.channel_types) & MAIN_INPUT_CHANNEL_TYPES
     resolution = _resolve_in_pool(whole_pool_selection(), loaded_runs, sources_by_path, {}, channel_types)
-    return DataPoolScope(channel_types, resolution.measurement_count, resolution.channel_count)
+    return DataPoolScope(channel_types, resolution.measurement_count, resolution.channel_count,
+                         resolution.dropped_without_channels)
 
 
 def resolve_selection_scope(
@@ -176,7 +184,7 @@ def resolve_selection_scope(
     resolution = _resolve_in_pool(selection, loaded_runs, sources_by_path, schema,
                                   MAIN_INPUT_CHANNEL_TYPES)
     return SelectionScope(selection.name, resolution.measurement_count, resolution.channel_count,
-                          MAIN_INPUT_CHANNEL_TYPES)
+                          MAIN_INPUT_CHANNEL_TYPES, resolution.dropped_without_channels)
 
 
 def _plan_result_set(block_type: str, config: Any, selection: MeasurementSelection, *,

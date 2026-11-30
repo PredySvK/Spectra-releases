@@ -2,11 +2,11 @@
 The one owner of which curves a single graph holds (CONTEXT.md "Graph curves").
 
 A ``GraphCurves`` keeps the ``PlotModel`` a dock draws, the Trace filter mask
-and the visibility decision taken through it, how many overlays are drawn,
+and the visibility decision taken through it, how many further curves are drawn,
 which result sets were loaded onto the
-graph, the mask key the Filters panel last applied, and the restore still
-pending until the next base curve lands (a Refresh, or a tab reopened from a
-saved project). Every change goes
+graph, and the mask key the Filters panel last applied. No curve has a role
+of its own (#1072): the first curve held puts up the primary axis the others
+are placed against, and the title names every curve held. Every change goes
 through one of its operations and ends in exactly one ``on_change`` call, so a
 dock draws what changed and never edits the curves itself.
 
@@ -30,32 +30,36 @@ import weakref
 
 import numpy as np
 
+from core.block_kinds import PARAM_ORDER
 from core.channel_drop import build_drop_descriptor
 from core.data_block import read_display_meta
 from core.legend_config import LegendConfig
 from core.units import UnitPreferences
-from selection.channel_identity import build_channel_key
+from selection.channel_identity import ChannelKey
 from view_models.analysis_kinds import ANALYSIS_SPECTRUM
 
+from ._channel_record import ChannelRecord
+from ._curve_identity import resolve_curve_channel_key
 from ._display_settings import DisplaySettings
 from ._legend_settings import legend_reads_curve_metadata
+from ._moved_run import MovedRuns, build_moved_trace
 from ._graph_colours import HeldPens
-from ._plot_model import PlotModel, Trace
+from ._plot_model import Pen, PlotModel, Trace
 from ._display_rebuild import (
     build_trace_with_block_numbers,
     rebuild_amplitude_mode_display,
     rebuild_spectrum_with_display_settings,
-    rebuild_with_base,
+    rebuild_around_first,
     rebuild_with_domain,
     rebuild_with_legend,
     rebuild_with_units,
 )
 from ._plot_model_builder import (
-    build_base_model,
-    build_scaled_overlay_trace,
+    build_first_curve_model,
+    build_added_curve_trace,
     traces_kept_after_unload,
 )
-from ._trace_display import base_trace_index
+from ._graph_title import resolve_graph_title
 from ._visible_traces import (
     AcceptOutcome,
     Mask,
@@ -70,8 +74,9 @@ class CurvesReplaced:
 
     ``first_curve`` is True when the graph went from holding no model at all to
     holding one, the moment a Local Filter card's Channel facet first has
-    something to default onto. ``curves_added`` is True when a
-    ``coalesce_changes`` block ends holding more curves than it started with."""
+    something to default onto. ``curves_added`` is True when the change ends
+    holding more curves than it started with -- the first curve onto an empty
+    graph is an added curve like any other."""
 
     first_curve: bool = False
     curves_added: bool = False
@@ -106,14 +111,9 @@ CurvesChange = Union[CurvesReplaced, CurveAppended, CurvesCleared, BandRmsBandMo
 
 def build_trace_descriptor(trace: Trace) -> Dict[str, Any]:
     """The drag/persistence descriptor of one curve: what the graph shows it
-    as and where it came from."""
-    if trace.is_base:
-        label = trace.channel_name
-    else:
-        label = f"[{trace.file_name}] {trace.channel_name}".strip()
+    as and where it came from -- the same for every curve, the first one too."""
     return {
-        "is_base": trace.is_base,
-        "label": label,
+        "label": f"[{trace.file_name}] {trace.channel_name}".strip(),
         "unit": trace.unit,
         "meta_ref": trace.meta_ref,
         "result_set_id": trace.result_set_id,
@@ -149,33 +149,6 @@ class ResultSetLanding:
     adopted: int
 
 
-@dataclass(frozen=True)
-class PendingRestore:
-    """What a graph gets back once its next base curve lands.
-
-    Three states, told apart by name rather than by whether something is set:
-
-    * ``NOTHING_PENDING`` -- a fresh open. The graph and its title are left alone.
-    * ``from_refresh`` with no ``overlays`` -- a Refresh that had no overlay
-      to re-drop: the tab label catches up.
-    * ``overlays`` / ``result_set_ids`` -- re-drop these channel drop
-      descriptors and load these result sets again, whether a Refresh or a
-      reopened tab asked for them. Either can be set without the other.
-    """
-
-    overlays: Tuple[Dict[str, Any], ...] = ()
-    result_set_ids: Tuple[str, ...] = ()
-    from_refresh: bool = False
-
-
-NOTHING_PENDING = PendingRestore()
-
-
-def _overlay_key(descriptor: Dict[str, Any]) -> tuple:
-    # The same identity a channel drop dedupes on (orchestration's drop_key).
-    return build_channel_key(descriptor.get("file_path", ""), descriptor.get("channel_index", 0))
-
-
 def _is_user_channel(trace: Trace) -> bool:
     """Whether ``trace`` is the curve of a channel the user dropped or opened the
     graph on, an Adopted curve too: not only a set's, and it names a channel a
@@ -199,11 +172,11 @@ def _same_drawing(before: Optional[VisibleTraces], after: VisibleTraces) -> bool
     return (
         before is not None
         and len(before.draw) == len(after.draw)
-        and all(old is new for old, new in zip(before.draw, after.draw))
+        and all(old is new for old, new in zip(before.draw, after.draw, strict=True))
         and (before.hidden_reason, before.total, before.mask_passed, before.format_dropped,
-             before.third_axis_dropped)
+             before.format_reasons, before.third_axis_dropped)
         == (after.hidden_reason, after.total, after.mask_passed, after.format_dropped,
-            after.third_axis_dropped)
+            after.format_reasons, after.third_axis_dropped)
     )
 
 
@@ -217,6 +190,64 @@ def _weak_listener(callback: Optional[Callable[..., Any]]) -> Optional[Callable[
             return bound(*args, **kwargs) if bound is not None else None
         return call
     return callback
+
+
+def _curve_slot(trace: Trace) -> tuple:
+    """Which of its channel's curves ``trace`` is: its block kind and its
+    order -- an order-tracking run draws a cut per order plus an Overall Level
+    and a Residual of the same channel. A saved tab files a curve's
+    pen under it (``build_pen_records``)."""
+    order = (trace.compute_spec or {}).get(PARAM_ORDER)
+    return getattr(trace.block, "kind", None), None if order is None else float(order)
+
+
+def build_pen_records(traces: Iterable[Trace]) -> List[Dict[str, Any]]:
+    """The pens of one channel's curves as a saved tab writes them: per curve its
+    ``_curve_slot`` and carousel slot."""
+    records = []
+    for trace in traces:
+        kind, order = _curve_slot(trace)
+        records.append({"block_kind": kind, "order": order, "slot": trace.pen.slot})
+    return records
+
+
+def resolve_saved_pens(records: Optional[Iterable[Mapping[str, Any]]]) -> Optional[Dict[tuple, Optional[int]]]:
+    """``build_pen_records`` back as ``placing`` takes them; None for none saved
+    (a project saved before #1062) or records it cannot read."""
+    if not records:
+        return None
+    try:
+        return {
+            (record.get("block_kind"), None if record.get("order") is None else float(record["order"])):
+                None if record.get("slot") is None else int(record["slot"])
+            for record in records
+        }
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+@dataclass
+class _Replacement:
+    """What an open ``replacing_channel`` block may still replace: the
+    channel's held curves by ``_curve_slot``; ``first`` is the graph's first
+    curve when the block began, so its end knows whether another one became first."""
+
+    held: Dict[tuple, Trace]
+    first: Optional[Trace] = None
+
+    def take(self, trace: Trace) -> Optional[Trace]:
+        return self.held.pop(_curve_slot(trace), None)
+
+
+@dataclass(frozen=True)
+class _Placing:
+    """What an open ``placing`` block puts its curves at: the channel's saved
+    ``place`` in the legend and its saved pens by ``_curve_slot`` -- a slot;
+    a curve with none saved, or None (the first channel of a project saved
+    before #1072), keeps the next free one."""
+
+    place: int
+    pens: Optional[Mapping[tuple, Optional[int]]]
 
 
 @dataclass
@@ -239,24 +270,25 @@ CurveMetadataSource = Callable[[Sequence[Trace]], Sequence[Mapping[str, Any]]]
 class GraphCurves:
     """Which curves one graph holds, and every change to them."""
 
-    def __init__(self, on_change: Optional[Callable[[CurvesChange], None]] = None, *,
-                 base_curve_color: str) -> None:
-        self._base_curve_color = base_curve_color
+    def __init__(self, on_change: Optional[Callable[[CurvesChange], None]] = None) -> None:
         self._on_change = _weak_listener(on_change)
         self._model: Optional[PlotModel] = None
         self._mask: Mask = None
         self._visible: Optional[VisibleTraces] = None
-        self._overlay_count: int = 0
         self._loaded_result_set_ids: FrozenSet[str] = frozenset()
         self._pending_result_set_ids: FrozenSet[str] = frozenset()
         self._applied_mask_key: Optional[tuple] = None
-        self._awaited_restore: PendingRestore = NOTHING_PENDING
         self._batch: Optional[_Batch] = None
+        self._replacement: Optional[_Replacement] = None
+        self._placing: Optional[_Placing] = None
+        # The saved place of every channel a ``placing`` block put back, by
+        # channel key: where the next one of them goes (#1062).
+        self._places: Dict[tuple, int] = {}
         # The display settings last applied, for a rebuild that is not handed
-        # any (the base curve leaving with its result set, #757).
+        # any (the first curve leaving with its result set, #757).
         self._applied_settings: DisplaySettings = DisplaySettings()
         # The Band RMS band the user last dragged, in Hz: it describes the graph,
-        # so a Refresh or a new base curve finds it.
+        # so a Refresh or a new first curve finds it.
         self._band_rms_band: Optional[Tuple[float, float]] = None
         # Which parts the graph's Curve names are made of: it describes the graph,
         # so it outlives its curves and is stamped on every model held (plot §1.296).
@@ -292,11 +324,6 @@ class GraphCurves:
         return self._visible
 
     @property
-    def overlay_count(self) -> int:
-        """How many overlay curves are drawn."""
-        return self._overlay_count
-
-    @property
     def holds_result_content(self) -> bool:
         """Whether a result set is loaded onto this graph or queued for it.
         Ends with the last one unloaded or abandoned (#689)."""
@@ -329,19 +356,20 @@ class GraphCurves:
         return list(resolve_visible_traces(self._model, None, self._model.x_domain).draw)
 
     @property
-    def base_trace(self) -> Optional[Trace]:
-        """The base curve (the one flagged ``is_base``), or None when empty."""
+    def first_trace(self) -> Optional[Trace]:
+        """The first curve the graph holds, or None when empty."""
         if self.is_empty:
             return None
-        return self._model.traces[base_trace_index(self._model)]
+        return self._model.traces[0]
 
     @property
     def band_rms_curve(self) -> Optional[Trace]:
-        """The curve Band RMS measures: the base curve of a spectrum graph, or
-        None when the graph holds nothing it could measure."""
+        """The curve Band RMS measures: the first curve of a spectrum graph,
+        until the user can pick one; None when the graph holds nothing it
+        could measure."""
         if self.is_empty or self._model.analysis_kind != ANALYSIS_SPECTRUM:
             return None
-        return self.base_trace
+        return self.first_trace
 
     @property
     def legend_config(self) -> LegendConfig:
@@ -359,137 +387,77 @@ class GraphCurves:
             return []
         return [build_trace_descriptor(t) for t in self._model.traces]
 
-    def overlay_traces(self) -> List[Trace]:
-        """Every overlay curve that can be dropped again, once per channel.
-
-        The base curve is left out -- the graph recomputes it itself -- and so
-        is every other curve of the base channel: an "orders" graph draws one
-        curve per extracted order, and only order 1 is flagged is_base (#379).
-        Overlays are deduplicated by the same (file_path, channel_index): one
-        re-drop already asks for every configured order. An Adopted curve is
-        one of them: the channel stays the user's (§1.241). A curve only a
-        result set holds is not a channel to re-drop; it comes back by its id
-        (``PendingRestore.result_set_ids``, §1.31) instead."""
-        if self._model is None:
-            return []
-        # A base curve with no file_path (raw arrays, or one read off a result
-        # set) names no channel, so it cannot claim an overlay that also lacks
-        # one. A live base curve adopted into a result set still has its.
-        seen = {
-            _overlay_key(trace.meta_ref) for trace in self._model.traces
-            if trace.is_base and trace.meta_ref and trace.meta_ref.get("file_path")
-        }
-        overlays = []
-        for trace in self._model.traces:
-            if not trace.is_dropped_channel or not trace.meta_ref:
-                continue
-            key = _overlay_key(trace.meta_ref)
-            if key in seen:
-                continue
-            seen.add(key)
-            overlays.append(trace)
-        return overlays
-
     def user_channel_traces(self) -> List[Trace]:
-        """Every curve of a channel the user dropped or opened the graph on, once
-        per channel: the base curve first when it names a channel, then
-        ``overlay_traces``. A graph with no run of its own recomputes all of them
-        on Refresh (§1.288, #926); a base curve only a result set holds names none and
-        is only read again."""
+        """The first curve of every channel the user dropped or opened the graph
+        on, an Adopted curve's too, once per channel in legend order: an order
+        tracking graph draws one curve per extracted order, and one re-drop
+        already asks for every configured order (#379). Refresh recomputes all
+        of them (§1.288, #926); a curve only a result set holds names no channel
+        and comes back by its set's id (§1.31) instead."""
+        return [curves[0] for curves in self.user_channel_curves()]
+
+    def user_channel_curves(self) -> List[List[Trace]]:
+        """The curves of every channel the user dropped or opened the graph on,
+        an Adopted curve's too, one list per channel in legend order: what a
+        Save writes, each channel at its place with its curves' pens (#1062).
+        A curve only a result set holds comes back by its set's id instead."""
         if self._model is None:
             return []
-        base = next((t for t in self._model.traces if t.is_base), None)
-        lead = [base] if base is not None and _is_user_channel(base) else []
-        return lead + self.overlay_traces()
+        channels: Dict[tuple, List[Trace]] = {}
+        for trace in self._model.traces:
+            if _is_user_channel(trace):
+                channels.setdefault(resolve_curve_channel_key(trace), []).append(trace)
+        return list(channels.values())
+
+    def channel_records(self) -> List[ChannelRecord]:
+        """Every channel of ``user_channel_curves`` as a Save writes it, in
+        legend order: its address, its first curve's recipe and its curves'
+        pens (#1062) -- the record ``GraphSpectrogram`` gives too (#1063)."""
+        records = []
+        for curves in self.user_channel_curves():
+            first = curves[0]
+            meta = first.meta_ref or {}
+            records.append(ChannelRecord(
+                file_path=str(meta.get("file_path", "")),
+                channel_index=int(meta.get("channel_index", 0)),
+                channel_name=first.channel_name,
+                compute_spec=first.compute_spec,
+                pens=build_pen_records(curves),
+            ))
+        return records
+
+    def user_channel_keys(self) -> FrozenSet[ChannelKey]:
+        """The channel (``build_channel_key``) of every curve the user dropped
+        or opened the graph on, an Adopted curve's too: what a drop of the
+        same channel recomputes in place (#1058)."""
+        if self._model is None:
+            return frozenset()
+        return frozenset(resolve_curve_channel_key(t) for t in self._model.traces if _is_user_channel(t))
 
     def user_channel_drop_descriptors(self) -> List[Dict[str, Any]]:
         """The channel-drop payload of every ``user_channel_traces`` curve."""
         return [_build_channel_drop_descriptor(trace) for trace in self.user_channel_traces()]
 
-    def overlay_drop_descriptors(self) -> List[Dict[str, Any]]:
-        """The channel-drop payload of every ``overlay_traces`` curve, so a
-        re-drop puts it back the way the user did."""
-        return [_build_channel_drop_descriptor(trace) for trace in self.overlay_traces()]
-
     def channel_drop_descriptors(self) -> List[Dict[str, Any]]:
         """The channel-drop payload of every curve held that has a source
-        channel, base included -- what a drag out of the graph carries."""
+        channel -- what a drag out of the graph carries."""
         if self._model is None:
             return []
         return [_build_channel_drop_descriptor(t) for t in self._model.traces if t.meta_ref]
-
-    # -------------------------------------------------------- pending restore
-
-    def begin_refresh(self) -> None:
-        """A Refresh is in flight: when its base curve lands, whatever overlays
-        and result sets are on screen then come back
-        (``capture_overlays_before_reset``).
-        Nothing is captured now -- a channel dropped during the flight would
-        miss it and vanish (#285). A saved restore still pending is kept."""
-        self._awaited_restore = replace(self._awaited_restore, from_refresh=True)
-
-    def expect_saved_restore(
-        self, *, overlays: Iterable[Dict[str, Any]], result_set_ids: Iterable[str],
-    ) -> None:
-        """A tab reopened from a saved project gets ``overlays`` re-dropped and
-        ``result_set_ids`` loaded once its base curve lands."""
-        self._awaited_restore = replace(
-            self._awaited_restore,
-            overlays=tuple(overlays),
-            result_set_ids=tuple(result_set_ids),
-        )
-
-    def capture_overlays_before_reset(self) -> None:
-        """Add the overlays held right now, and the result sets loaded, to the
-        pending restore, just before a landing base curve resets the graph to
-        itself alone.
-
-        A no-op when nothing is pending (a fresh open keeps nothing). Merged by
-        channel rather than replaced, so a saved restore's overlays and the
-        ones on screen both come back, once. An overlay removed during a
-        Refresh is not held any more and so is not captured.
-
-        The loaded result sets stop counting as loaded here: the reset takes
-        their curves off the graph, and a set still counted would be skipped
-        by the very load that brings it back (#427)."""
-        if self._awaited_restore == NOTHING_PENDING:
-            return
-        merged = list(self._awaited_restore.overlays)
-        seen = {_overlay_key(d) for d in merged}
-        for descriptor in self.overlay_drop_descriptors():
-            if _overlay_key(descriptor) not in seen:
-                seen.add(_overlay_key(descriptor))
-                merged.append(descriptor)
-        awaited_ids = self._awaited_restore.result_set_ids
-        result_set_ids = awaited_ids + tuple(sorted(self._loaded_result_set_ids - set(awaited_ids)))
-        self._loaded_result_set_ids = frozenset()
-        self._awaited_restore = replace(
-            self._awaited_restore, overlays=tuple(merged), result_set_ids=result_set_ids,
-        )
-
-    def take_pending_restore(self) -> PendingRestore:
-        """What to give back now that the base curve landed; nothing is pending
-        afterwards."""
-        restore, self._awaited_restore = self._awaited_restore, NOTHING_PENDING
-        return restore
-
-    def abort_restore(self) -> None:
-        """The recompute will not land: forget the pending restore, or the next
-        unrelated base curve would re-drop it (audit 02, S3/3.9)."""
-        self._awaited_restore = NOTHING_PENDING
 
     # ----------------------------------------------------------------- writes
 
     def replace(self, model: PlotModel) -> None:
         """Hold ``model`` instead of whatever was there, its Curve names in this graph's legend configuration."""
-        first_curve = self.is_empty
+        held_before = self._held_count()
         if model.legend_config != self._legend_config and not self._reads_curve_metadata():
             model = rebuild_with_legend(model, self._legend_config)
         elif model.legend_config != self._legend_config:
             model = replace(model, legend_config=self._legend_config)  # _settle names the curves
         self._model = model
         self._settle()
-        self._notify(CurvesReplaced(first_curve=first_curve))
+        self._notify(CurvesReplaced(first_curve=held_before == 0,
+                                    curves_added=self._held_count() > held_before))
 
     def set_legend_config(self, config: LegendConfig) -> None:
         """Name every curve, held now or added later, by ``config`` (Legend Settings, plot §1.296)."""
@@ -505,38 +473,6 @@ class GraphCurves:
         the disk."""
         self._curve_metadata_source = source
 
-    def show_blocks(
-        self,
-        blocks: Sequence[Any],
-        settings: DisplaySettings = DisplaySettings(),
-    ) -> None:
-        """Show ``blocks`` as the graph's new base, dropping every curve held.
-
-        The first block is the base curve, built by its kind's rule as on an
-        empty graph (``add_curve``); every further block is an overlay, the
-        blocks of the first block's kind first -- the cuts of one order-tracking
-        run before its Overall Level and Residual curves. The
-        overlays on screen and the result sets loaded are captured first
-        (``capture_overlays_before_reset``), so a pending Refresh or saved
-        restore gets them back once this lands."""
-        self.capture_overlays_before_reset()
-        self._applied_settings = settings
-        first = blocks[0]
-        same_kind = [b for b in blocks[1:] if b.kind == first.kind]
-        others = [b for b in blocks[1:] if b.kind != first.kind]
-        self.replace(build_base_model(
-            first, settings, base_curve_color=self._base_curve_color,
-            x=first.primary_axis.values.astype(np.float64),
-            y=first.values.astype(np.float64),
-            source_label=first.name,
-            incoming_unit=first.value_unit,
-            source_meta=first.display_meta(),
-        ))
-        # The overlays land as one change, however many cuts one run has.
-        with self.coalesce_changes():
-            for block in same_kind + others:
-                self.add_curve(block=block, settings=settings)
-
     def add_curve(
         self,
         *,
@@ -550,15 +486,14 @@ class GraphCurves:
         result_set_id: str = "",
         block: Optional[Any] = None,
         settings: DisplaySettings = DisplaySettings(),
-        title: Optional[str] = None,
     ) -> Trace:
-        """Add one curve to the graph, deciding itself whether it becomes the
-        base curve or an overlay (CONTEXT.md "Graph curves", #272, #276).
+        """Add one curve to the graph (CONTEXT.md "Graph curves", #272, #276).
 
-        When empty, creates the base curve and a fresh PlotModel, notifying
-        CurvesReplaced(first_curve=True) so the dock sets up axes and grid.
-        When not empty, appends an overlay curve with carousel pen and
-        secondary axis routing, notifying CurveAppended.
+        When empty, the curve's kind gives the graph its frame -- a fresh
+        PlotModel, notifying CurvesReplaced(first_curve=True, curves_added=True) so the dock sets
+        up axes and grid. When not empty, the curve is appended, placed against
+        the primary axis, notifying CurveAppended. Either way it takes the
+        lowest free carousel pen.
         """
         if block is not None:
             x = block.primary_axis.values if x is None else x
@@ -571,12 +506,14 @@ class GraphCurves:
         self._applied_settings = settings
 
         if self.is_empty:
-            model = build_base_model(block, settings, result_set_id=result_set_id, title=title,
-                                     base_curve_color=self._base_curve_color, **curve)
+            model = build_first_curve_model(block, settings, result_set_id=result_set_id, **curve)
+            if self._placing is not None:
+                self._places[resolve_curve_channel_key(model.traces[0])] = self._placing.place
+                model.traces[0] = self._place(model.traces[0])
             self.replace(model)
-            return model.traces[0]
+            return self._model.traces[0]
 
-        return self._add_overlay(**curve, result_set_id=result_set_id, block=block, settings=settings)
+        return self._append_curve(**curve, result_set_id=result_set_id, block=block, settings=settings)
 
     @contextmanager
     def coalesce_changes(self) -> Iterator[None]:
@@ -603,12 +540,141 @@ class GraphCurves:
                         curves_added=self._held_count() > batch.held_before,
                     ))
 
+    @contextmanager
+    def replacing_channel(self, channel_key: ChannelKey) -> Iterator[bool]:
+        """Every curve added inside is a newer compute of the user's channel
+        ``channel_key`` (``build_channel_key``): it takes the place in the
+        legend and the pen of the held curve of that channel it stands for --
+        the same block kind and order -- and the channel's held curves none
+        took leave at the end (#1058). A curve
+        with no held counterpart is added as usual. An Adopted curve of the
+        channel gives the channel up and stays as its set's curve, which the
+        newer curve may merge into again (channel-drop §1.241, §1.242); a curve only
+        a set holds is never replaced. Inside a ``coalesce_changes`` block of
+        its own, so the whole replacement is one change.
+
+        It yields whether the graph still holds the channel as the user's
+        (``user_channel_keys``): a compute of one the user removed meanwhile
+        is not the caller's to add (#1068)."""
+        if self._replacement is not None:
+            raise RuntimeError("replacing_channel blocks do not nest")
+        held = channel_key in self.user_channel_keys()
+        with self.coalesce_changes():
+            self._replacement = self._begin_replacement(channel_key)
+            try:
+                yield held
+            finally:
+                replacement, self._replacement = self._replacement, None
+                self._end_replacement(replacement)
+
+    @contextmanager
+    def placing(self, place: int, pens: Optional[Mapping[tuple, Optional[int]]] = None) -> Iterator[None]:
+        """Every curve added inside is a curve of a channel a reopened tab gives
+        back at its saved ``place`` in the legend (#1062): it goes before every
+        curve placed later and after every other one, so the legend comes back
+        whatever order the computes land in. It takes the pen saved for it in
+        ``pens`` (by ``_curve_slot``: a carousel slot); a curve with none
+        saved takes the next free one. Inside a ``coalesce_changes``
+        block of its own, so the channel lands as one change."""
+        if self._placing is not None:
+            raise RuntimeError("placing blocks do not nest")
+        with self.coalesce_changes():
+            self._placing = _Placing(place, pens)
+            try:
+                yield
+            finally:
+                self._placing = None
+
+    def _place(self, trace: Trace, pens: Optional[HeldPens] = None) -> Trace:
+        """``trace`` with the pen an open ``placing`` block saved for it -- unless
+        a held curve in ``pens`` already uses that slot (an old project's first
+        channel, saved with no pen, landed first and took it): then ``trace``
+        keeps the next free one, so no two curves share a colour."""
+        placing = self._placing
+        if placing is None or placing.pens is None:
+            return trace
+        slot = placing.pens.get(_curve_slot(trace))
+        if slot is None or (pens is not None and pens.holds(slot)):
+            return trace
+        return replace(trace, pen=Pen(color="", width=trace.pen.width, slot=slot))
+
+    def _placed_index(self, trace: Trace) -> int:
+        """Where a placed ``trace`` goes: before the first curve placed later."""
+        place = self._placing.place
+        self._places[resolve_curve_channel_key(trace)] = place
+        for index, held in enumerate(self._model.traces):
+            if self._places.get(resolve_curve_channel_key(held), -1) > place and _is_user_channel(held):
+                return index
+        return len(self._model.traces)
+
+    def _begin_replacement(self, channel_key: ChannelKey) -> _Replacement:
+        held: Dict[tuple, Trace] = {}
+        if self._model is None or not self._model.traces:
+            return _Replacement(held)
+        traces = []
+        for trace in self._model.traces:
+            if _is_user_channel(trace) and resolve_curve_channel_key(trace) == channel_key:
+                if trace.adopted:
+                    trace = _release_channel(trace)
+                    self._notify(CurvesReplaced())
+                else:
+                    held.setdefault(_curve_slot(trace), trace)
+            traces.append(trace)
+        self._model.traces = traces
+        return _Replacement(held, first=traces[0])
+
+    def _end_replacement(self, replacement: _Replacement) -> None:
+        """The channel's curves no newer one took leave; when another curve
+        is first now, every curve is placed again around it."""
+        model = self._model
+        if model is None:
+            return
+        leaving = {id(trace) for trace in replacement.held.values()}
+        if leaving:
+            kept = [t for t in model.traces if id(t) not in leaving]
+            if not kept:
+                self._model = None
+                self._visible = None
+                self._notify(CurvesCleared())
+                return
+            model.traces = kept
+            self._notify(CurvesReplaced())
+        self._place_around_first(replacement.first)
+
+    def _place_around_first(self, first_before: Optional[Trace]) -> None:
+        """When the graph's first curve is no longer ``first_before`` -- it left,
+        was replaced, or another curve was put before it -- every curve is placed
+        again around the new first one, as if added in this order, and the
+        graph follows its X axis. The others keep their place and pen."""
+        model = self._model
+        if model is None or not model.traces or model.traces[0] is first_before:
+            return
+        self._model = rebuild_around_first(model, self._applied_settings)
+        self._follow_first_domain(self._model.traces[0])
+        self._notify(CurvesReplaced())
+
+    def _follow_first_domain(self, first: Trace) -> None:
+        """A first curve on another X quantity than the graph's -- an Overall
+        Level recomputed against time instead of rpm -- gives the graph its X
+        axis as it would have on an empty graph (``build_first_curve_model``); every
+        other curve is projected onto it where it can be (#1058)."""
+        model = self._model
+        if model is None or not first.x_quantity or not model.x_domain or first.x_quantity == model.x_domain:
+            return
+        frame = build_first_curve_model(
+            first.block, self._applied_settings,
+            x=first.x_raw if first.x_raw is not None else first.x, y=first.y_raw,
+            source_label=first.channel_name, incoming_unit=first.source_unit, source_meta=first.meta_ref,
+            compute_spec=first.compute_spec, x_quantity=first.x_quantity)
+        model = rebuild_with_domain(model, frame.x_domain)
+        self._model = replace(model, view=replace(
+            model.view, x_label=frame.view.x_label, x_unit=frame.view.x_unit, x_range=frame.view.x_range))
+
     def clear(self) -> None:
         """Drop every curve. The mask, the applied mask key and the result-set
         bookkeeping outlive it -- they describe the graph, not its curves."""
         self._model = None
         self._visible = None
-        self._overlay_count = 0
         self._notify(CurvesCleared())
 
     def move_band_rms_band(self, start: float, stop: float) -> None:
@@ -631,21 +697,25 @@ class GraphCurves:
             return
         self._notify(CurvesReplaced())
 
-    def _add_overlay(self, **overlay: Any) -> Trace:
-        """Build one overlay curve and append it, checked against what is
+    def _append_curve(self, **curve: Any) -> Trace:
+        """Build one curve after the first and append it, checked against what is
         already drawn instead of re-resolving the whole list.
 
-        ``overlay`` is ``build_scaled_overlay_trace``'s keyword arguments minus
-        the model and the overlay index, which come from here. The curve is
+        ``curve`` is ``build_added_curve_trace``'s keyword arguments minus
+        the model and the pen slot, which come from here. The curve is
         held even when hidden: hiding is a property of the view. Inside a
         ``coalesce_changes`` block it is only appended -- the block's end
         resolves what is drawn once for the whole batch."""
         batch = self._batch
         pens = batch.pens if batch is not None and batch.pens is not None else self._collect_pens()
 
-        trace = build_scaled_overlay_trace(
-            self._model, overlay_index=pens.free_index(), **overlay,
+        trace = build_added_curve_trace(
+            self._model, pen_slot=pens.free_index(), **curve,
         )
+        if self._replacement is not None and (held := self._replacement.take(trace)) is not None:
+            return self._put_in_place_of(held, trace)
+        if self._placing is not None:
+            return self._put_at_saved_place(self._place(trace, pens), pens)
         self._model.traces.append(trace)
 
         if batch is not None:
@@ -655,22 +725,56 @@ class GraphCurves:
             batch.changed = True
             return trace
 
+        renamed = False
         if self._reads_curve_metadata():  # outside a batch here
             # The new curve can renumber the graph's Parameter sets, so every name is read again.
             held = list(self._model.traces)
             self._name_by_curve_metadata()
             trace = self._model.traces[-1]
-            if any(new is not old for new, old in zip(self._model.traces[:-1], held)):
-                self._resolve()
-                self._notify(CurvesReplaced())
-                return trace
+            renamed = any(new is not old for new, old in zip(self._model.traces[:-1], held[:-1], strict=True))
+        # The new curve can change what the title says the graph holds; the
+        # dock puts the title up again on an append too, so it stays an append.
+        self._retitle()
+        if renamed:
+            self._resolve()
+            self._notify(CurvesReplaced())
+            return trace
 
         outcome = self._visible.accepts(trace, self._mask, self._model.x_domain)
         if outcome is AcceptOutcome.NEEDS_RENDER:
             self._resolve()
-        elif outcome is AcceptOutcome.DRAWN:
-            self._overlay_count += 1
         self._notify(CurveAppended(trace=trace, outcome=outcome))
+        return trace
+
+    def _put_at_saved_place(self, trace: Trace, pens: HeldPens) -> Trace:
+        """``trace`` at its saved place, inside the ``coalesce_changes`` block of
+        ``placing``; placed before every other curve, every curve is placed
+        again around it."""
+        model, batch = self._model, self._batch
+        if model is None or batch is None:
+            raise RuntimeError("a curve takes its saved place only inside placing")
+        index = self._placed_index(trace)
+        first_before = model.traces[0] if model.traces else None
+        model.traces.insert(index, trace)
+        pens.hold(trace.pen.slot)
+        batch.pens = pens
+        batch.changed = True
+        if index == 0:
+            self._place_around_first(first_before)
+            return self._model.traces[0]
+        return trace
+
+    def _put_in_place_of(self, held: Trace, trace: Trace) -> Trace:
+        """``trace`` where ``held`` stands, with its pen; inside the
+        ``coalesce_changes`` block of ``replacing_channel``. In the first
+        curve's place, every curve is placed around it at the block's end."""
+        model, replacement = self._model, self._replacement
+        if model is None or replacement is None:
+            raise RuntimeError("a curve takes a held curve's place only inside replacing_channel")
+        index = next(i for i, t in enumerate(model.traces) if t is held)
+        trace = replace(trace, pen=held.pen)
+        model.traces[index] = trace
+        self._notify(CurvesReplaced())
         return trace
 
     def rebuild_units(self, prefs: UnitPreferences) -> None:
@@ -692,68 +796,25 @@ class GraphCurves:
         """Every curve again in ``settings`` after an order cut / Overall Level RMS/Peak change."""
         self._rebuild_in(settings, rebuild_amplitude_mode_display)
 
+    def apply_moved_runs(self, moved: MovedRuns) -> bool:
+        """Every curve of a file that moved names the run it moved to
+        (``build_moved_trace``) and is named again in the legend; the numbers
+        stay. True when a curve changed."""
+        if self._model is None or not moved:
+            return False
+        traces = [build_moved_trace(trace, moved) for trace in self._model.traces]
+        if all(new is old for new, old in zip(traces, self._model.traces, strict=True)):
+            return False
+        self.replace(rebuild_with_legend(replace(self._model, traces=traces), self._legend_config))
+        return True
+
     def _rebuild_in(self, settings: DisplaySettings,
                     rebuild: Callable[[PlotModel, DisplaySettings], PlotModel]) -> None:
         """Every curve rebuilt from its raw data in ``settings``, which become the
-        ones a later rebuild (the base curve leaving) starts from (#757)."""
+        ones a later rebuild (the first curve leaving) starts from (#757)."""
         self._applied_settings = settings
         if self._model is not None:
             self.replace(rebuild(self._model, settings))
-
-    def remove_overlays(self, matches: Callable[[Trace], bool]) -> None:
-        """Drop every held overlay curve ``matches`` accepts, keeping the base
-        curve and every curve only a result set holds untouched -- a no-op
-        redraw when nothing matches. An Adopted curve loses only the channel
-        and stays as the curve its result set holds (§1.241). The caller
-        re-adds the channels through whatever gets them a real recompute
-        (``add_curve`` or a channel-drop path)."""
-        if self._model is None:
-            return
-        kept = []
-        changed = False
-        for trace in self._model.traces:
-            if not trace.is_dropped_channel or not matches(trace):
-                kept.append(trace)
-                continue
-            changed = True
-            if trace.adopted:
-                kept.append(_release_channel(trace))
-        if not changed:
-            return
-        self._model.traces = kept
-        self._settle()
-        self._notify(CurvesReplaced())
-
-    def remove_user_channels(self) -> bool:
-        """Drop every curve of a channel the user dropped or opened the graph on,
-        the base curve too, so a Refresh can drop them all again (#926). An
-        Adopted curve loses only the channel and stays as the curve its result
-        set holds (§1.241); every curve only a set holds stays. When the base
-        curve left, its place goes to the first curve left on the primary axis,
-        as when its set is unticked. True when that leaves the graph without a
-        curve: the curves are left as they were and the caller empties the
-        canvas."""
-        if self._model is None:
-            return False
-        kept = []
-        for trace in self._model.traces:
-            if not _is_user_channel(trace):
-                kept.append(trace)
-            elif trace.adopted:
-                kept.append(_release_channel(trace))
-        if all(a is b for a, b in zip(kept, self._model.traces)) and len(kept) == len(self._model.traces):
-            return False
-        if not kept:
-            return True
-        if any(t.is_base for t in kept):
-            self._model.traces = kept
-        else:
-            base_index = next((i for i, t in enumerate(kept) if t.axis == "primary"), 0)
-            self._model = rebuild_with_base(
-                replace(self._model, traces=kept), base_index, self._applied_settings)
-        self._settle()
-        self._notify(CurvesReplaced())
-        return False
 
     def request_result_sets(self, ids: Iterable[str]) -> None:
         """A read of ``ids`` has been queued: they count as accounted for
@@ -798,12 +859,11 @@ class GraphCurves:
 
     def unload_result_sets(self, ref_ids: Iterable[str]) -> bool:
         """Forget ``ref_ids`` (loaded and queued) and drop every curve only they
-        hold (Trace.result_set_id) -- the base curve too, since a loaded curve can
-        become the base one; an Adopted curve stays as the user's own (§1.243).
-        Its place goes to the first curve left
-        on the primary axis, else the first one left, and every curve is
-        rebuilt from its raw data in the display settings last applied,
-        placed against the new base as if added that way (#693, #757).
+        hold (Trace.result_set_id), the first one too; an Adopted curve stays as
+        the user's own (§1.243). The curves left keep their place and pen; when
+        the first one left, every curve is rebuilt from its raw data in the
+        display settings last applied, placed around the new first one as if
+        added that way (#693, #757).
         True when that leaves the graph without a curve: the curves are left
         as they were and the caller empties the canvas rather than rendering
         a model with none."""
@@ -813,34 +873,36 @@ class GraphCurves:
         if self._model is None:
             return False
         kept = traces_kept_after_unload(self._model.traces, ids)
-        if len(kept) == len(self._model.traces) and all(a is b for a, b in zip(kept, self._model.traces)):
+        if len(kept) == len(self._model.traces) and all(a is b for a, b in zip(kept, self._model.traces, strict=True)):
             return False
         if not kept:
             return True
-        if any(t.is_base for t in kept):
-            self._model.traces = kept
-        else:
-            base_index = next((i for i, t in enumerate(kept) if t.axis == "primary"), 0)
-            self._model = rebuild_with_base(
-                replace(self._model, traces=kept), base_index, self._applied_settings)
-        self._settle()
-        self._notify(CurvesReplaced())
+        self._hold(kept, self._model.traces[0])
         return False
 
     def merge_into_held_set(self, landed: Trace, set_curve: Optional[Trace]) -> bool:
         """The curve ``landed``, just computed, came after the result set that holds it as
         ``set_curve``: that curve becomes an Adopted curve -- the channel of
         ``landed`` is its too -- and ``landed`` is not kept, so the graph shows the
-        set's numbers once (#923, §1.242). True when it merged; a base curve or no
-        ``set_curve`` merges nothing."""
-        if self._model is None or set_curve is None or landed.is_base:
+        set's numbers once (#923, §1.242). True when it merged; no ``set_curve``
+        merges nothing."""
+        if self._model is None or set_curve is None:
             return False
+        first_before = self._model.traces[0]
         adopted = replace(set_curve, adopted=True,
                           meta_ref={**(set_curve.meta_ref or {}), **(landed.meta_ref or {})})
-        self._model.traces = [adopted if t is set_curve else t for t in self._model.traces if t is not landed]
-        self._settle()
-        self._notify(CurvesReplaced())
+        # The adopted set curve stays where it stood, the first one too.
+        self._hold([adopted if t is set_curve else t for t in self._model.traces if t is not landed],
+                   adopted if first_before is set_curve else first_before)
         return True
+
+    def _hold(self, traces: List[Trace], first_before: Trace) -> None:
+        """The graph holds ``traces`` now, as one change; when its first curve
+        is no longer ``first_before``, every curve is placed around the new one."""
+        self._model.traces = traces
+        with self.coalesce_changes():
+            self._place_around_first(first_before)
+            self._notify(CurvesReplaced())
 
     def _adopt_into_result_set(self, held_and_stored: Iterable[Tuple[Trace, Dict[str, Any]]],
                                result_set_id: str) -> None:
@@ -859,7 +921,7 @@ class GraphCurves:
                     held = build_trace_with_block_numbers(self._model, held, block, self._applied_settings)
                 held = replace(held, result_set_id=result_set_id, adopted=True)
             kept.append(held)
-        if all(new is old for new, old in zip(kept, self._model.traces)):
+        if all(new is old for new, old in zip(kept, self._model.traces, strict=True)):
             return
         self._model.traces = kept
         self._settle()
@@ -889,23 +951,35 @@ class GraphCurves:
             return  # inside a batch the end of coalesce_changes names them once
         named = rebuild_with_legend(self._model, self._legend_config, self._curve_metadata_source(self._model.traces))
         self._model.traces = [old if old.label == new.label else new
-                              for old, new in zip(self._model.traces, named.traces)]
+                              for old, new in zip(self._model.traces, named.traces, strict=True)]
 
     def _settle(self) -> None:
-        """After a change to which curves are held: their names, then what is drawn."""
+        """After a change to which curves are held: their names, the title, then what is drawn."""
         self._name_by_curve_metadata()
+        self._retitle()
         self._resolve()
+
+    def _retitle(self) -> bool:
+        """The title named after the curves held now (``resolve_graph_title``);
+        True when it changed."""
+        model = self._model
+        if model is None:
+            return False
+        title = resolve_graph_title(model)
+        if title == model.view.title:
+            return False
+        self._model = replace(model, view=replace(model.view, title=title))
+        return True
 
     def _resolve(self) -> None:
         self._visible = resolve_visible_traces(self._model, self._mask, self._model.x_domain)
-        self._overlay_count = sum(1 for t in self._visible.draw if not t.is_base)
 
     def _notify(self, change: CurvesChange) -> None:
         batch = self._batch
         if batch is not None:
             batch.changed = True
             batch.first_curve |= isinstance(change, CurvesReplaced) and change.first_curve
-            batch.pens = None  # a write other than _add_overlay's append
+            batch.pens = None  # a write other than _append_curve's append
             return
         if self._on_change is not None:
             self._on_change(change)

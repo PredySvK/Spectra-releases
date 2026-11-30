@@ -2,7 +2,7 @@
 # FILE: gui/workspace/secondary_axis.py
 # =====================================================================
 """
-The right-hand Y axis a GraphDock opens for an overlay curve whose unit cannot
+The right-hand Y axis a GraphDock opens for a curve whose unit cannot
 be reconciled with the primary axis (a Pa microphone trace on a g accelerometer
 graph).
 
@@ -202,7 +202,8 @@ class SecondaryAxis:
         self, trace: Trace, pen, *, in_legend: bool, x: np.ndarray,
         x_rule: AxisScreenRule, y_rule: AxisScreenRule,
     ) -> Optional[Any]:
-        """Draw one curve onto the secondary ViewBox with its own initial range.
+        """Draw one curve onto the secondary ViewBox and fit its Y range to
+        every curve on it.
         ``x`` is the curve's X as the dock draws it (the global X axis unit,
         issue #459), not ``trace.x``. ``x_rule`` / ``y_rule`` are the dock's
         screen rules right now, so a curve added while a Logarithmic axis is on
@@ -219,12 +220,15 @@ class SecondaryAxis:
 
         self._set_view_log_mode(x_rule, y_rule)
         curve_item.setLogMode(x_rule.logarithmic, y_rule.logarithmic)
-        self._fit_y_range([trace.y], y_rule)
+        # Fit to every curve on this axis, not just the new one: a second
+        # microphone at another level would otherwise push the first off
+        # screen (S02-1).
+        self._fit_y_range(self._curve_ys(), y_rule)
         self._take_sync_baselines()
 
         legend = self._plot_widget.plotItem.legend
         if legend is not None and in_legend:
-            # Suffixed so a mixed accel+mic overlay reads unambiguously -- the
+            # Suffixed so a mixed accel+mic graph reads unambiguously -- the
             # axis unit alone (Pa vs g) is not a reliable enough cue once two
             # physical domains share one graph.
             legend.addItem(curve_item, f"{trace.label}  ▸ right axis")
@@ -245,11 +249,17 @@ class SecondaryAxis:
             return
         self._plot_widget.plotItem.vb.updateAutoRange()
         self._set_view_log_mode(x_rule, y_rule)
-        curves = [item for item in self._view_box.addedItems if isinstance(item, pg.PlotDataItem)]
-        for curve_item in curves:
+        for curve_item in self._curves():
             curve_item.setLogMode(x_rule.logarithmic, y_rule.logarithmic)
-        self._fit_y_range([curve_item.getOriginalDataset()[1] for curve_item in curves], y_rule)
+        self._fit_y_range(self._curve_ys(), y_rule)
         self._take_sync_baselines()
+
+    def _curves(self) -> List[pg.PlotDataItem]:
+        return [item for item in self.iter_curves() if isinstance(item, pg.PlotDataItem)]
+
+    def _curve_ys(self) -> List[Optional[np.ndarray]]:
+        """Native Y of every curve on this axis (the fit takes them to screen)."""
+        return [curve_item.getOriginalDataset()[1] for curve_item in self._curves()]
 
     def _set_view_log_mode(self, x_rule: AxisScreenRule, y_rule: AxisScreenRule) -> None:
         # The ViewBox uses its log mode only to bound the range it accepts.

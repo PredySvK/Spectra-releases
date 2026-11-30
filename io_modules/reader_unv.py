@@ -97,8 +97,8 @@ def _build_channel_metadata(
     own decoding and its own defaults for absent fields."""
     unique_name = f"Set #{index}: {id1}" if id1 else f"Set #{index}: {id5}"
 
-    # One classification rule for all readers, shared with apply_unit_overrides
-    # via core.units (audit 02 finding 7.4): three hand-rolled copies disagreed,
+    # One classification rule for all readers, in core.units
+    # (audit 02 finding 7.4): three hand-rolled copies disagreed,
     # so a tacho in Hz/rad/s read as an accelerometer and got DC-removed.
     # func_type 5 is a UNV-only tacho encoding core.units cannot see from
     # unit/name.

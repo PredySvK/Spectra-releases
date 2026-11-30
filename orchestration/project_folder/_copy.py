@@ -77,7 +77,7 @@ def run_project_folder_copy(job_runner: JobRunner, session: ProjectSession,
     return job_runner.submit(
         "Save As: copy project folder",
         [job_step("Copying the project folder", copy_result_sets,
-                  list(plan.copies) + list(plan.workbook_copies))],
+                  plan.every_copy)],
         max_parallel=1,
         cancel_token_keyword="cancel_token",
         progress_keyword="progress_fn",

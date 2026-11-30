@@ -49,8 +49,8 @@ def select_data(combo: QComboBox, value) -> None:
     combo.setCurrentIndex(index if index >= 0 else 0)
 
 
-def fill_result_table(table: QTableWidget, labels: Sequence[str],
-                      rows: Sequence[Tuple[Sequence[str], bool]], red: str) -> None:
+def fill_channel_preview(table: QTableWidget, labels: Sequence[str],
+                         rows: Sequence[Tuple[Sequence[str], bool]], red: str) -> None:
     """
     Fills a table whose columns fit their contents with `rows` of (texts,
     shown red). The columns fit once at the end: refitting them after every

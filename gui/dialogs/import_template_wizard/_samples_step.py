@@ -3,7 +3,8 @@ The wizard's step 1, "Samples and what it is": the sample list (add,
 remove, the offer of the folder's further files of the same suffix) and the
 questions the files cannot answer. A question that does not apply to the data
 kind is hidden, not greyed; Simulation / Measurement and the amplitude in the
-file start unanswered.
+file start unanswered. A spectrum's Source format is proposed from the
+heading's unit; with PSD the amplitude shows RMS, greyed (a PSD is always RMS).
 """
 
 import os
@@ -19,9 +20,12 @@ from core.import_template import (
     AMPLITUDE_FROM_HEADER, DATA_KIND_ORDER_CUT, DATA_KIND_ORDER_RESIDUAL, DATA_KIND_OVERALL_LEVEL, DATA_KIND_SPECTRUM,
     DATA_KIND_TIME_SIGNAL,
 )
+from core.source_amplitude import SOURCE_AMPLITUDE_RMS
+from core.source_format import SOURCE_FORMAT_LINEAR, SOURCE_FORMAT_POWER, SOURCE_FORMAT_PSD
 from orchestration.import_template import TemplateWizardJobs
 from view_models.import_template import (
-    QUESTION_AMPLITUDE, QUESTION_ORIGIN, QUESTION_TIME, QUESTION_VALUES, TIME_FIXED_RATE, TIME_FROM_COLUMN,
+    QUESTION_AMPLITUDE, QUESTION_ORIGIN, QUESTION_SOURCE_FORMAT, QUESTION_TIME, QUESTION_VALUES, TIME_FIXED_RATE,
+    TIME_FROM_COLUMN,
     TIME_RATE_FROM_TEXT, SamplePreview, TemplateWizard,
 )
 
@@ -38,8 +42,10 @@ _DATA_KIND_LABELS = (
 _ORIGINS = ((True, "Simulation (MASTA, ANSYS…)"), (False, "Measurement processed by another tool"))
 _TIME_SOURCES = ((TIME_FROM_COLUMN, "The first column is time"), (TIME_FIXED_RATE, "No time column, sample rate:"),
                  (TIME_RATE_FROM_TEXT, "The sample rate is in a text (picked on step 3)"))
-_ROW_LABELS = {QUESTION_ORIGIN: "Origin", QUESTION_VALUES: "Values", QUESTION_AMPLITUDE: "Amplitude in the file",
-               QUESTION_TIME: "Time"}
+_SOURCE_FORMATS = ((SOURCE_FORMAT_LINEAR, "Linear (g)"), (SOURCE_FORMAT_POWER, "Power (g²)"),
+                   (SOURCE_FORMAT_PSD, "PSD (g²/Hz)"))
+_ROW_LABELS = {QUESTION_ORIGIN: "Origin", QUESTION_VALUES: "Values", QUESTION_SOURCE_FORMAT: "Format in the file",
+               QUESTION_AMPLITUDE: "Amplitude in the file", QUESTION_TIME: "Time"}
 _SINGLE_SAMPLE_HINT ="One sample cannot show what changes between files. Add another file if you have one."
 
 
@@ -158,6 +164,21 @@ class SamplesStep(QWidget):
         values.addStretch(1)
         form.addRow(_ROW_LABELS[QUESTION_VALUES], self.values_row)
 
+        self.source_format_row = QWidget()
+        source_format = QVBoxLayout(self.source_format_row)
+        source_format.setContentsMargins(0, 0, 0, 0)
+        box, self.source_format_group, self.source_format_buttons = _radios(
+            _SOURCE_FORMATS, lambda chosen: self.jobs.answer(source_format=chosen))
+        source_format.addWidget(box)
+        self.source_format_guess = _grey()
+        source_format.addWidget(self.source_format_guess)
+        self.source_format_warning = QLabel()     # a warning only: the answer still wins (import-template §1.318)
+        self.source_format_warning.setWordWrap(True)
+        self.source_format_warning.setStyleSheet(f"color:{RED};")
+        self.source_format_warning.setVisible(False)
+        source_format.addWidget(self.source_format_warning)
+        form.addRow(_ROW_LABELS[QUESTION_SOURCE_FORMAT], self.source_format_row)
+
         self.amplitude_row = QWidget()
         self.amplitude_row.setObjectName("WizardAmplitude")  # Help figure target
         amplitude = QVBoxLayout(self.amplitude_row)
@@ -168,6 +189,11 @@ class SamplesStep(QWidget):
         amplitude.addWidget(box)
         self.header_reason = _grey()
         amplitude.addWidget(self.header_reason)
+        self.amplitude_warning = QLabel()     # a warning only: the fixed answer still wins (import-template §1.222)
+        self.amplitude_warning.setWordWrap(True)
+        self.amplitude_warning.setStyleSheet(f"color:{RED};")
+        self.amplitude_warning.setVisible(False)
+        amplitude.addWidget(self.amplitude_warning)
         form.addRow(_ROW_LABELS[QUESTION_AMPLITUDE], self.amplitude_row)
 
         self.channel_type = QComboBox()
@@ -205,7 +231,18 @@ class SamplesStep(QWidget):
         self.kind_guess.setVisible(bool(self.kind_guess.text()))
         _check(self.origin_group, self.origin_buttons, answers.simulated)
         _check(self.values_group, self.values_buttons, answers.values_in_db)
-        _check(self.amplitude_group, self.amplitude_buttons, answers.amplitude or None)
+        _check(self.source_format_group, self.source_format_buttons, answers.source_format)
+        guessed, cell = wizard.source_format_guess
+        self.source_format_guess.setText(f"proposed from '{cell}'" if guessed and guessed == answers.source_format
+                                         else "")
+        self.source_format_guess.setVisible(bool(self.source_format_guess.text()))
+        fixed_rms = wizard.is_amplitude_fixed_rms     # a PSD is always RMS: shown, not asked
+        _check(self.amplitude_group, self.amplitude_buttons,
+               SOURCE_AMPLITUDE_RMS if fixed_rms else answers.amplitude or None)
+        for value, button in self.amplitude_buttons.items():
+            if fixed_rms or value != AMPLITUDE_FROM_HEADER:     # whether "From the header" fits is the preview's
+                button.setEnabled(not fixed_rms)
+        self.amplitude_row.setToolTip("A PSD is always RMS." if fixed_rms else "")
         _check(self.time_group, self.time_buttons, answers.time_source)
         for widget, value in ((self.db_reference, answers.db_reference), (self.sample_rate, answers.sample_rate)):
             if widget.value() != value:
@@ -221,6 +258,7 @@ class SamplesStep(QWidget):
         questions = wizard.resolve_questions()
         unanswered = wizard.resolve_unanswered_questions()
         for question, row in ((QUESTION_ORIGIN, self.origin_row), (QUESTION_VALUES, self.values_row),
+                              (QUESTION_SOURCE_FORMAT, self.source_format_row),
                               (QUESTION_AMPLITUDE, self.amplitude_row), (QUESTION_TIME, self.time_row)):
             self.form.setRowVisible(row, question in questions)
             label = self.form.labelForField(row)
@@ -230,13 +268,20 @@ class SamplesStep(QWidget):
             label.setToolTip("Not answered yet: Next stays off until it is." if question in unanswered else "")
 
     def show_preview(self, wizard: TemplateWizard, preview: Optional[SamplePreview]) -> None:
-        """What only the preview knows: whether "From the header" fits, and the automatic channel type."""
-        reason = wizard.resolve_header_amplitude_problem(preview)
+        """What only the preview knows: whether "From the header" fits, a header the fixed answer contradicts, the automatic channel type."""
+        reason = "" if wizard.is_amplitude_fixed_rms else wizard.resolve_header_amplitude_problem(preview)
         header = self.amplitude_buttons[AMPLITUDE_FROM_HEADER]
-        header.setEnabled(not reason)
+        header.setEnabled(not reason and not wizard.is_amplitude_fixed_rms)
         header.setToolTip(reason)
         self.header_reason.setText(f"'From the header' does not fit: {reason}." if reason else "")
         self.header_reason.setVisible(bool(reason))
+        warning = wizard.resolve_fixed_amplitude_warning(preview)
+        self.amplitude_warning.setText(f"{warning[0].upper()}{warning[1:]}. Choose 'From the header' if the "
+                                       f"headers are right." if warning else "")
+        self.amplitude_warning.setVisible(bool(warning))
+        warning = wizard.resolve_source_format_warning(preview)
+        self.source_format_warning.setText(f"{warning[0].upper()}{warning[1:]}." if warning else "")
+        self.source_format_warning.setVisible(bool(warning))
         automatic = "Automatic"
         if preview is not None and preview.automatic_channel_type:
             label = dict(CHANNEL_TYPE_LABELS).get(preview.automatic_channel_type, preview.automatic_channel_type)

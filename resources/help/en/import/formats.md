@@ -44,7 +44,7 @@ The first column is a time vector when its name is `time`, `elap_time`, `time1`,
 
 ## .ldsf
 
-A raw time recording saved by Simcenter Testlab, read without Testlab. One stream of channels sharing one sampling rate.
+A raw time recording saved by Simcenter Testlab, read without Testlab. The channels share one stream and one sampling rate, or (format version 10) each channel has a stream of its own.
 
 | Field | Read from |
 |---|---|
@@ -58,10 +58,11 @@ Only what has been checked against Testlab's own UNV export is read:
 
 | Supported | Samples stored as |
 |---|---|
+| format version 10 (recordings from TecWare ConForm), including channels Testlab computed into the file, e.g. an excitation frequency in rpm or an order-tracked RMS | 32-bit floats, converted to the channel's unit (`g`, `rpm`, `Pa`, …) |
 | format version 13 (e.g. signals generated in Testlab) | 32-bit floats in engineering units |
 | format version 21 (recordings from a measurement front-end) | 24-bit integers with a scale, converted to the channel's unit (`g`, `rpm`, …) |
 
-Not read yet: other sample types (16-bit or 32-bit integers, 64-bit floats), more than one stream (channels with different sampling rates), other format versions. Such a file is skipped and does not appear in the Data Pool. Sensitivity, range and front-end serial numbers stored in the file are not shown.
+Not read yet: other sample types (16-bit or 32-bit integers, 64-bit floats), other format versions. Such a file is skipped and does not appear in the Data Pool. Sensitivity, range and front-end serial numbers stored in the file are not shown.
 
 ## .hdf
 

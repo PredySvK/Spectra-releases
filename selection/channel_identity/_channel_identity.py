@@ -69,8 +69,8 @@ def is_channel_name_unique(clean_target: str,
 
     A file can hold two channels with the same name (two "Mic" columns in one
     ASC export). When that happens, a stripped-name fallback must not fire --
-    it cannot tell the columns apart, so a correction filed under one column's
-    exact reader label would otherwise leak onto the other (#423). Unknown
+    it cannot tell the columns apart, so a name meant for one column's
+    exact reader label would otherwise land on the other (#423). Unknown
     (no channels supplied) is treated as unique: nothing here contradicts it.
     """
     matches = sum(
@@ -80,18 +80,17 @@ def is_channel_name_unique(clean_target: str,
     return matches <= 1
 
 
-def resolve_stripped_override(channel_label: str,
-                               channel_identities: Iterable[Tuple[str, str]]) -> Optional[str]:
+def resolve_channel_label(channel_label: str,
+                          channel_identities: Iterable[Tuple[str, str]]) -> Optional[str]:
     """
-    Which channel (by its key in `channel_identities`) an override filed
-    under `channel_label` belongs to, or None if it belongs to none of them.
+    Which channel (by its key in `channel_identities`) `channel_label` names,
+    or None if it names none of them.
 
     An exact key match always wins. Failing that, the stripped-name fallback
-    (for a correction filed under the plain name while the channel is keyed
-    by the reader's "Set #N: "/"Col #N: " label, or vice versa) only fires
-    when exactly one channel in `channel_identities` shares that stripped
-    identity -- two same-named channels must not both claim a correction
-    meant for just one of them (#423).
+    (a plain name while the channel is keyed by the reader's "Set #N: " /
+    "Col #N: " label, or vice versa) only fires when exactly one channel in
+    `channel_identities` shares that stripped identity -- a plain name must
+    not pick one of two same-named channels (#423).
     """
     identities = list(channel_identities)
     for key, _ in identities:
@@ -109,37 +108,12 @@ def resolve_stripped_override(channel_label: str,
 
 
 
-def resolve_unit_correction(channel_label: str,
-                            overrides: Mapping[str, str],
-                            channel_identities: Iterable[Tuple[str, str]]) -> Optional[str]:
-    """
-    The corrected unit filed for the channel `channel_label`, or None.
-
-    The same decision `resolve_stripped_override` makes from the other side
-    (which channel does a correction belong to), asked from the channel's:
-    an override filed under exactly this label always applies, even without a
-    channel inventory; otherwise the label is first resolved to its inventory
-    channel (it may be the plain name of a channel keyed by reader label), and
-    an override applies only when `resolve_stripped_override` assigns it to
-    that very channel -- so a plain
-    name never reaches one of two same-named columns (#423), and an empty
-    inventory applies no stripped-name correction at all.
-    """
-    if channel_label in overrides:
-        return overrides[channel_label]
-    identities = list(channel_identities)
-    channel_key = resolve_stripped_override(channel_label, identities)
-    if channel_key is None:
-        return None
-    if channel_key in overrides:
-        return overrides[channel_key]
-    for override_label, unit in overrides.items():
-        if resolve_stripped_override(override_label, identities) == channel_key:
-            return unit
-    return None
+# Which channel of which file: the file path and the reader's channel index
+# (`build_channel_key`).
+ChannelKey = Tuple[str, int]
 
 
-def build_channel_key(file_path: str, channel_index: Any) -> Tuple[str, int]:
+def build_channel_key(file_path: str, channel_index: Any) -> ChannelKey:
     """
     The one hashable key that tells a channel of a file from every other one.
 

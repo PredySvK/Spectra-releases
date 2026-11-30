@@ -374,24 +374,6 @@ def discover_measurement_files(directory_path: str, templates: Optional[Tuple[An
     return sorted(path for path in set(discovered_files) if is_measurement_file(path, templates))
 
 
-def discover_measurement_folders(root_path: str) -> List[str]:
-    """
-    Every directory at or below root_path that directly holds at least one
-    supported measurement file.
-
-    Lets a single "Add to Data Pool" click on a parent folder (e.g. a dataset
-    root with per-run subfolders) expand into one entry per leaf folder,
-    so a parent-folder pick and hand-picking every child folder behave
-    identically downstream. A folder is only listed if it has files directly
-    in it; an empty organizational folder (no measurements anywhere below it)
-    contributes nothing, same as today's non-recursive scan of an empty folder.
-    """
-    return sorted(
-        dirpath for dirpath, _dirnames, _filenames in os.walk(root_path)
-        if discover_measurement_files(dirpath)
-    )
-
-
 def holds_measurement_suffix(directory: str) -> bool:
     """
     Whether a folder directly holds a file with a measurement suffix.

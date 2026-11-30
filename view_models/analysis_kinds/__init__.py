@@ -21,7 +21,9 @@ Architecture:
   resolve_dsp_choices_of_config (by DSP config DTO class) give a DSP kind's
   DspChoices -- every DSP parameter's ParameterChoices as ordered (label,
   value) pairs with label <-> value translation and the default (the DTO's
-  field default), and its tracking StepRule per tracking mode. An editor of
+  field default), its tracking StepRule per tracking mode and the NumberRule
+  of a free number shown in other units than the DTO keeps (the Exponential
+  parameter in percent). An editor of
   DSP parameters reads its lists from here instead of carrying a copy
  .
 - Ribbon DSP fields: resolve_ribbon_dsp_fields gives the saved controls of a
@@ -65,6 +67,7 @@ from ._analysis_mode import (
 )
 from ._dsp_choices import (
     DspChoices,
+    NumberRule,
     ParameterChoices,
     StepRule,
     resolve_dsp_choices,
@@ -79,11 +82,12 @@ from ._ribbon_dsp_fields import (
     resolve_ribbon_dsp_fields,
 )
 from ._open_plan import (
-    SKIP_CAPACITY, SKIP_IMPORTED, OpenPlan, resolve_channel_analysis_kind, resolve_open_plan,
+    SKIP_IMPORTED, OpenPlan, resolve_channel_analysis_kind, resolve_open_plan,
 )
 
 __all__ = [
     "DspChoices",
+    "NumberRule",
     "ParameterChoices",
     "StepRule",
     "resolve_dsp_choices",
@@ -104,7 +108,6 @@ __all__ = [
     "ANALYSIS_MODE_TOOLS",
     "ANALYSIS_MODE_WORKFLOW",
     "OpenPlan",
-    "SKIP_CAPACITY",
     "SKIP_IMPORTED",
     "resolve_open_plan",
     "resolve_channel_analysis_kind",

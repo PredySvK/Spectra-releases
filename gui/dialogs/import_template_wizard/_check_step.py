@@ -8,7 +8,6 @@ duplicate curves (the first sample, on a worker); its choice is written into
 the template as the sheets and channels it reads.
 """
 
-import os
 from typing import Optional
 
 from PySide6.QtCore import Signal
@@ -17,18 +16,18 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from core.import_template import DATA_KIND_ORDER_CUT
 from orchestration.import_template import TemplateWizardJobs
 from view_models.import_template import (
-    ENDING_LIBRARY, ENDING_MISFIT, ENDING_PROJECT, SamplePreview, TemplateWizard, resolve_kept_copies,
+    ENDING_LIBRARY, ENDING_MISFIT, ENDING_PROJECT, SamplePreview, TemplateWizard, build_read_channel_preview,
+    resolve_kept_copies,
 )
 
-from ._choices import AMPLITUDE_LABELS, fill_combo, fill_result_table
+from ._choices import AMPLITUDE_LABELS, fill_combo, fill_channel_preview
 from ._sample_grid import RED
 
 _ENDING_NOTES = {
     ENDING_LIBRARY: "Saving puts the template into your library and adds the files with it.",
-    ENDING_MISFIT: ("Overwrite replaces the template under its name (and re-reads its files); Save as new puts it "
+    ENDING_MISFIT: ("Apply replaces the project's copy of the template (and re-reads its files); Save as new puts it "
                     "into your library under a new name. The files that fit are then added."),
     ENDING_PROJECT: ("Apply replaces the project's copy of the template: you see what it changes before the files "
                      "it reads are read again."),
@@ -64,16 +63,16 @@ class CheckStep(QWidget):
         self.summary.setObjectName("WizardSummary")  # Help figure target
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
-        self.results = QTableWidget()
-        self.results.setObjectName("WizardCheckResults")  # Help figure target
-        self.results.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.results.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.results.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.results.verticalHeader().setVisible(False)
-        self.results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.results.horizontalHeader().setStretchLastSection(True)
-        self.results.cellClicked.connect(self._on_row)
-        layout.addWidget(self.results, 1)
+        self.channel_preview = QTableWidget()
+        self.channel_preview.setObjectName("WizardCheckResults")  # Help figure target
+        self.channel_preview.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.channel_preview.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.channel_preview.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.channel_preview.verticalHeader().setVisible(False)
+        self.channel_preview.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.channel_preview.horizontalHeader().setStretchLastSection(True)
+        self.channel_preview.cellClicked.connect(self._on_row)
+        layout.addWidget(self.channel_preview, 1)
         layout.addWidget(self._build_advanced())
 
     def _build_advanced(self) -> QGroupBox:
@@ -128,26 +127,9 @@ class CheckStep(QWidget):
     def show_preview(self, wizard: TemplateWizard, preview: Optional[SamplePreview]) -> None:
         if preview is None:
             return
-        ordered = wizard.answers.data_kind == DATA_KIND_ORDER_CUT
-        labels = ["File", "Sheet", "Channel"] + (["Order"] if ordered else []) + ["X unit", "Unit", "Points",
-                                                                                  "Problem"]
-        rows = []
-        for channel in preview.channels:
-            order = [f"{channel.order:g}" if channel.order is not None else ""] if ordered else []
-            rows.append(((channel.path, channel.sheet, channel.x_column, channel.y_column),
-                         [os.path.basename(channel.path), channel.sheet, channel.name] + order
-                         + [channel.x_unit, channel.unit, str(channel.points), channel.problem],
-                         bool(channel.problem)))
-        blank = [""] * (len(labels) - 4)
-        for skipped in preview.skipped_sheets:
-            rows.append(((skipped.path, skipped.sheet, -1, -1),
-                         [os.path.basename(skipped.path), skipped.sheet, "— skipped sheet —"] + blank
-                         + [skipped.reason], True))
-        for path, reason in preview.misfits:
-            rows.append(((path, "", -1, -1), [os.path.basename(path), "", "— the file does not fit —"] + blank
-                         + [reason], True))
-        self._rows = [key for key, _, _ in rows]
-        fill_result_table(self.results, labels, [(values, red) for _key, values, red in rows], RED)
+        table = build_read_channel_preview(wizard.template, preview)
+        self._rows = list(table.keys)
+        fill_channel_preview(self.channel_preview, table.labels, table.rows, RED)
         bad = sum(1 for channel in preview.channels if channel.problem)
         read = sum(1 for sheet in preview.sheets if not sheet.skipped)
         self.summary.setText(

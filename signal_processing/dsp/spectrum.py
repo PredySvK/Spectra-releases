@@ -16,7 +16,7 @@ workflow engine -- it only calls the steps in order and
 does not know frame_fft's batch size exists.
 """
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 import numpy as np
 

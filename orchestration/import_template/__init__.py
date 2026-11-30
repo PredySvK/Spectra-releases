@@ -8,7 +8,8 @@ orchestration.import_template -- the import wizard's background work, in order.
   action can be used (`resolve_action_problems`). It keeps every result with the
   question it answers, so one rule says what still holds (`is_preview_current`).
   Why Next is off is `resolve_step_problem`; `on_change` gets one of the
-  `SAMPLES_*` kinds.
+  `SAMPLES_*` kinds. Step 3's commands go to `TemplateWizard.slots` directly and
+  come back through its listener.
 
 What does NOT belong here: the wizard's state and the preview's computation
 (view_models/import_template), reading the sample (io_modules/import_template),
@@ -16,6 +17,7 @@ the widgets and the preview's delay while typing (gui/dialogs/import_template_wi
 """
 
 from orchestration.import_template._wizard_jobs import (
+    PREVIEW_PAUSE_MS,
     SAMPLES_CHANGED,
     SAMPLES_CHOICE,
     SAMPLES_DUPLICATES,
@@ -23,10 +25,12 @@ from orchestration.import_template._wizard_jobs import (
     SAMPLES_OPENED,
     SAMPLES_PREVIEW,
     SAMPLES_ROLES,
+    SAMPLES_SELECTED,
     TemplateWizardJobs,
 )
 
 __all__ = [
+    "PREVIEW_PAUSE_MS",
     "SAMPLES_CHANGED",
     "SAMPLES_CHOICE",
     "SAMPLES_DUPLICATES",
@@ -34,5 +38,6 @@ __all__ = [
     "SAMPLES_OPENED",
     "SAMPLES_PREVIEW",
     "SAMPLES_ROLES",
+    "SAMPLES_SELECTED",
     "TemplateWizardJobs",
 ]

@@ -23,6 +23,7 @@ from signal_processing.evaluation import EVALUATIONS
 NO_DOCK_MESSAGE = "No graph is open."
 UNSUPPORTED_MESSAGE = "This dock has no curves Evaluation supports."
 EVALUATING_MESSAGE = "Evaluating…"
+CANCELLED_MESSAGE = "Evaluation cancelled."
 
 # Shown in place of a table that holds no row for the current Amplitude.
 _EMPTY_TABLE_MESSAGES = {
@@ -83,10 +84,6 @@ class EvaluationCardState:
     def is_known(self) -> bool:
         """Whether this version knows the focused dock's Evaluation (§1.259 point 3)."""
         return self.evaluation_name in EVALUATIONS
-
-    @property
-    def stale(self) -> bool:
-        return self._stale
 
     @property
     def table(self) -> Optional[EvaluationTable]:
@@ -206,6 +203,14 @@ class EvaluationCardState:
         if not self._accepts(run):
             return False
         self._show(f"Evaluation failed: {message}")
+        return True
+
+    def land_cancelled(self, run: EvaluationRun) -> bool:
+        """The user cancelled `run`; True when the card now says so -- in
+        place of the table it was to replace (#1097)."""
+        if not self._accepts(run):
+            return False
+        self._show(CANCELLED_MESSAGE)
         return True
 
     # ---- private -------------------------------------------------------------

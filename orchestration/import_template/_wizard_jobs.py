@@ -4,29 +4,37 @@ port -- reading the samples (at opening, when files are added, and again when
 the text format changes), the further files of the first sample's kind, and the
 preview of every sample -- and the one rule for whether the preview still holds.
 
-The preview is kept with the question it answers (the template and the
-samples' revision); it holds while the wizard asks the same question. One that
+Whether and when the preview runs is decided here alone: a click, a sample
+added or removed and the guessed roles preview at once, typing (step 1's
+answers, step 2's choices, the name, step 3's roles) after a pause that a newer
+change starts again. The preview is kept with the question it answers (the
+template and the samples' revision); it holds while the wizard asks the same
+question. One that
 lands after the question changed is kept but is not current, and an older one
 never replaces the current one. The preview also splits every channel's texts
-into chips on the worker; when the current one lands, the roles of step 3 are
-guessed from them (until the user gave one), and the guess is previewed at once.
+into chips on the worker; when the current one lands, its chips go to step 3
+(`TemplateWizard.slots`), which guesses the roles from them until the user gave
+one, and the guess is previewed at once. Step 3's commands go to the slots
+directly; what they change comes back through the slots' listener.
 
 A template opened for editing is read with its own text format and
 its answers and choices are the wizard's from the start. The ending (library,
 misfit report, project) says which actions the last step offers and why one
 cannot be used yet (`resolve_action_problems`); the optional duplicate check
-runs on the first sample on a worker, never at scan, and its choice is written
-into the template (`keep_duplicates`).
+runs on the first sample on a worker, never at scan; its groups hold while
+the template and the first sample are the ones they were found for, and the
+choice is written into the template (`keep_duplicates`).
 """
 
 from typing import Callable, Dict, Iterable, Optional, Sequence, Tuple
 
-from core.import_template import ChipCut, ChipRef, ImportTemplate, MetadataField
+from core.import_template import ImportTemplate
 from core.jobs import job_step
 from io_modules.import_template import TextFormat, build_text_format, read_more_samples, read_samples
 from orchestration.jobs import JobRunner
 from view_models.import_template import (
-    SamplePreview, TemplateWizard, WizardEnding, build_duplicate_groups, build_sample_preview,
+    ROLES_CUT, ROLES_REFUSED, ROLES_SELECTED, STALE_PREVIEW, SamplePreview, TemplateWizard, WizardEnding,
+    build_duplicate_groups, build_sample_preview,
 )
 
 SAMPLES_SLOT_KEY = "import_template_samples"
@@ -34,14 +42,16 @@ ADDED_SLOT_KEY = "import_template_added_samples"
 SAMPLE_PREVIEW_SLOT_KEY = "import_template_sample_preview"
 SAMPLE_DUPLICATES_SLOT_KEY = "import_template_sample_duplicates"
 _SLOT_KEYS = (SAMPLES_SLOT_KEY, ADDED_SLOT_KEY, SAMPLE_PREVIEW_SLOT_KEY, SAMPLE_DUPLICATES_SLOT_KEY)
-_STALE_PREVIEW = "The preview of the samples as they stand is still being read."
+# How long typing pauses before its preview starts; a newer change starts the pause again.
+PREVIEW_PAUSE_MS = 250
 
 # What `on_change` says changed; the listener reads the rest from `TemplateWizardJobs`.
 SAMPLES_OPENED = "opened"        # the samples were read: `wizard` exists
 SAMPLES_CHANGED = "samples"      # a sample was added, removed or read again (refusals too)
-SAMPLES_CHOICE = "choice"        # an answer or a choice changed the template; preview it after a pause
+SAMPLES_CHOICE = "choice"        # an answer or a choice changed the template; its preview is on its way
 SAMPLES_PREVIEW = "preview"      # a preview landed
 SAMPLES_ROLES = "roles"          # step 3's roles were guessed from the landed chips; their preview is on its way
+SAMPLES_SELECTED = "selected"    # step 3 selected another channel: only the drawing changes
 SAMPLES_MESSAGE = "message"      # `message` is news for the status line
 SAMPLES_DUPLICATES = "duplicates"    # the duplicate check started, landed or failed
 
@@ -68,8 +78,9 @@ class TemplateWizardJobs:
         self.wizard: Optional[TemplateWizard] = None
         self.message = ""
         self._preview: Optional[Tuple[tuple, SamplePreview]] = None
-        self._duplicates: Tuple[Optional[ImportTemplate], tuple] = (None, ())
+        self._duplicates: Tuple[Optional[tuple], tuple] = (None, ())     # (the question it answers, the groups)
         self._duplicate_note = ""
+        self._adding: Tuple[str, ...] = ()       # the files an Add asked for that have not landed yet
 
     # ---- the samples --------------------------------------------------------------
 
@@ -80,14 +91,14 @@ class TemplateWizardJobs:
         """
         paths = tuple(paths)
         if not paths:
-            self.wizard = TemplateWizard((), (), template)
+            self._take(TemplateWizard((), (), template))
             self.on_change(SAMPLES_OPENED)
             return
         taken, refused = TemplateWizard(()).resolve_added(paths)
 
         def opened(landed) -> None:
             reads, more = landed
-            self.wizard = TemplateWizard(reads, more, template)
+            self._take(TemplateWizard(reads, more, template))
             self.wizard.refuse(self.wizard.refusals + refused)
             self.on_change(SAMPLES_OPENED)
             self.run_preview()
@@ -101,12 +112,17 @@ class TemplateWizardJobs:
             on_error=lambda message, _index: self._say(f"The samples cannot be read: {message}"))
 
     def add_samples(self, paths: Iterable[str]) -> None:
-        """Reads further samples on a worker; a file of another suffix is refused with the reason at once."""
+        """
+        Reads further samples on a worker; a file of another suffix is refused with the reason at once.
+        An Add while an earlier one is still being read reads the earlier files too, so the slot's newer
+        job holds every file asked for and superseding the older one loses none.
+        """
         if self.wizard is None:
             return
-        accepted, refused = self.wizard.resolve_added(tuple(paths))
+        accepted, refused = self.wizard.resolve_added(self._adding + tuple(paths))
         self.wizard.refuse(refused)
         self.on_change(SAMPLES_CHANGED)
+        self._adding = accepted
         if not accepted:
             return
         text_format = build_text_format(self.wizard.template)
@@ -114,6 +130,8 @@ class TemplateWizardJobs:
         def landed(reads) -> None:
             if self.wizard is None:
                 return
+            read = {read.path for read in reads}
+            self._adding = tuple(path for path in self._adding if path not in read)
             self.wizard.add_samples(reads)
             self.on_change(SAMPLES_CHANGED)
             self.run_preview()
@@ -123,7 +141,11 @@ class TemplateWizardJobs:
             steps=[job_step("Read samples", read_samples, accepted, text_format)],
             lane="interactive", slot_key=ADDED_SLOT_KEY, quiet=True,
             on_step=lambda reads, _index: landed(reads),
-            on_error=lambda message, _index: self._say(f"The samples cannot be read: {message}"))
+            on_error=lambda message, _index: self._fail_adding(message))
+
+    def _fail_adding(self, message: str) -> None:
+        self._adding = ()
+        self._say(f"The samples cannot be read: {message}")
 
     def remove_sample(self, path: str) -> None:
         if self.wizard is None:
@@ -139,16 +161,16 @@ class TemplateWizardJobs:
     # ---- choices ----------------------------------------------------------------------
 
     def answer(self, **fields) -> None:
-        """Answers step 1's questions (SampleAnswers fields); the preview of them is `run_preview`'s."""
+        """Answers step 1's questions (SampleAnswers fields); previewed after a pause."""
         if self.wizard is not None:
             self.wizard.answer(**fields)
-            self.on_change(SAMPLES_CHOICE)
+            self._typed()
 
     def choose_table(self, **fields) -> None:
-        """Step 2's choices (TableChoices fields)."""
+        """Step 2's choices (TableChoices fields); previewed after a pause."""
         if self.wizard is not None:
             self.wizard.choose_table(**fields)
-            self.on_change(SAMPLES_CHOICE)
+            self._typed()
 
     def choose_heading_row(self, path: str, sheet: str, row: int) -> None:
         self._choose(lambda wizard: wizard.choose_heading_row(path, sheet, row))
@@ -162,48 +184,7 @@ class TemplateWizardJobs:
     def name_template(self, name: str, file_pattern: str) -> None:
         if self.wizard is not None:
             self.wizard.name_template(name, file_pattern)
-            self.on_change(SAMPLES_CHOICE)
-
-    def set_chip_role(self, kind: str, ref: ChipRef, channel: int = 0) -> None:
-        """Step 3: gives the chip `ref` names in channel `channel`'s text a role, on the chips of the newest preview."""
-        self._change_roles(lambda wizard: wizard.set_chip_role(kind, ref, self.preview.chips, channel))
-
-    def count_chip_from_other_end(self, kind: str, ref: ChipRef, channel: int = 0) -> None:
-        """Step 3: the role's chip counted from the other end of its text."""
-        self._change_roles(lambda wizard: wizard.count_chip_from_other_end(kind, ref, self.preview.chips, channel))
-
-    def remove_chip_role(self, kind: str, ref: ChipRef) -> None:
-        self._change_roles(lambda wizard: wizard.remove_chip_role(kind, ref))
-
-    def move_name_chip(self, index: int, to: int) -> None:
-        self._change_roles(lambda wizard: wizard.move_name_chip(index, to))
-
-    def fix_order(self, order: float) -> None:
-        self._change_roles(lambda wizard: wizard.fix_order(order))
-
-    def set_field(self, field: MetadataField) -> None:
-        """Step 3: a metadata field from a chip; a refusal (a second source, "Order" of an order cut) is the message."""
-        if self.wizard is None or self.preview is None:
-            return
-        refusal = self.wizard.set_field(field)
-        if refusal:
-            self._say(refusal)
-            return
-        self.on_change(SAMPLES_CHOICE)
-
-    def set_chip_cuts(self, key: Tuple[str, int], chip: int, cuts: Sequence[ChipCut]) -> None:
-        """Step 3: splits a chip by its own cuts (none: whole again); the chips are split again on the worker."""
-        chips = self.preview.chips if self.preview is not None else None
-        self._choose(lambda wizard: wizard.set_chip_cuts(key, chip, cuts, chips) or "")
-
-    def remove_field(self, name: str) -> None:
-        self._change_roles(lambda wizard: wizard.remove_field(name))
-
-    def _change_roles(self, change: Callable[[TemplateWizard], None]) -> None:
-        if self.wizard is None or self.preview is None:
-            return
-        change(self.wizard)
-        self.on_change(SAMPLES_CHOICE)
+            self._typed()
 
     def _choose(self, choice: Callable[[TemplateWizard], str]) -> None:
         if self.wizard is None:
@@ -218,7 +199,15 @@ class TemplateWizardJobs:
     # ---- the preview ----------------------------------------------------------------------
 
     def run_preview(self) -> None:
-        """Previews the template on every sample; reads the samples again first when their text format changed."""
+        """Previews the template on every sample now; reads the samples again first when their text format changed."""
+        self._run_preview(0)
+
+    def _typed(self) -> None:
+        """A typed change: told now, previewed after the pause."""
+        self.on_change(SAMPLES_CHOICE)
+        self._run_preview(PREVIEW_PAUSE_MS)
+
+    def _run_preview(self, delay_ms: int) -> None:
         if self.wizard is None:
             return
         text_format = self.wizard.resolve_text_format_to_read()
@@ -228,22 +217,22 @@ class TemplateWizardJobs:
             def reread(reads) -> None:
                 if self.wizard is None or self.wizard.revision != revision:
                     return      # the samples changed meanwhile; their own preview follows
-                self.wizard.replace_samples(reads)
+                self.wizard.replace_samples(reads, text_format)
                 self.on_change(SAMPLES_CHANGED)
                 self.run_preview()
 
             self.runner.submit(
                 "Read the import wizard's samples again",
                 steps=[job_step("Read samples", read_samples, self.wizard.sample_paths, text_format)],
-                lane="interactive", slot_key=SAMPLES_SLOT_KEY, quiet=True,
+                lane="interactive", slot_key=SAMPLES_SLOT_KEY, quiet=True, delay_ms=delay_ms,
                 on_step=lambda reads, _index: reread(reads),
                 on_error=lambda message, _index: self._say(f"The samples cannot be read: {message}"))
             return
         asked = self._question()
         self.runner.submit(
             "Import wizard preview",
-            steps=[job_step("Preview", build_sample_preview, self.wizard.samples, asked[0], asked[2])],
-            lane="interactive", slot_key=SAMPLE_PREVIEW_SLOT_KEY, quiet=True,
+            steps=[job_step("Preview", build_sample_preview, self.wizard.samples, asked[0])],
+            lane="interactive", slot_key=SAMPLE_PREVIEW_SLOT_KEY, quiet=True, delay_ms=delay_ms,
             on_step=lambda preview, _index: self._land_preview(asked, preview),
             on_error=lambda message, _index: self._say(f"The preview failed: {message}"))
 
@@ -272,7 +261,7 @@ class TemplateWizardJobs:
         if self.wizard is None:
             return {action: "The samples are still being read." for action in actions}
         if not self.is_preview_current():
-            return {action: _STALE_PREVIEW for action in actions}
+            return {action: STALE_PREVIEW for action in actions}
         return {action: self.ending.resolve_problem(action, self.wizard, self._preview[1]) for action in actions}
 
     # ---- duplicates -----------------------------------------------------------------------------
@@ -281,7 +270,7 @@ class TemplateWizardJobs:
         """Looks for duplicate curves in the first sample, on a worker (never at scan)."""
         if self.wizard is None or not self.wizard.samples:
             return
-        asked = self.wizard.template
+        asked = self._duplicate_question()
         self._duplicate_note = "Checking…"
         self.on_change(SAMPLES_DUPLICATES)
 
@@ -296,16 +285,16 @@ class TemplateWizardJobs:
 
         self.runner.submit(
             "Check the first sample for duplicate curves",
-            steps=[job_step("Check", build_duplicate_groups, self.wizard.samples[0], asked)],
+            steps=[job_step("Check", build_duplicate_groups, self.wizard.samples[0], self.wizard.template)],
             lane="interactive", slot_key=SAMPLE_DUPLICATES_SLOT_KEY, quiet=True,
             on_step=lambda groups, _index: landed(groups),
             on_error=lambda message, _index: failed(message))
 
     @property
     def duplicate_groups(self) -> tuple:
-        """The duplicate groups found for the template as it stands; none once it changed."""
+        """The duplicate groups found for the template and the first sample as they stand; none once either changed."""
         asked, groups = self._duplicates
-        return groups if self.wizard is not None and asked == self.wizard.template else ()
+        return groups if self.wizard is not None and asked == self._duplicate_question() else ()
 
     @property
     def duplicate_note(self) -> str:
@@ -314,7 +303,11 @@ class TemplateWizardJobs:
         if self._duplicate_note or asked is None:
             return self._duplicate_note
         if not self.duplicate_groups:
-            return "The template changed: check for duplicates again." if groups else "No duplicate curves in the sample."
+            if groups:
+                return "The template or the first sample changed: check for duplicates again."
+            warning = self.wizard.resolve_fixed_amplitude_warning(self.preview if self.is_preview_current() else None)
+            return (f"No duplicate curves in the sample, but {warning}: copies are compared as read."
+                    if warning else "No duplicate curves in the sample.")
         return f"{len(groups)} duplicated curve(s) found."
 
     def keep_duplicates(self, picks: Dict[int, int]) -> None:
@@ -335,20 +328,43 @@ class TemplateWizardJobs:
         """Stops every job of the wizard; their results never land."""
         for key in _SLOT_KEYS:
             self.runner.cancel_slot(key)
+        self._adding = ()
 
     # ---- inside -------------------------------------------------------------------------------
 
     def _question(self) -> tuple:
-        return (self.wizard.template, self.wizard.revision, self.wizard.cuts)
+        return (self.wizard.template, self.wizard.revision)
+
+    def _duplicate_question(self) -> tuple:
+        """What the duplicate check answers: the template on the first sample (None without one)."""
+        first = self.wizard.samples[0].path if self.wizard.samples else None
+        return (self.wizard.template, first)
 
     def _land_preview(self, asked: tuple, preview: SamplePreview) -> None:
         if self.is_preview_current() and asked != self._question():
             return          # an older question's preview, landing after the current one
         self._preview = (asked, preview)
+        guessed = self.is_preview_current() and self.wizard.slots.show_chips(preview.chips)
         self.on_change(SAMPLES_PREVIEW)
-        if self.is_preview_current() and self.wizard.apply_chip_suggestion(preview.chips):
+        if guessed:
             self.on_change(SAMPLES_ROLES)
             self.run_preview()
+
+    def _take(self, wizard: TemplateWizard) -> None:
+        self.wizard = wizard
+        wizard.slots.listen(self._on_slots)
+
+    def _on_slots(self, kind: str, why: str) -> None:
+        """What step 3 changed: the roles (previewed after a pause), the chips' cuts (split again now), the drawing."""
+        if kind == ROLES_REFUSED:
+            self._say(why)
+        elif kind == ROLES_SELECTED:
+            self.on_change(SAMPLES_SELECTED)
+        elif kind == ROLES_CUT:
+            self.on_change(SAMPLES_CHOICE)
+            self.run_preview()
+        else:
+            self._typed()
 
     def _say(self, message: str) -> None:
         self.message = message

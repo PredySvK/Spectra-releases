@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
 from signal_processing.workflow import spec_for
-from view_models.analysis_kinds import resolve_dsp_choices_of_config
+from view_models.analysis_kinds import NumberRule, resolve_dsp_choices_of_config
+from view_models.evaluation import parse_orders_text
+from view_models.number_text import parse_number_text
 
 # The widget a field is drawn with. A "text" field's value is the text shown;
 # every other field's value is the typed value.
@@ -81,6 +83,17 @@ def _choices_for(config_cls: Any, name: str) -> tuple:
         return ()
 
 
+def _number_rule(config_cls: Any, name: str) -> Optional[NumberRule]:
+    """The register's rule for a number shown in other units than the DTO keeps
+    (the Exponential parameter in percent, as the ribbon shows it, #1077)."""
+    register = resolve_dsp_choices_of_config(config_cls)
+    return register.number_rule(name) if register is not None else None
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _shown_fields(block_type: str) -> tuple[dataclasses.Field, ...]:
     spec = spec_for(block_type)
     hidden = set(spec.display_only_params) | set(spec.settings_params)
@@ -97,6 +110,10 @@ def _form_field(config_cls: Any, f: dataclasses.Field, value: Any, entered: bool
             choices = choices + ((str(value), value),)
         return BlockFormField(f.name, label, WIDGET_CHOICE, value, choices)
     ftype = _field_type(f)
+    rule = _number_rule(config_cls, f.name)
+    if rule is not None:
+        shown = value if entered or not _is_number(value) else rule.resolve_shown(value)
+        return BlockFormField(f.name, f"{label} ({rule.unit})", WIDGET_DECIMAL, shown)
     if ftype is bool:
         return BlockFormField(f.name, label, WIDGET_CHECK, bool(value))
     if ftype is int:
@@ -134,28 +151,28 @@ def build_block_form(block_type: str, params: Mapping[str, Any],
 
 
 def _read_text(f: dataclasses.Field, text: str) -> Any:
+    """The params value of a "text" field; a text that does not read is
+    passed on as typed, for Apply to refuse (`resolve_block_params_refusal`)."""
     ftype = _field_type(f)
     text = text.strip()
     if ftype is list:
-        out = []
-        for item in (part.strip() for part in text.split(",")):
-            if not item:
-                continue
-            try:
-                out.append(float(item))
-            except ValueError:
-                out.append(item)
-        return out
+        # The one list field is `orders_to_extract`: read as the ribbon reads it
+        # (`,` or `;`, positive finite numbers, nothing missing), D012.
+        orders = parse_orders_text(text)
+        return text if orders is None else orders
     inner = _optional_inner(ftype)
     if inner is not None:
         # Empty means None, not "": Overall Level's f_stop=None is Full
         # Bandwidth, and "" would reach the DSP as a band edge.
         if not text:
             return None
+        if inner is float:
+            # Read as NumberEdit reads Step in the same form: "1500,5" is 1500.5.
+            number = parse_number_text(text)
+            return text if number is None else number
         try:
             return inner(text)
         except (TypeError, ValueError):
-            # Kept as typed: Apply refuses it (`resolve_block_params_refusal`).
             return text
     return text
 
@@ -174,5 +191,72 @@ def resolve_block_form_params(block_type: str, entries: Mapping[str, Any]) -> di
         value = entries[f.name]
         is_text = (not _choices_for(config_cls, f.name)
                    and _field_type(f) not in (bool, int, float))
+        rule = _number_rule(config_cls, f.name)
+        if rule is not None and _is_number(value):
+            value = rule.resolve_value(value)
         out[f.name] = _read_text(f, str(value)) if is_text else value
     return out
+
+
+def _tracking_mode(config_cls: Any, values: Mapping[str, Any]) -> str:
+    """The tracking mode `values` are in; Order Tracking has no field for it, it always tracks rpm."""
+    for f in dataclasses.fields(config_cls):
+        if f.name == "tracking_mode":
+            return values.get("tracking_mode", _field_default(f))
+    return "rpm"
+
+
+def resolve_block_form_entries(block_type: str, entries: Mapping[str, Any],
+                               changed: str) -> dict[str, Any]:
+    """
+    The entries a form shows after the user changed the `changed` field to the
+    value in `entries` -- before Apply, so the user sees what Apply would keep.
+
+    A new Tracking Mode starts at its own step default (`step_rule`, as the
+    ribbon does): 50 means rpm in one mode and seconds in the other, so the old
+    step means nothing in the new mode (S52-2). Any other change leaves the
+    entries as they are.
+    """
+    out = dict(entries)
+    if changed != "tracking_mode" or "step" not in out:
+        return out
+    register = resolve_dsp_choices_of_config(spec_for(block_type).config_cls)
+    if register is None:
+        return out
+    try:
+        out["step"] = register.step_rule(out["tracking_mode"]).default
+    except ValueError:
+        pass  # A mode the kind does not track by: Apply refuses it.
+    return out
+
+
+def resolve_block_form_refusal(block_type: str, params: Mapping[str, Any]) -> str:
+    """
+    Why Apply refuses `params` that pass the params rule
+    (`resolve_block_params_refusal`) but that the ribbon would never hand the
+    DSP, or "" when it accepts them -- the same limits in both editors (#1077):
+    a number shown in other units outside its range, a step outside its
+    tracking mode's limits, and no orders to extract.
+    """
+    config_cls = spec_for(block_type).config_cls
+    register = resolve_dsp_choices_of_config(config_cls)
+    if register is None:
+        return ""
+    for name, rule in register.number_rules:
+        value = params.get(name)
+        if _is_number(value) and not rule.allows(value):
+            return (f"{_pretty(name)} must be {rule.minimum:g}-{rule.maximum:g} {rule.unit}, "
+                    f"not {rule.resolve_shown(value):g} {rule.unit}.")
+    step = params.get("step")
+    if _is_number(step) and register.step_rules:
+        mode = _tracking_mode(config_cls, params)
+        try:
+            rule = register.step_rule(mode)
+        except ValueError:
+            rule = None  # A mode the kind does not track by: the params rule names it.
+        if rule is not None and not rule.minimum <= step <= rule.maximum:
+            return (f"Step must be {rule.minimum:g}-{rule.maximum:g} when tracking by "
+                    f"{mode}, not {step:g}.")
+    if params.get("orders_to_extract") == []:
+        return "No Target Orders specified."
+    return ""

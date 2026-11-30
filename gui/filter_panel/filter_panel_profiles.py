@@ -409,9 +409,15 @@ class ProfileTabsMixin:
             self.remove_profile(profile_id)
 
     def _replay_last_populate(self) -> None:
-        """Re-renders the facet groups' checked state for the now-active profile."""
-        if self.facet_grid.last_facets is not None:
-            self.populate_facets(self.facet_grid.last_facets, _is_replay=True)
+        """Re-renders the facet groups' checked state for the now-active profile
+        -- only for a (card, dock) already populated for real: the last facets
+        may be another card's, so on a first sight they would only draw foreign
+        values; the real round that follows draws its own (§1.342)."""
+        if self.facet_grid.last_facets is None:
+            return
+        if not self.selection_store.has_seen(self._active_profile_id, self._current_dock_id):
+            return
+        self.populate_facets(self.facet_grid.last_facets, _is_replay=True)
 
     # ---- panel-wide switches: "Show all" / "Filter Data Pool" -------------
 
@@ -435,6 +441,7 @@ class ProfileTabsMixin:
     def _on_show_all_toggled(self, enabled: bool) -> None:
         self._apply_show_all_enabled_state()
         self.show_all_toggled.emit(enabled)
+        self.pool_query_changed.emit()
 
     def _apply_show_all_enabled_state(self) -> None:
         """Grey out the cards and the two narrowing controls while "Show all"
@@ -466,6 +473,9 @@ class ProfileTabsMixin:
         saved state on top. Never emits, like the restore calls it precedes.
         """
         self._profile_registry.reset_to_builtins()
+        # The previous project's facets are not this panel's any more: a
+        # replay must never lay them onto the incoming project's cards.
+        self.facet_grid.last_facets = None
         blocked = self.cb_filter_data_pool.blockSignals(True)
         self.cb_filter_data_pool.setChecked(False)
         self.cb_filter_data_pool.blockSignals(blocked)

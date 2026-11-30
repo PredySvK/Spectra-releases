@@ -3,7 +3,7 @@ Block values in display settings -- the one rule that decides which values of a
 block a graph shows and whether and how dB applies to them.
 
 ``resolve_curve_values`` is that rule for a curve, whatever its kind and
-whichever way it reaches the graph: the base curve, an added curve and every
+whichever way it reaches the graph: the first curve, an added curve and every
 rebuild read it instead of each carrying their own "canonical -> display values,
 RMS/Peak, squared dB formula" copy (#891). It also names the Format x
 Amplitude those values are in, and ``build_trace_shown_as`` is the one place a
@@ -49,16 +49,14 @@ def to_decibels(values: np.ndarray, is_squared: bool, reference: float = 1.0) ->
 class BlockValues:
     """
     ``values`` / ``unit``: the linear values to show. ``spectrum_format`` /
-    ``amplitude_mode``: the format they are in. ``rescaled``: they were scaled
-    on the fly from canonical power (a pre-scaled block is shown as it is).
-    ``db_is_squared``: the dB formula, 10*log10 for a squared format.
+    ``amplitude_mode``: the format they are in. ``db_is_squared``: the dB
+    formula, 10*log10 for a squared format.
     """
 
     values: np.ndarray
     unit: str
     spectrum_format: str
     amplitude_mode: str
-    rescaled: bool
     db_is_squared: bool
 
 
@@ -67,21 +65,14 @@ def resolve_block_values(
 ) -> Optional[BlockValues]:
     """
     The values of ``block`` in the requested Format x Amplitude, or None when
-    ``block`` is not a spectrum -- dB applies to spectra only. A canonical
-    block is scaled to the request; a pre-scaled one keeps its own values and
-    its dB formula follows the spectrum format it is stored in.
+    ``block`` is not a spectrum -- dB applies to spectra only. The block scales
+    itself, canonical or pre-scaled (§1.320).
     """
     if block is None or block.kind not in (KIND_SPECTRUM, KIND_SPECTROGRAM):
         return None
-    if getattr(block, "is_canonical", False):
-        values, unit = block.to_display_values(spectrum_format=spectrum_format, amplitude_mode=amplitude_mode)
-        return BlockValues(values, unit, spectrum_format, amplitude_mode,
-                           rescaled=True, db_is_squared=is_squared_format(spectrum_format))
-    processing = block.processing
-    own_format = processing.spectrum_format if processing else "linear"
-    own_amplitude = processing.amplitude_mode if processing else "rms"
-    return BlockValues(block.values, block.value_unit, own_format, own_amplitude,
-                       rescaled=False, db_is_squared=is_squared_format(own_format))
+    values, unit = block.to_display_values(spectrum_format=spectrum_format, amplitude_mode=amplitude_mode)
+    return BlockValues(values, unit, spectrum_format, amplitude_mode,
+                       db_is_squared=is_squared_format(spectrum_format))
 
 
 def linear_amplitude_display(values: np.ndarray, value_unit: str, amplitude_mode: str):
@@ -122,19 +113,15 @@ def resolve_curve_values(
 ) -> CurveValues:
     """
     The values a curve of ``block`` shows in ``settings``, by the kind of the
-    block: a canonical spectrum scaled to the Format x Amplitude, a kind that
-    scales with RMS / Peak (``KindSpec.scales_with_rms_peak``) from its block
-    values, anything else -- no block, a time record, a pre-scaled spectrum --
-    its own ``values`` / ``unit`` (a caller handing over a block hands over its
-    raw values with it). A pre-scaled spectrum is in the format it is stored in,
-    whatever ``settings`` ask for.
+    block: a spectrum scaled to the Format x Amplitude, a kind that scales with
+    RMS / Peak (``KindSpec.scales_with_rms_peak``) from its block values,
+    anything else -- no block, a time record -- its own ``values`` / ``unit``
+    (a caller handing over a block hands over its raw values with it).
     """
     shown = resolve_block_values(block, settings.spectrum_format, settings.spectrum_amplitude_mode)
     if shown is not None:
         db_squared = shown.db_is_squared if settings.decibel_scale else None
-        if shown.rescaled:
-            return CurveValues(shown.values, shown.unit, db_squared, shown.spectrum_format, shown.amplitude_mode)
-        return CurveValues(values, unit, db_squared, shown.spectrum_format, shown.amplitude_mode)
+        return CurveValues(shown.values, shown.unit, db_squared, shown.spectrum_format, shown.amplitude_mode)
     spec = KINDS.get(getattr(block, "kind", None))
     if spec is not None and spec.scales_with_rms_peak:
         rms_or_peak, rms_or_peak_unit = linear_amplitude_display(block.values, block.value_unit,

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QMainWindow, QTabWidget, QDockWidget, QStackedWidget,
 )
 
+from gui.handlers.auto_refresh import AutoRefreshHandler
 from gui.handlers.data_pool import DataPoolHandler
 from gui.handlers.filter_routing import FilterRoutingHandler
 from gui.handlers.project_document import ProjectDocumentHandler
@@ -22,7 +23,7 @@ from gui.ribbon.ribbon_bar import RibbonBar
 from gui.ribbon.ribbon_widgets import RibbonGroup
 from gui.welcome.welcome_page import WelcomePage
 from gui.workspace.plot_title import set_plot_title
-from gui.workspace.workspace import Workspace, find_dock_by_id
+from gui.workspace.workspace import Workspace, build_dock_tasks, find_dock_by_id
 from gui.workspace.workspace_layout import (
     WorkspaceLayout, DEFAULT_BOTTOM_HEIGHT, DEFAULT_EXPLORER_WIDTH,
 )
@@ -138,10 +139,13 @@ class MainWindowFrame(QWidget):
         # by constructor instead of reaching into main_window later
         #. find_dock_by_id is bound to
         # workspace_tabs directly -- the tab widget already exists and is
-        # never replaced, unlike Workspace, which is built after this.
+        # never replaced, unlike Workspace, which is built after this. The
+        # dock tasks are Workspace's too: a result-set read is a task of its
+        # dock (#1057).
+        self.dock_tasks = build_dock_tasks(self.job_runner, self.workspace_tabs)
         self.result_content_handler = ResultContentHandler(
             self.app_context, functools.partial(find_dock_by_id, self.workspace_tabs),
-            self.job_runner, self,
+            self.dock_tasks, self,
         )
 
         from gui.workspace.graph_dock import GraphDock
@@ -234,10 +238,12 @@ class MainWindowFrame(QWidget):
             placeholder_graph=self.placeholder_graph,
             filter_panel=self.filter_panel,
             job_runner=self.job_runner,
+            dock_tasks=self.dock_tasks,
             result_content_handler=self.result_content_handler,
             filter_routing=self.filter_routing,
         )
         self.explorer_panel.bind_workspace(self.workspace)
+        self.data_pool.set_moved_runs_listener(self.workspace.apply_moved_runs)
         from gui.handlers.selection_drop import SelectionDropHandler
         self.workspace.bind_selection_drops(
             SelectionDropHandler(self.app_context, self.job_runner, self.workspace))
@@ -392,13 +398,15 @@ class MainWindowFrame(QWidget):
             self.workspace.refresh_last_n_curves)
         self.ribbon.tab_acc_order_tracking.btn_recalculate.refresh_last_n_requested.connect(
             self.workspace.refresh_last_n_curves)
-        # Overall Level has no overlay concept this ticket (#125) -- wired anyway
+        # Overall Level had no added-curve concept in #125 -- wired anyway
         # so its dropdown's "Go" logs the same "needs an active spectrum or
         # order tracking tab" warning refresh_last_n_curves already gives any
         # other kind of tab, instead of doing nothing silently.
         self.ribbon.tab_acc_overall_level.btn_recalculate.refresh_last_n_requested.connect(
             self.workspace.refresh_last_n_curves)
 
+        # Auto Refresh (#1054): the checkbox under every Refresh below.
+        self.auto_refresh = AutoRefreshHandler(self.workspace, self.app_context.settings_store)
         for ribbon_tab, analysis_kind in (
             (self.ribbon.tab_acc_spectrum, resolve_analysis_mode(ANALYSIS_MODE_ACC_SPECTRUM).analysis_kind),
             (self.ribbon.tab_acc_spectrogram, resolve_analysis_mode(ANALYSIS_MODE_ACC_SPECTROGRAM).analysis_kind),
@@ -408,6 +416,7 @@ class MainWindowFrame(QWidget):
             ribbon_tab.sig_display_settings_changed.connect(functools.partial(
                 self.workspace.rebuild_active_dock_display_settings, analysis_kind))
             self._connect_refresh(ribbon_tab.btn_recalculate, analysis_kind)
+            self.auto_refresh.bind_ribbon_tab(ribbon_tab, analysis_kind)
 
         # One "Compute Result Set..." button per analysis tab; the dialog it
         # opens routes folder-vs-query -- see batch_run.py.
@@ -444,11 +453,10 @@ class MainWindowFrame(QWidget):
         self.workspace_tabs.currentChanged.connect(
             lambda idx: self.evaluation_card.on_dock_focus_changed(self.workspace_tabs.widget(idx)))
 
-        # The pool redraws on any facet change, but only rebuilds its facets
-        # when the checkbox itself moves: switching it on brings the pool's own
-        # measurements in as a source of filter values, which changes what the
-        # panel has to offer.
-        self.filter_panel.selection_changed.connect(filter_routing.refresh_data_pool_filter)
+        # The pool redraws itself on the panel's pool_query_changed
+        # (DataPoolPanel); the checkbox also rebuilds the facets: switching it
+        # on brings the pool's own measurements in as a source of filter values,
+        # which changes what the panel has to offer.
         self.filter_panel.data_pool_filter_toggled.connect(filter_routing.toggle_data_pool_filter)
         # The panel-wide "Show all" switch: blanks every mask and the pool
         # narrowing at once, checked values kept.
@@ -479,7 +487,6 @@ class MainWindowFrame(QWidget):
         self.view_stack.addWidget(self.workspace_layout.sub_area)  # index 1
         master_layout.addWidget(self.view_stack)
 
-        self._project_active = False
         self._set_project_ui_enabled(False)
 
     # ---- frameless title bar --------------------------------------------
@@ -544,7 +551,7 @@ class MainWindowFrame(QWidget):
         """
         from PySide6.QtCore import QSize
         from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap, QPalette
-        from PySide6.QtWidgets import QLabel, QTabBar
+        from PySide6.QtWidgets import QLabel
         from core.asset_paths import resource_path
         from core.app_metadata import window_title
         from gui.ribbon.icons import ribbon_icon
@@ -650,7 +657,6 @@ class MainWindowFrame(QWidget):
         does not jump when a project opens; the docks live inside sub_area,
         which the stack hides wholesale.
         """
-        self._project_active = active
         # Disable the tabs and their pages, but NOT the whole QTabWidget: the
         # window controls live in its corner now, and a disabled ancestor would
         # trap the user on a Welcome page they cannot minimise or close.

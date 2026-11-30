@@ -128,7 +128,7 @@ def _screen_headers(
 ) -> List[str]:
     """The fixed columns' headers: Value and at X name their unit when every
     row with a value shares one, Value always says RMS or Peak."""
-    valued = [export_row for row, export_row in zip(rows, export_rows) if not row.is_dash]
+    valued = [export_row for row, export_row in zip(rows, export_rows, strict=True) if not row.is_dash]
     units = {export_row.values[_VALUE_UNIT_EXPORT_COLUMN] for export_row in valued}
     x_units = {export_row.values[_X_UNIT_EXPORT_COLUMN] for export_row in valued}
     units.discard("")
@@ -333,7 +333,7 @@ def build_xlsx_bytes(view: EvaluationTableView, row_order: Optional[Sequence[int
     ws.append(list(view.export_headers))
 
     for r_idx, row in enumerate(_export_rows(view, row_order), start=2):
-        for c_idx, (val, fmt) in enumerate(zip(row.values, row.number_formats), start=1):
+        for c_idx, (val, fmt) in enumerate(zip(row.values, row.number_formats, strict=True), start=1):
             cell = ws.cell(row=r_idx, column=c_idx)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 cell.value = val

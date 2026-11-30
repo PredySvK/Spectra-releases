@@ -10,11 +10,11 @@ from selection.parameter_sets import ParameterSet, default_primary_index
 
 def resolve_result_content_drop_config(ribbon_config: OrderTrackingConfig,
                                        parameter_sets: Iterable[ParameterSet], *,
-                                       from_refresh: bool = False) -> OrderTrackingConfig:
+                                       recompute: bool = False) -> OrderTrackingConfig:
     """
     The config a channel without a saved recipe is computed with on a dock
-    holding result sets. A Refresh obeys ``ribbon_config``. A new
-    drop fits what the dock shows: the settings of the dock's most-used order
+    holding result sets. A recompute of a channel the graph holds obeys
+    ``ribbon_config``. A new drop fits what the dock shows: the settings of the dock's most-used order
     Parameter Set (``default_primary_index``), or ``ribbon_config`` when the
     dock holds no order set. A set of another kind, such as Overall Level, says
     nothing about an order computation.
@@ -23,7 +23,7 @@ def resolve_result_content_drop_config(ribbon_config: OrderTrackingConfig,
     keys the config does not know (``algorithm_version``, ``lineage``) stay out.
     """
     order_sets = [ps for ps in parameter_sets if ps.kind == KIND_ORDER_CUT]
-    if from_refresh or not order_sets:
+    if recompute or not order_sets:
         return ribbon_config
     chosen_index = default_primary_index(order_sets)
     chosen = next(ps for ps in order_sets if ps.index == chosen_index)

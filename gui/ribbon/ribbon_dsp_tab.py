@@ -32,6 +32,7 @@ too.
 """
 from typing import Any, Dict
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit, QWidget
 
 from gui.ribbon.tracking_sweep_fields import TrackingSweepFields
@@ -66,6 +67,11 @@ def _change_signal(widget: QWidget):
 
 
 class RibbonDspTab(QWidget):
+    # What the tab computes with, after every change it published -- the DSP
+    # config, plus whatever else the tab's compute reads (`resolve_published_settings`).
+    # Auto Refresh (#1054) compares one with the next.
+    sig_settings_published = Signal(object)
+
     _settings_attr = ""
     _ready_widget_name = ""
     _analysis_kind = ""
@@ -92,6 +98,10 @@ class RibbonDspTab(QWidget):
         field = self.ribbon_fields[name]
         if isinstance(widget, QComboBox) and widget.count() == 0:
             widget.addItems(list(field.choices.labels))
+        if isinstance(widget, QDoubleSpinBox):
+            # Arrows and the wheel commit at once, a typed number on Enter or
+            # leaving the field -- not "0" and "0.2" on the way to "0.25" (#1054).
+            widget.setKeyboardTracking(False)
         _show(widget, self._resolve_saved_field(field))
         self._bound[name] = widget
         if save_on_change:
@@ -194,6 +204,12 @@ class RibbonDspTab(QWidget):
             return
         setattr(self.app_context, self._settings_attr, self.get_dsp_config())
         self._after_push()
+        self.sig_settings_published.emit(self.resolve_published_settings())
 
     def _after_push(self):
         """Hook for a tab that publishes more than its DSP config."""
+
+    def resolve_published_settings(self) -> Any:
+        """What `sig_settings_published` carries: the DSP config; a tab whose
+        compute reads more than that adds it (a mapping is fine)."""
+        return self.get_dsp_config()

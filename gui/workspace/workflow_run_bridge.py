@@ -23,7 +23,6 @@ from typing import Callable, List, Optional, Sequence
 from orchestration.batch import (
     BatchOutcome, BatchRuns, CalculateAndSavePlan, UpcomingResultSet, WaitingBatchRun,
     WorkflowChainPlan, WorkflowChainBatch, plan_chain_batches, plan_result_set_batches,
-    run_chain_batches,
 )
 
 

@@ -113,3 +113,48 @@ def scale_canonical_to_amplitude(
     if amplitude_mode == "peak":
         return np.sqrt(np.maximum(0.0, p_canon * edge_factor)) * ratio
     return np.sqrt(np.maximum(0.0, p_canon)) * ratio
+
+
+def can_show_pre_scaled(own_format: str, spectrum_format: str) -> bool:
+    """
+    Whether a pre-scaled spectrum stored in `own_format` has a `spectrum_format`
+    view. Linear and Power turn into each other without the window; a density
+    needs the window's noise bandwidth, which a pre-scaled spectrum does not
+    carry, so PSD shows only PSD and nothing else turns into PSD (§1.320).
+    """
+    return (own_format == "psd") == (spectrum_format == "psd")
+
+
+def scale_pre_scaled_to_amplitude(
+    values: np.ndarray,
+    frequencies: np.ndarray,
+    *,
+    own_format: str,
+    own_amplitude: str,
+    spectrum_format: str,
+    amplitude_mode: str,
+) -> np.ndarray:
+    """
+    Turn a pre-scaled spectrum (an Imported result, already in `own_format` x
+    `own_amplitude`) into the requested Format x Amplitude, with the rules of a
+    computed spectrum that need no window: Linear Peak = sqrt(2) * Linear RMS
+    and Power = Linear^2 per line, DC (a line at 0 Hz) never doubled. Whether
+    the last line is a real Nyquist is unknown, so it is doubled (§1.320).
+
+    Supports 1D spectra and 2D spectrograms, frequency along axis 0. The
+    caller checks `can_show_pre_scaled` first; PSD comes back as it is.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    if own_format == "psd":
+        return values
+    peak_power = np.where(np.asarray(frequencies, dtype=np.float64) == 0.0, 1.0, 2.0)
+    if values.ndim > 1:
+        peak_power = peak_power.reshape((len(peak_power),) + (1,) * (values.ndim - 1))
+    power = values if own_format == "power" else np.square(values)
+    if own_amplitude == "peak":
+        power = power / peak_power
+    if amplitude_mode == "peak":
+        power = power * peak_power
+    if spectrum_format == "power":
+        return power
+    return np.sqrt(np.maximum(0.0, power))

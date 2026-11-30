@@ -18,7 +18,7 @@ from core.project_model import DataRoot, SourceEntry
 from io_modules.measurement_files import canonical_path
 from io_modules.project_store import resolve_root_in
 
-__all__ = ["SourceLocation", "build_source_location"]
+__all__ = ["SourceLocation", "build_source_location", "resolve_moved_entries"]
 
 
 @dataclass(frozen=True)
@@ -65,3 +65,13 @@ def build_source_location(roots: Sequence[DataRoot], sources: Sequence[SourceEnt
             if entries_by_path.setdefault(path, entry) is entry:
                 paths_by_entry_id.setdefault(entry.id, path)
     return SourceLocation(entries_by_path, paths_by_entry_id)
+
+
+def resolve_moved_entries(before: SourceLocation, after: SourceLocation) -> Dict[str, str]:
+    """
+    The canonical path each entry left between two snapshots of one project,
+    mapped to the entry's id: a file Locate re-pointed or a rename the index
+    pass followed. An entry whose root stopped resolving has not moved.
+    """
+    return {path: entry_id for entry_id, path in before.paths_by_entry_id.items()
+            if after.paths_by_entry_id.get(entry_id) not in (None, path)}

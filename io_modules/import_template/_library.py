@@ -114,8 +114,8 @@ def read_library_templates(folder: Optional[Path] = None) -> List[ImportTemplate
     templates = []
     for path in sorted(folder.glob("*.json")):
         try:
-            templates.append(ImportTemplate.from_dict(json.loads(path.read_text(encoding="utf-8"))))
-        except (OSError, ValueError, KeyError, TypeError) as error:
+            templates.append(read_template_file(path))
+        except ValueError as error:
             _log.warning("Import template file '%s' cannot be read: %s", path, error)
     return sorted(templates, key=lambda template: template.name.lower())
 

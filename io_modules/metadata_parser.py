@@ -108,9 +108,12 @@ class AccMetadataParser:
                 if has_filename_anchor:
                     target_df = df
 
-                    # Normalize cell values utilizing pristine original column header handles
+                    # Normalize cell values utilizing pristine original column header handles.
+                    # No '.0' is stripped here: the xlsx reader already hands an integral
+                    # number over as "3000", so a trailing '.0' is text ("V1.0", "Setup1.0")
+                    # and typing by kind is parse_value's job (AS10).
                     for col in target_df.columns:
-                        target_df[col] = target_df[col].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
+                        target_df[col] = target_df[col].astype(str).str.strip()
                         target_df[col] = target_df[col].replace(['nan', 'None', '', '<na>'], pd.NA)
                     break
 

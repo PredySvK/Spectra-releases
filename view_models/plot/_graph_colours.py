@@ -51,7 +51,7 @@ def resolve_rendering_mode(traces: Iterable[Trace]) -> RenderingMode:
 def resolve_curve_look(pen: Pen, mode: RenderingMode, palette: Tuple[str, ...]) -> CurveLook:
     """How a curve with ``pen`` is drawn in ``mode``.
 
-    A pen without a slot (the base curve) keeps its own colour, solid. OpenGL
+    A pen without a slot keeps its own colour, solid. OpenGL
     walks the whole palette solid (§1.162); raster walks the first round's
     twelve hues, then the next line style, and starts over after 72 slots.
     """
@@ -68,7 +68,7 @@ def resolve_curve_look(pen: Pen, mode: RenderingMode, palette: Tuple[str, ...]) 
 
 def resolve_carousel_colour(index_counter: int, palette: Tuple[str, ...]) -> str:
     """
-    Hex colour for overlay curve N.
+    Hex colour for the curve in pen slot N.
 
     Walks the palette in order, so past the twelfth curve the same hues come
     back in the next lightness round; past the last round it starts over.
@@ -90,10 +90,14 @@ class HeldPens:
         if slot is not None:
             self._slots.add(slot)
 
+    def holds(self, slot: int) -> bool:
+        """True when a held curve already uses carousel ``slot``."""
+        return slot in self._slots
+
     def free_index(self) -> int:
         """The lowest carousel slot no held curve uses.
 
-        Curves stay visually distinct even after earlier overlays are removed
+        Curves stay visually distinct even after earlier curves are removed
         or hidden by a trace filter. Slots only get held, never released, so
         the search resumes where the last one stopped.
         """

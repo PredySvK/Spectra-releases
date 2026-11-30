@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple, Union
 
 from core.import_template._text_source import ChipRef, MetadataField, TextSource
-from core.source_amplitude import VALID_SOURCE_AMPLITUDES
+from core.source_amplitude import SOURCE_AMPLITUDE_RMS, VALID_SOURCE_AMPLITUDES
+from core.source_format import SOURCE_FORMAT_LINEAR, SOURCE_FORMAT_PSD, VALID_SOURCE_FORMATS
 
 # The texts around a channel are sources, chips and roles (_text_source.py).
 FORMAT_VERSION = 2
@@ -87,14 +88,20 @@ class ImportTemplate:
     unit and name as for any reader. `axis`, when set, is appended to the
     channel name as ":X" so the channel's identity carries it. `order` is a
     fixed number or a text, and only an order cut has one: the other data kinds
-    ignore it. `source_amplitude` is what a bare "Amplitude"
-    header means (the header text "RMS Amplitude", "Peak Amplitude" or
-    "Peak-to-Peak Amplitude" is recognised first); `fixed_source_amplitude`,
-    when set, is the one value for the whole template and wins over
-    recognition. A template-read file is never asked about its Source
-    amplitude. `values_in_db` says the amplitude column is in dB re
+    ignore it. The template has one amplitude answer: Peak, RMS or
+    Peak-to-Peak for the whole template (`source_amplitude` and
+    `fixed_source_amplitude` both hold it, and the header is not read for
+    it), or "from header", where "RMS Amplitude", "Peak Amplitude" or
+    "Peak-to-Peak Amplitude" is recognised from the header text and a bare
+    "Amplitude" is a channel misfit. A template-read file is never asked
+    about its Source amplitude. `values_in_db` says the amplitude column is in dB re
     `db_reference` (in the amplitude unit; 0 = the usual reference of that unit);
-    the reader turns it into linear amplitude. A time signal is read in the
+    the reader turns it into linear amplitude. `source_format` is what a
+    spectrum holds (Source format: Linear, Power or PSD), one answer for the
+    whole template; only a spectrum has one other than Linear, and a PSD is
+    always RMS. A template saved before it existed reads as Linear, and a
+    Linear template's dict carries no `source_format`, so it stays the dict
+    of such a template. A time signal is read in the
     file's own amplitude (no Source amplitude): `time_column` says the first
     column is time (else every column is a signal and `sample_rate`, a number
     in Hz or a text such as "Sample rate: 25.6 kHz", gives the
@@ -125,6 +132,7 @@ class ImportTemplate:
     simulated: bool = True
     source_amplitude: str = "peak"
     fixed_source_amplitude: str = ""
+    source_format: str = SOURCE_FORMAT_LINEAR
     values_in_db: bool = False
     db_reference: float = 0.0
     time_column: bool = True
@@ -173,6 +181,8 @@ class ImportTemplate:
             "delimiter": self.delimiter,
             "encoding": self.encoding,
         }
+        if self.source_format != SOURCE_FORMAT_LINEAR:
+            data["source_format"] = self.source_format
         data.update({
             "amplitude": self.fixed_source_amplitude or AMPLITUDE_FROM_HEADER,
             "texts": [source.to_dict() for source in self.texts],
@@ -196,6 +206,7 @@ class ImportTemplate:
         shared = _parse_shared_fields(data)
         template = cls(format_version=version, **shared, **_parse_chip_texts(data, shared["data_kind"]))
         _check_time_signal(template)
+        _check_source_format(template)
         return template
 
 
@@ -248,6 +259,7 @@ def _parse_shared_fields(data: Dict[str, Any]) -> Dict[str, Any]:
         speed_channel=str(data.get("speed_channel", "")),
         skipped_columns=tuple((str(sheet), int(column)) for sheet, column in data.get("skipped_columns", ())),
         decimal_separator=decimal, delimiter=delimiter, encoding=encoding,
+        source_format=data.get("source_format", SOURCE_FORMAT_LINEAR),
     )
 
 
@@ -264,7 +276,7 @@ def _parse_chip_texts(data: Dict[str, Any], data_kind: str) -> Dict[str, Any]:
     unknown = sorted(set(roles) - set(ROLES))
     if unknown:
         raise ValueError(f"Unknown role {unknown[0]!r}; expected one of {ROLES}.")
-    by_key = dict(zip(keys, texts))
+    by_key = dict(zip(keys, texts, strict=True))
 
     def chip(ref_data: Any, role: str) -> ChipRef:
         if not isinstance(ref_data, dict):
@@ -319,3 +331,12 @@ def _check_time_signal(template: ImportTemplate) -> None:
     if isinstance(template.sample_rate, (int, float)) and template.sample_rate <= 0:
         raise ValueError("A time signal without a time column needs its sample rate.")
 
+
+def _check_source_format(template: ImportTemplate) -> None:
+    source_format = template.source_format
+    if source_format not in VALID_SOURCE_FORMATS:
+        raise ValueError(f"Unknown Source format {source_format!r}; expected one of {VALID_SOURCE_FORMATS}.")
+    if source_format != SOURCE_FORMAT_LINEAR and template.data_kind != DATA_KIND_SPECTRUM:
+        raise ValueError(f"Only a spectrum holds a Source format other than Linear, not a {template.data_kind}.")
+    if source_format == SOURCE_FORMAT_PSD and template.fixed_source_amplitude != SOURCE_AMPLITUDE_RMS:
+        raise ValueError("A PSD is always RMS; the template's amplitude answer must be RMS.")

@@ -125,7 +125,7 @@ def resolve_stored_curves_already_held(
     same curve as) pairs, the curves still to be drawn).
 
     Only a trace no result set claims yet -- a live compute, a dropped
-    channel, a base curve off a measurement -- can be the same curve, and
+    channel, a curve off a measurement -- can be the same curve, and
     each answers for one stored curve at most (#116).
     """
     unclaimed = [

@@ -14,7 +14,9 @@ from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QGridLayout, QHBoxLayou
 
 from core.dsp_configs import OverallLevelConfig
 from gui.ribbon.ribbon_dsp_tab import RibbonDspTab
-from gui.ribbon.ribbon_widgets import RibbonGroup, build_tab_layout, make_refresh_split_button, stack_buttons, vertical_separator
+from gui.ribbon.ribbon_widgets import (
+    RibbonGroup, build_tab_layout, make_auto_refresh_check, make_refresh_split_button, stack_buttons, vertical_separator
+)
 from gui.ribbon.save_section import ComputeResultSetButton
 from view_models.analysis_kinds import ANALYSIS_OVERALL_LEVEL
 
@@ -42,7 +44,8 @@ class TabAccOverallLevel(RibbonDspTab):
                      "or a saved query, and save it as a result set."),
             parent=self,
         )
-        layout.addWidget(stack_buttons(self.btn_recalculate, self.save_section))
+        self.cb_auto_refresh = make_auto_refresh_check()
+        layout.addWidget(stack_buttons(self.btn_recalculate, self.cb_auto_refresh, self.save_section))
         layout.addWidget(vertical_separator())
 
         # -- Spectrum --

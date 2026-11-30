@@ -27,9 +27,7 @@ from core.models import ChannelIdentity
 from core.project_model import FilterSelection, SourceEntry
 from selection.source_facets import (
     EMPTY_FACET_VALUE,
-    build_metadata_facets,
     build_order_facet,
-    build_range_facets,
     categorical_schema_fields,
     channel_identity_sort_key,
     order_matches,
@@ -123,7 +121,7 @@ def identities_match(left: TraceIdentity, right: TraceIdentity) -> bool:
         return False
     if (left.order is None) != (right.order is None):
         return False
-    if left.order is not None and not orders_equal(left.order, right.order):
+    if left.order is not None and right.order is not None and not orders_equal(left.order, right.order):
         return False
     if left.parameter_signature is None or right.parameter_signature is None:
         return False
@@ -191,10 +189,6 @@ class OfferedFacets:
     # family's column key. Part of the staleness key like every other offered
     # value -- a facet that starts offering "(Empty)" must force a redraw.
     empty_buckets: FrozenSet[str] = field(default_factory=frozenset)
-
-    @property
-    def parameter_set_indices(self) -> FrozenSet[int]:
-        return frozenset(ps.index for ps in self.parameter_sets)
 
     @property
     def parameter_set_signatures(self) -> Set[Signature]:
@@ -443,7 +437,7 @@ def _parameter_set_facet() -> Facet:
         survivors = [identity for identity in identities
                     if trace_matches(identity, permissive, schema, offered)]
         carried, present = indices(identities), indices(survivors)
-        dead = {ps.index for ps in offered.parameter_sets
+        dead: Set[Any] = {ps.index for ps in offered.parameter_sets
                 if ps.index in carried and ps.index not in present}
         if "parameter_set" in offered.empty_buckets and None in carried and None not in present:
             dead.add(EMPTY_FACET_VALUE)
@@ -505,7 +499,7 @@ def _column_facet(name: str, offered_field: str, checked_field: str, resolved_at
             # One read per identity: a Metadata read walks the source's channels.
             values = [read(identity, key, schema) for identity in identities]
             carried = set(values)
-            present = {value for identity, value in zip(identities, values)
+            present = {value for identity, value in zip(identities, values, strict=True)
                        if trace_matches(identity, permissive, schema, offered)}
             dead_column = {value for value in offered_values
                            if value in carried and value not in present}
@@ -873,6 +867,58 @@ def facet_value_availability(identities: List[TraceIdentity], selection: FilterS
     return dead
 
 
+def _narrowed_fields(fields: Dict[str, Dict[str, Any]],
+                     allowed_keys: Optional[Iterable[str]]) -> Dict[str, Dict[str, Any]]:
+    """`fields` restricted to the card's own columns, unchanged when None (§1.32)."""
+    if allowed_keys is None:
+        return fields
+    allowed = set(allowed_keys)
+    return {key: config for key, config in fields.items() if key in allowed}
+
+
+def metadata_facets_from_traces(identities: Iterable[TraceIdentity],
+                                schema: Dict[str, Dict[str, Any]],
+                                allowed_keys: Optional[Iterable[str]] = None
+                                ) -> Dict[str, List[str]]:
+    """
+    The categorical metadata offer of a Local card: per opted-in field, the
+    sorted values its traces carry, plus "(Empty)" when one of them has none.
+    Each trace is read the way the mask reads it (`_read_metadata_field`), so
+    a channel-layer field lists only the drawn channels' values.
+    A field no trace has a value for is left out.
+    """
+    identities = list(identities)
+    facets: Dict[str, List[str]] = {}
+    for key in _narrowed_fields(categorical_schema_fields(schema), allowed_keys):
+        values = [_read_metadata_field(identity, key, schema) for identity in identities]
+        present = sorted({value for value in values if value is not None})
+        if present:
+            facets[key] = with_empty_row(present, None in values)
+    return facets
+
+
+def range_facets_from_traces(identities: Iterable[TraceIdentity],
+                             schema: Dict[str, Dict[str, Any]],
+                             allowed_keys: Optional[Iterable[str]] = None
+                             ) -> Dict[str, Tuple[Any, Any]]:
+    """
+    The (min, max) span each opted-in numeric/date field covers over the
+    traces' own values -- the bounds of a Local card's range widget. Read like
+    the range mask reads a trace (`curve_field_value`), so a channel-layer
+    field spans only the drawn channels. A field no trace has a
+    usable value for is left out.
+    """
+    curves = [(identity, identity.source) for identity in identities if identity.source is not None]
+    spans: Dict[str, Tuple[Any, Any]] = {}
+    for key in _narrowed_fields(ranged_schema_fields(schema), allowed_keys):
+        values = [curve_field_value(source, schema, key, identity.channel_identity,
+                                    identity.channel_index) for identity, source in curves]
+        values = [value for value in values if value is not None]
+        if values:
+            spans[key] = (min(values), max(values))
+    return spans
+
+
 def facets_from_traces(identities: List[TraceIdentity],
                        schema: Dict[str, Dict[str, Any]],
                        allowed_keys: Optional[Iterable[str]] = None
@@ -895,25 +941,17 @@ def facets_from_traces(identities: List[TraceIdentity],
     Kind/Parameter Set stay as they are -- the card's Identity/Calculated
     columns govern them only from #42/#45 on.
 
+    Metadata and ranges are read per trace, with the value the mask judges it
+    by: a channel-layer field offers what the drawn channels
+    carry, never the other channels of their files.
+
     Every discrete family's value list gains an EMPTY_FACET_VALUE row when at
-    least one trace carries no value for it: a source-less trace for
-    metadata, a time-domain trace for Order, an undeclared-x_quantity trace for
-    Result Kind. The row is left off when every trace has a value.
+    least one trace carries no value for it: a source-less trace or
+    a blank channel for metadata, a time-domain trace for Order, an
+    undeclared-x_quantity trace for Result Kind. The row is left off when every
+    trace has a value.
     """
-    sources: List[SourceEntry] = []
-    seen_source_ids = set()
-    for identity in identities:
-        if identity.source is not None and identity.source.id not in seen_source_ids:
-            seen_source_ids.add(identity.source.id)
-            sources.append(identity.source)
-
-    metadata_facets = build_metadata_facets(sources, schema, allowed_keys)
-    if any(identity.source is None for identity in identities):
-        # A source-less trace has no value for any metadata field -- add the
-        # "(Empty)" row to every field that already offers real values.
-        metadata_facets = {key: with_empty_row([v for v in values if v != EMPTY_FACET_VALUE], True)
-                           for key, values in metadata_facets.items()}
-
+    metadata_facets = metadata_facets_from_traces(identities, schema, allowed_keys)
     channel_facet = sorted(
         {identity.channel_identity for identity in identities},
         key=channel_identity_sort_key,
@@ -925,7 +963,7 @@ def facets_from_traces(identities: List[TraceIdentity],
         sorted({identity.result_kind for identity in identities if identity.result_kind is not None}),
         any(identity.result_kind is None for identity in identities))
     parameter_sets = parameter_sets_from_traces(identities)
-    range_facets = build_range_facets(sources, schema, allowed_keys)
+    range_facets = range_facets_from_traces(identities, schema, allowed_keys)
 
     return metadata_facets, channel_facet, order_facet, kind_facet, parameter_sets, range_facets
 

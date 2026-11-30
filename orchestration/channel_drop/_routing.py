@@ -1,9 +1,9 @@
 """Pure decisions for routing dropped channel descriptors."""
 
 from dataclasses import dataclass
-from typing import Iterable, Mapping
+from typing import FrozenSet, Iterable, Mapping
 
-from selection.channel_identity import build_channel_key
+from selection.channel_identity import ChannelKey, build_channel_key
 from selection.parameter_sets import orders_equal
 from view_models.analysis_kinds import (
     ANALYSIS_ORDERS,
@@ -22,6 +22,10 @@ class DropFacts:
     analysis_kind: str
     is_result_content_dock: bool
     plotted_keys: frozenset = frozenset()
+    # The channels whose curves the graph holds as the user's (``drop_key``),
+    # an Adopted curve's too, a curve only a set holds not: a drop of one of
+    # them is a recompute that replaces its curves (#1058).
+    held_channels: FrozenSet[ChannelKey] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -37,7 +41,7 @@ class DropRouting:
     imported: tuple[dict, ...] = ()
 
 
-def drop_key(descriptor: Mapping) -> tuple:
+def drop_key(descriptor: Mapping) -> ChannelKey:
     """Return the identity used to detect a dropped channel duplicate."""
 
     return build_channel_key(descriptor["file_path"], descriptor["channel_index"])

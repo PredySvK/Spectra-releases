@@ -1,25 +1,26 @@
-"""`TabCacheFiles`: the Tab cache file of every curve of an open tab -- its name and its write."""
+"""`TabCacheFiles`: the Tab cache file of every channel of an open tab -- its name and its write."""
 
 import dataclasses
-from typing import Callable, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
+from core.channel_drop import TAB_CACHE_KEY
 from io_modules.tab_cache import build_tab_cache_name, write_tab_cache_file
 from orchestration.tab_cache._held_writes import HeldTabCacheWrite, HeldTabCacheWrites
 from orchestration.tab_cache._tab_cache_plan import TabCacheWrite, plan_tab_cache_write
-from session.open_tabs import TraceSpec
+from selection.channel_identity import build_channel_key
 from session.tab_cache import build_referenced_tab_cache_names
+from view_models.plot import MovedRuns, resolve_moved_run
 
 
 @dataclasses.dataclass(frozen=True)
 class TabCacheCurve:
     """
-    "This curve of this tab": the tab's `dock_id` plus, for a dropped
-    channel, its `channel_key` (`build_channel_key` of its file and channel
-    index); no `channel_key` is the tab's base curve. One key for a curve's
-    Tab cache file name and for its held write.
+    "This channel of this tab": the tab's `dock_id` plus the channel's
+    `channel_key` (`build_channel_key` of its file and channel index). One key
+    for a channel's Tab cache file name and for its held write.
     """
     dock_id: str
-    channel_key: Optional[Tuple[str, int]] = None
+    channel_key: Tuple[str, int]
 
 
 class TabCacheFiles:
@@ -126,20 +127,47 @@ class TabCacheFiles:
         """Whether a Tab cache write has not landed yet."""
         return bool(self._writes_in_flight())
 
-    def restore_tab(self, dock_id: str, traces: Iterable[TraceSpec]) -> None:
+    def keep_channel(self, dock_id: str, descriptor: Mapping[str, Any], blocks: Sequence[Any],
+                     recipe: Optional[Mapping[str, Any]], result) -> None:
         """
-        A tab rebuilt from its saved `traces`: its base curve names the file
-        it was saved with. A dropped channel's name comes back with its
-        re-drop (`TAB_CACHE_KEY` of its descriptor), which knows its channel
-        key.
+        A channel dropped on the tab and computed from its measurement -- a
+        result-set hit too, so the tab outlives that set -- goes into the Tab
+        cache; a restored one shown from its file keeps that file's name (ADR
+        §1.178). `blocks` are what the tab holds of that channel now it landed
+        and `recipe` the Curve recipe they were computed with (the first
+        curve's); a channel has one file, so
+        a later drop that only added orders writes all of them, or reopening
+        would lose the earlier ones. A curve from a loaded result
+        set never comes here and keeps being read from its set. Like every new
+        result it is a new file -- a recompute never overwrites the one a
+        saved project names (#730) -- but for a reopened tab's channel whose
+        file could not be read, which takes the saved name over
+        (`plan_tab_cache_write`).
         """
-        base = next((trace for trace in traces if trace.is_base), None)
-        self.store(TabCacheCurve(dock_id), base.tab_cache_file if base is not None else None)
+        curve = TabCacheCurve(dock_id, build_channel_key(descriptor["file_path"], descriptor["channel_index"]))
+        self.keep(
+            curve,
+            channel_name=descriptor.get("channel_name", ""),
+            blocks=[block for block in blocks if block is not None] or result.blocks,
+            recipe=recipe,
+            from_tab_cache=result.from_tab_cache,
+            saved_name=descriptor.get(TAB_CACHE_KEY))
+
+    def apply_moved_runs(self, moved: MovedRuns) -> None:
+        """A channel of a file that moved keeps its Tab cache file under the
+        path of the run it moved to -- the one its curves name now (S63-1);
+        otherwise the next Save would find no file for it and drop it."""
+        for curve in list(self._names):
+            path, channel_index = curve.channel_key
+            run = resolve_moved_run(path, moved)
+            if run is not None:
+                moved_curve = TabCacheCurve(curve.dock_id, build_channel_key(run.file_path, channel_index))
+                self._names[moved_curve] = self._names.pop(curve)
 
     def dropped_channel_names(self, dock_id: str) -> Dict[Tuple[str, int], str]:
         """The Tab cache file names of the channels dropped on the tab, by channel key."""
         return {curve.channel_key: name for curve, name in self._names.items()
-                if curve.dock_id == dock_id and curve.channel_key is not None}
+                if curve.dock_id == dock_id}
 
     def close_tab(self, dock_id: str) -> None:
         """Forgets every name and held write of a tab that was closed."""

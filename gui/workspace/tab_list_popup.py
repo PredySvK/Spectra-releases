@@ -1,6 +1,6 @@
 """Tab list dropdown with search for open graph tabs (#848)."""
 
-from typing import List, Optional
+from typing import List
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (

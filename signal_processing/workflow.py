@@ -69,7 +69,7 @@ from signal_processing.result_blocks import (
 
 BlockResult = Union[NVHDataBlock, List[NVHDataBlock]]
 BlockFn = Callable[
-    [NVHDataBlock, Mapping[str, NVHDataBlock], Mapping[str, Any], MutableMapping[str, Any]],
+    [NVHDataBlock, Mapping[str, NVHDataBlock], Mapping[str, Any], MutableMapping[Any, Any]],
     BlockResult,
 ]
 
@@ -980,8 +980,7 @@ def workflow_from_configs(name: str, steps: List[Tuple[str, Any]], *,
     upstream = INPUT_BLOCK_ID
     used_ids: List[str] = []
     for index, (block_type, config) in enumerate(steps):
-        takes_params = config is not None and not isinstance(config, NoConfig)
-        params = asdict(config) if takes_params else {}
+        params = asdict(config) if config is not None and not isinstance(config, NoConfig) else {}
         block_id = block_type if block_type not in used_ids and block_type != INPUT_BLOCK_ID \
             else f"{block_type}_{index}"
         used_ids.append(block_id)

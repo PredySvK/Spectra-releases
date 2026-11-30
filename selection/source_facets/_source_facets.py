@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from core.filter_card_config import IDENTITY_BUILTIN_ORDER, COLUMN_RESULT_SET, RANGE_KINDS
 from core.block_kinds import KIND_ORDER_CUT
 from core.frozen import freeze_identities, freeze_range_map, freeze_str_map
+from core.metadata_value import parse_value
 from core.models import ChannelIdentity
 from core.project_model import CHANNEL_LAYER, NVHProject, ResultSetRef, SourceEntry, is_channel_layer
 from selection.channel_identity import split_channel_base_and_direction
@@ -115,7 +116,7 @@ def schema_field_cardinality(sources: Iterable[SourceEntry], key: str,
     if per_channel:
         values = [value for source in sources for value in _channel_values(source, key)]
     else:
-        values = [_field_value(source, key, config.get("layer", "excel")) for source in sources]
+        values = [_field_value(source, key, config) for source in sources]
     return field_cardinality((str(value) if value is not None else value for value in values),
                              per_measurement=not per_channel, pool_label=pool_label)
 
@@ -174,14 +175,10 @@ def ranged_schema_fields(schema: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[st
     }
 
 
-def _as_number(value: Any) -> Optional[float]:
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value if isinstance(value, (int, float)) else str(value).replace(",", "."))
-    except (TypeError, ValueError):
-        return None
-    return None if number != number else number  # NaN is no value to compare
+def _typed_value(raw: Any, config: Dict[str, Any]) -> Optional[Any]:
+    """`raw` typed to the field's kind by the one rule the ingest uses too
+    (`parse_value`, ADR §1.1), None when blank or not of that kind."""
+    return parse_value(raw, field_kind(config), date_format=config.get("date_format"))
 
 
 def _is_blank(value: Any) -> bool:
@@ -214,19 +211,21 @@ def _text_or_none(value: Any) -> Optional[str]:
     return None if _is_blank(value) else str(value)
 
 
-def _field_value(source: SourceEntry, key: str, layer: str) -> Optional[Any]:
+def _field_value(source: SourceEntry, key: str, config: Dict[str, Any]) -> Optional[Any]:
     """
-    The field's typed value (parsed once at ingest, ADR §1.1) when metadata has
-    been parsed for it, otherwise the raw cell -- so a project written before
-    parsed_metadata existed still filters, just on strings. One value per file:
-    a channel-layer field has none (it is per channel, ADR §1.184).
+    The field's typed value: the one parsed at ingest, otherwise the
+    raw cell typed by the same rule -- so a source not synced yet reads the
+    same, and a value its kind rejects has no value rather than coming back as
+    raw text (D007). One value per file: a channel-layer field has none (it is
+    per channel, ADR §1.184).
     """
+    layer = config.get("layer", "excel")
     if layer == CHANNEL_LAYER:
         return None
     parsed = getattr(source, "parsed_metadata", None) or {}
     if key in parsed:
         return parsed[key]
-    return _raw_field_value(source, key, layer)
+    return _typed_value(_raw_field_value(source, key, layer), config)
 
 
 def sources_for_result_sets(project: NVHProject, result_set_ids: Iterable[str]) -> List[SourceEntry]:
@@ -277,6 +276,12 @@ def build_metadata_facets(sources: Iterable[SourceEntry],
     offering. Numeric and date fields are filtered by range instead; see
     build_range_facets.
 
+    A channel-layer field offers "(Empty)" as soon as one channel is blank,
+    not only when the whole file is: the mask judges every curve by its own
+    channel, so a blank channel beside filled ones needs the row to be hidden
+   . This is the Global offer -- a Local card reads its own
+    curves instead (selection.trace_filter.facets_from_traces).
+
     `allowed_keys`, when given, narrows the offering to those keys on top of
     the `is_active` gate -- the Filter card's own column list
    : `is_active` decides what *may*
@@ -292,14 +297,15 @@ def build_metadata_facets(sources: Iterable[SourceEntry],
             if is_channel_layer(config):
                 # Every channel's own value is on offer: a curve is judged by
                 # its channel (curve_field_value), not the file's first one.
-                values = {str(value) for value in _channel_values(source, key)}
+                raw = [facts.get(key) for facts in source.channels.values()]
+                values = {str(value) for value in raw if not _is_blank(value)}
+                blank = not values or any(_is_blank(value) for value in raw)
             else:
-                value = _text_or_none(_field_value(source, key, config.get("layer", "excel")))
+                value = _text_or_none(_field_value(source, key, config))
                 values = {value} if value is not None else set()
-            if values:
-                facets[key] |= values
-            else:
-                missing[key] = True
+                blank = not values
+            facets[key] |= values
+            missing[key] = missing[key] or blank
 
     return {
         key: with_empty_row(sorted(values), missing[key])
@@ -324,12 +330,12 @@ def curve_field_value(source: SourceEntry, schema: Mapping[str, Dict[str, Any]],
     if config is None or key.startswith("__"):
         return None
     if is_channel_layer(config):
-        raw = _own_channel_value(source, key, identity, channel_index)
+        value = _typed_value(_own_channel_value(source, key, identity, channel_index), config)
     else:
-        raw = _field_value(source, key, config.get("layer", "excel"))
+        value = _field_value(source, key, config)
     if field_kind(config) in RANGE_KINDS:
-        return _range_value(raw, config)
-    return _text_or_none(raw)
+        return _range_value(value, config)
+    return _text_or_none(value)
 
 
 def channel_identity_sort_key(identity: ChannelIdentity) -> Tuple[str, bool, str]:
@@ -428,22 +434,28 @@ def build_range_facets(sources: Iterable[SourceEntry],
     return spans
 
 
-def _range_value(raw: Any, config: Dict[str, Any]) -> Optional[Any]:
-    """`raw` as the comparable value of a ranged field (float, or ISO date text), None when unusable."""
-    if _is_blank(raw):
+def _range_value(typed: Any, config: Dict[str, Any]) -> Optional[Any]:
+    """A typed value as the comparable value of a ranged field (float, or ISO
+    date text), None when unusable."""
+    if _is_blank(typed):
         return None
-    value = str(raw) if field_kind(config) == "date" else _as_number(raw)
-    return None if _is_blank(value) else value
+    if field_kind(config) == "date":
+        return str(typed)
+    try:
+        number = float(typed)
+    except (TypeError, ValueError):  # a stored parsed value from before a kind change
+        return None
+    return None if number != number else number  # NaN is no value to compare
 
 
 def _range_values(source: SourceEntry, key: str, config: Dict[str, Any]) -> List[Any]:
     """Every usable value `source` holds for one ranged field -- one per channel
     for a channel-layer field, else the single file-level value."""
     if is_channel_layer(config):
-        raws = [facts.get(key) for facts in source.channels.values()]
+        typed = [_typed_value(facts.get(key), config) for facts in source.channels.values()]
     else:
-        raws = [_field_value(source, key, config.get("layer", "excel"))]
-    values = (_range_value(raw, config) for raw in raws)
+        typed = [_field_value(source, key, config)]
+    values = (_range_value(value, config) for value in typed)
     return [value for value in values if value is not None]
 
 
@@ -467,7 +479,8 @@ def value_in_range(source: SourceEntry, key: str, config: Dict[str, Any],
     """
     lo, hi = bounds
     if identity is not None and is_channel_layer(config):
-        value = _range_value(_own_channel_value(source, key, identity, channel_index), config)
+        value = _range_value(
+            _typed_value(_own_channel_value(source, key, identity, channel_index), config), config)
         values = [] if value is None else [value]
     else:
         values = _range_values(source, key, config)
@@ -477,7 +490,7 @@ def value_in_range(source: SourceEntry, key: str, config: Dict[str, Any],
 
 
 def apply_range_facets(sources: Iterable[SourceEntry], schema: Dict[str, Dict[str, Any]],
-                       selected_ranges: Dict[str, Tuple[Any, Any]], *,
+                       selected_ranges: Mapping[str, Tuple[Any, Any]], *,
                        fields: Optional[Iterable[str]] = None) -> List[SourceEntry]:
     """
     Sources whose value for every constrained field falls in [lo, hi]: AND
@@ -678,7 +691,7 @@ def _matching_channel_labels(source, schema, rule: ColumnRule, channels):
         if key in source_values:
             value = source_values[key]
         elif key in schema and not is_channel_layer(schema[key]):
-            value = (_field_value(source, key, schema[key].get("layer", "excel"))
+            value = (_field_value(source, key, schema[key])
                      if source is not None else None)
         else:
             channel_columns[key] = values
@@ -706,7 +719,8 @@ def _matching_channel_labels(source, schema, rule: ColumnRule, channels):
             if not _passes(value, values):
                 matches = False
                 break
-        if matches:
+        # No measurement, no ranges: `rule.ranges` returned None above.
+        if matches and source is not None:
             matches = all(
                 value_in_range(source, key, config, bounds, identity, index) is True
                 for key, (config, bounds) in channel_ranges.items())

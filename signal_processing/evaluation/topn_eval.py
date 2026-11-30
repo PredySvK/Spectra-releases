@@ -30,6 +30,7 @@ import numpy as np
 from core.data_block import NVHDataBlock
 from core.evaluation import CurveIdentity, SingleValue
 from signal_processing.evaluation._edge import resolve_edge
+from signal_processing.evaluation._ranking_view import resolve_ranking_amplitude
 
 DEFAULT_N = 3
 DEFAULT_MIN_PROMINENCE_DB = 3.0
@@ -37,11 +38,11 @@ DEFAULT_MIN_DISTANCE_FRACTION = 0.05  # of the curve's own X-axis range, used on
 
 
 def _amplitude_db(block: NVHDataBlock, amplitude_mode: str) -> np.ndarray:
-    """Amplitude in dB of the `amplitude_mode` view, always Linear: Format
-    never moves a maximum, Amplitude can -- a spectrum's
-    edge bins are not doubled for Peak."""
-    values, _unit = block.to_display_values("linear", amplitude_mode)
-    amplitude = np.asarray(values, dtype=float)
+    """Amplitude in dB of the `amplitude_mode` view, Linear whenever the
+    block has it: Format never moves a maximum, Amplitude
+    can -- a spectrum's edge bins are not doubled for Peak. An
+    Imported PSD is ranked on its own density."""
+    amplitude = resolve_ranking_amplitude(block, amplitude_mode)
     with np.errstate(divide="ignore", invalid="ignore"):
         db = 20.0 * np.log10(amplitude)
     return np.where(np.isfinite(db), db, -np.inf)

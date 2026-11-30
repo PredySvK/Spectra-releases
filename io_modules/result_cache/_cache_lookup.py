@@ -27,11 +27,6 @@ A cache hit requires:
     renamed, which is exactly what IndexReport promises does not happen
   - the requested channel, and every requested block (e.g. every requested
     order), actually present in that file
-  - the stored blocks computed in the unit the channel has now: a unit
-    correction made after the set was saved (SourceEntry.unit_overrides)
-    changes what a live compute would return -- a set computed while the file
-    still said "g" for data really in m/s^2 is 9.81x off -- yet it changes
-    neither the params nor the source file, so nothing above would notice
   - when the caller knows which channel of the file it means (`channel_index`),
     the stored blocks came from that same channel: one file can hold two
     channels with the same name (an ASC export with two "Mic" columns), and
@@ -52,15 +47,12 @@ Qt and no AppContext, so it is unit-testable the same way as the rest of
 result_cache/.
 """
 import os
-import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from core.block_kinds import KIND_ORDER_CUT
 from core.dsp_configs import DSP_ALGORITHM_VERSIONS
 from core.project_model import NVHProject, ResultSetRef, SourceEntry
-from core.unit_label import resolve_unit_label
-from core.units import sanitize_unit_string
 from io_modules.project_store import project_folder
 from io_modules.result_cache import _cache_index as cache_index, _cache_layout as cache_layout
 from selection.parameter_sets import shape_signature
@@ -101,8 +93,8 @@ def _ranked_candidates(project: NVHProject, project_path: str, kind: str,
     allowed_ids = {
         entry.get("result_set_id")
         for entry in cache_index.candidates(entries, kind, source_entry.id, channel_name)
-        # A known byte count that disagrees is a certain miss; an unknown one
-        # (format 1, which the index cannot see into) is checked after opening.
+        # A known byte count that disagrees is a certain miss; an entry that does
+        # not record one passes and is checked after opening.
         if entry.get("source_size_bytes") in (None, source_entry.size_bytes)
     }
 
@@ -180,8 +172,6 @@ def find_cached_result(
                     continue
                 if not _channel_index_matches(selected, channel_index):
                     continue  # a same-named channel of this file, not this one
-                if not _unit_matches(source_entry, channel_name, selected):
-                    continue  # the channel's unit was corrected after this set was saved
                 return CachedResult(blocks=selected, result_set_label=rs.label, kind=kind)
         except (OSError, KeyError):
             # KeyError covers a shard or channel the manifest lists but the
@@ -190,45 +180,6 @@ def find_cached_result(
             continue
 
     return None
-
-
-def _corrected_unit(source_entry: SourceEntry, channel_name: str) -> Optional[str]:
-    """
-    The unit the user corrected this channel to, or None if it was not corrected.
-
-    A correction is filed under whatever key the run had in hand when it was
-    made -- the plain name or the reader's "Set #N: " / "Col #N: " label (see
-    correct_run_channel) -- and which one counts is decided by the same
-    resolver the live graph uses, so cache and live graph show the same unit.
-    """
-    from selection.channel_identity import resolve_unit_correction
-
-    return resolve_unit_correction(
-        channel_name,
-        source_entry.unit_overrides,
-        ((label, facts.get("name", "")) for label, facts in source_entry.channels.items()),
-    )
-
-
-def _unit_matches(source_entry: SourceEntry, channel_name: str,
-                  blocks: List[StoredBlock]) -> bool:
-    """
-    Whether the stored blocks were computed in the channel's current unit.
-
-    Only a correction can make them disagree: without one the channel still
-    has the unit the file declares, which is what the set was computed from
-    (and a changed file is already a miss by byte count). The stored value
-    unit is a Unit label ("g RMS", "(g)^2/Hz"), so only its Display unit
-    is compared.
-    """
-    corrected = _corrected_unit(source_entry, channel_name)
-    if corrected is None:
-        return True
-    return all(
-        sanitize_unit_string(resolve_unit_label(block.value_unit).unit)
-        == sanitize_unit_string(corrected.strip())
-        for block in blocks
-    )
 
 
 def _channel_index_matches(blocks: List[StoredBlock],

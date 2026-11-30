@@ -3,10 +3,10 @@
 from typing import Any, Optional, Tuple
 
 from core.block_kinds import PARAM_ORDER
-from selection.channel_identity import build_channel_key
+from selection.channel_identity import ChannelKey, build_channel_key
 
 
-def resolve_curve_channel_key(trace: Any) -> Tuple[str, int]:
+def resolve_curve_channel_key(trace: Any) -> ChannelKey:
     """The ``build_channel_key`` of the channel ``trace`` was computed from,
     read off its ``meta_ref``; ``("", 0)`` for a curve without one (an h5
     result-set curve), which matches no dropped channel."""

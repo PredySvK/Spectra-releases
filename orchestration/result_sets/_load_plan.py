@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Collection, Iterable, List, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Tuple
 
 from core.block_kinds import KIND_ORDER_CUT, KINDS
 from core.channel_types import CHANNEL_TYPE_GENERAL_DYNAMIC
 from io_modules.project_store import project_folder
-from io_modules.result_cache import find_missing_result_set_files
+from io_modules.result_cache import find_missing_result_set_files, shard_channel_name
 from selection.source_facets import sources_for_result_sets
 
 
@@ -36,6 +37,26 @@ def _resolve_curves_per_channel(ref: Any) -> int:
         if isinstance(orders, Collection) and not isinstance(orders, (str, bytes)):
             return len(orders)
     return 1
+
+
+def _shard_channels(channels: Mapping[str, Mapping[str, Any]]) -> Dict[str, dict]:
+    """
+    Where each of a source's channels (keyed as the project keys them) is
+    filed in a shard: the name a batch over all of them gives it, then -- for
+    a channel whose name another one shares -- the bare name, the one a batch
+    over just that twin gives it, valid only if the stored blocks carry its
+    channel index (#1085).
+    """
+    names = {label: (facts or {}).get("name") or label for label, facts in channels.items()}
+    clashing = {name for name, count in Counter(names.values()).items() if count > 1}
+    shard_channels = {}
+    for label, facts in channels.items():
+        name = names[label]
+        index = (facts or {}).get("index")
+        filed = shard_channel_name(name, index, clashing) if index is not None else label
+        candidates = [filed] if filed == name else [filed, name]
+        shard_channels[label] = {"names": candidates, "channel_index": index}
+    return shard_channels
 
 
 def plan_result_set_load(
@@ -95,6 +116,7 @@ def plan_result_set_load(
             "sources": {
                 source.id: {
                     "relpath": source.relpath,
+                    "shard_channels": _shard_channels(source.channels),
                     "channel_types": {
                         label: (source.channels.get(label, {}) or {}).get(
                             "type", CHANNEL_TYPE_GENERAL_DYNAMIC

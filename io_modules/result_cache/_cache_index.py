@@ -43,9 +43,8 @@ def _index_entry(result_set, *, source_id: str, source_size_bytes: Optional[int]
                  file: str, channels: Optional[List[str]],
                  block_params: Optional[List[Any]]) -> Dict[str, Any]:
     """
-    One index row. Both builders below construct their rows through here so the
-    format-2 and format-1 paths cannot drift to different key sets -- if they
-    did, `candidates()` would silently stop filtering on the key one side omits.
+    One index row -- the single place that fixes its key set, which `candidates()`
+    filters on.
     """
     return {
         "kind": result_set.kind,
@@ -169,8 +168,8 @@ def candidates(entries: List[Dict[str, Any]], kind: str, source_id: str,
     """
     Index entries that could satisfy a request, cheapest checks first.
 
-    `channels` of None means "not known from the index alone" (a format-1 set),
-    which passes rather than fails -- the index may only ever narrow the search,
+    `channels` of None means "not known from the index alone" (an entry that
+    does not record them), which passes rather than fails -- the index may only ever narrow the search,
     never hide a result that is actually there.
     """
     matches = []

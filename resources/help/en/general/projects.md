@@ -4,7 +4,7 @@ A **project** (`*.nvhproject`) records every decision you made about a set of me
 
 ## What a project holds
 
-- the **data folders** ([Data Pool](topic:data_management/intro) roots) and an entry for every measurement file found there, with its metadata, unit corrections and test setup ([Importing data](topic:import/intro));
+- the **data folders** ([Data Pool](topic:data_management/intro) roots) and an entry for every measurement file found there, with its metadata and test setup ([Importing data](topic:import/intro));
 - the list of **result sets** that were computed and saved ([Result Pool](topic:results/intro));
 - saved [selections](topic:selections/intro), workflows, **Filter cards** ([Filtering](topic:filtering/intro)) and the metadata schema ([Metadata](topic:import/metadata));
 - the window layout, open tabs and the [X axis unit](topic:units/intro).
@@ -27,8 +27,7 @@ A result is reused only if **all** of these hold:
 4. every computation setting matches **exactly** (FFT size, window, overlap, averaging, tracking, band, and so on);
 5. the measurement file still has the **same size in bytes**;
 6. the requested channel, and every requested order, is in the file;
-7. it was computed in the channel's **current unit** (see [Fix Unit](topic:units/intro));
-8. when a file holds two channels with the same name, the stored curve came from the same channel (same index).
+7. when a file holds two channels with the same name, the stored curve came from the same channel (same index).
 
 If anything is missing, the whole request is computed normally -- cached and fresh data are never mixed. When several sets qualify, the one saved with **all channels** wins, then the newest.
 
@@ -62,4 +61,4 @@ The cache is derived data. `cache/index.json`, which lets a lookup reject candid
 
 ### Scan cache
 
-Separate from results: for each data folder `cache/scan/` keeps the parsed channel inventory and metadata, so a rescan re-reads only files whose size or modification time changed. A cache written in an older format is discarded. Deleting it costs a re-scan and nothing else (unit corrections live in the project, not here). A project without a file keeps its scan caches in a temporary area of the PC (`Spectra\untitled_scan`); those older than 14 days are removed at startup.
+Separate from results: for each data folder `cache/scan/` keeps the parsed channel inventory and metadata, so a rescan re-reads only files whose size or modification time changed. A cache written in an older format is discarded. Deleting it costs a re-scan and nothing else. A project without a file keeps its scan caches in a temporary area of the PC (`Spectra\untitled_scan`); those older than 14 days are removed at startup.

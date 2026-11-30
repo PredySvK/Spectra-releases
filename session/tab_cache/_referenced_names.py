@@ -6,8 +6,8 @@ from typing import Any, Iterable, Mapping, Set
 def build_referenced_tab_cache_names(open_tabs: Iterable[Mapping[str, Any]]) -> Set[str]:
     """
     Every `tab_cache_file` of every curve of every saved tab (`TabSpec.to_dict`
-    form, as the project file holds it). Generic over the curves, so a base
-    curve, an overlay or a dropped channel all count. Malformed entries are
+    form, as the project file holds it). Generic over the curves, so every
+    curve and dropped channel counts, a project saved with a base trace too. Malformed entries are
     skipped: they cannot name a file.
     """
     names: Set[str] = set()

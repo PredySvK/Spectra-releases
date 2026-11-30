@@ -254,28 +254,33 @@ class PanelRender:
 
 
 def resolve_panel_render(facets: ResolvedFacets, selection: FilterSelection,
-                         previously_offered: Optional[OfferedFacets], already_seen: bool,
-                         is_replay: bool) -> PanelRender:
+                         previously_offered: Optional[OfferedFacets],
+                         provisional: bool) -> PanelRender:
     """
     One full round of the Filter panel's own decisions, pure: the
     §1.29 default-check heuristic (was `populate_plan.plan_populate`, §1.42) plus
     the ordered list of boxes to draw.
 
     `previously_offered` is what the panel recorded for this (profile, dock) the
-    last time it populated it for real, or None; `already_seen` is whether it has
-    populated this combo at all. A replay (`is_replay`) of a combo already seen
-    for real must not re-tick a box the user just unchecked, so defaulting is off
-    unless this is the combo's first sight.
+    last time it populated it for real, or None.
+
+    A `provisional` round draws but decides nothing: no default, no forgetting,
+    no offering recorded. Two kinds are: a replay, whose facets may be another
+    card's, another graph's or the previous project's -- it must neither re-tick
+    a box the user just unchecked nor decide a combo's first sight, the real
+    round right after it does (§1.342); and a round drawn while a reopened tab
+    is still landing, whose facets are only part of what the restored selection
+    was saved against (§1.343).
 
     A column the round does not draw is forgotten: its checks and
     its touched range are dropped, so re-adding it behaves like its first
-    sight. Not on a replay (the last facets may be another card's) and not on
+    sight. Not on a provisional round and not on
     an empty round -- no column drawn and no curve carried, e.g. a project
     still opening -- which must not wipe a restored selection.
     """
     offering = offering_from_facets(facets)
 
-    allow_default = not is_replay or not already_seen
+    allow_default = not provisional
     defaulted = resolve_default_checks(
         offering, previously_offered, selection, allow_default=allow_default,
     )
@@ -284,7 +289,7 @@ def resolve_panel_render(facets: ResolvedFacets, selection: FilterSelection,
     nothing_to_filter = not ordered_columns
 
     checked_ranges = dict(selection.checked_ranges)
-    if not is_replay and not (nothing_to_filter and not facets.identities):
+    if not provisional and not (nothing_to_filter and not facets.identities):
         defaulted = resolve_drawn_checks(defaulted, offering)
         checked_ranges = {key: bounds for key, bounds in checked_ranges.items()
                           if key in offering.range_fields}
@@ -312,7 +317,7 @@ def resolve_panel_render(facets: ResolvedFacets, selection: FilterSelection,
         range_bounds=range_bounds,
         checked_ranges=checked_ranges,
         offering=offering,
-        record_offering=not is_replay,
+        record_offering=not provisional,
         nothing_to_filter=nothing_to_filter,
         dead_values=dead_values,
     )

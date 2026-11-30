@@ -10,7 +10,6 @@ must never load Qt so it runs on a server without a display.
 
 import argparse
 import dataclasses
-import os
 import sys
 
 from core.asset_paths import perf_report_dir

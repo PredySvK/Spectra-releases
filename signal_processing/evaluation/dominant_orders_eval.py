@@ -14,7 +14,10 @@ Two halves, deliberately separate:
   energy vs. order" curve, on which the Local maximum rule of Top-N maxima
   (#140, `topn_eval.local_maxima_by_height`) picks candidates. Each
   candidate is then refined to the energy centroid (sum o*P / sum P) of the
-  map summed over rpm around it, and rounded to hundredths.
+  map summed over rpm around it, and rounded to hundredths. A Grid coarser
+  than hundredths only finds candidates -- each of its points holds the
+  highest energy inside its cell -- and every candidate is refined on a
+  local map at hundredths.
 - **Value** (fixed): the refined order goes through
   `typed_orders_eval.order_rows_from_spectrogram`, the exact path a Typed
   orders row takes. A Dominant order's amplitude and rpm therefore equal
@@ -36,7 +39,7 @@ from signal_processing.dsp.steps.band_integration import measure_main_lobe_width
 from signal_processing.dsp.windows import generate_window
 from signal_processing.evaluation.topn_eval import DEFAULT_MIN_PROMINENCE_DB, local_maxima_by_height
 from signal_processing.evaluation.typed_orders_eval import (
-    DEFAULT_ORDER_WIDTH, is_rpm_spectrogram, order_rows_from_spectrogram,
+    DEFAULT_ORDER_WIDTH, is_rpm_spectrogram, order_rows_from_spectrogram, spectrogram_window,
 )
 
 DEFAULT_N = 10
@@ -48,6 +51,9 @@ DEFAULT_ORDER_RESOLUTION = 0.01
 # A refined order is rounded to this many decimals before its value is read,
 # so the order the table shows is the order the value was computed at.
 ORDER_DECIMALS = 2
+# The grid a centroid is taken on: a coarser Grid only finds candidates, each
+# is refined on a local map this fine around it.
+REFINE_RESOLUTION = 10.0 ** -ORDER_DECIMALS
 
 # Grid cells (rows x orders) resampled per numpy batch -- bounds each
 # scratch array to ~2.5 MB (64 rows of a default ~5000-point map) instead
@@ -85,12 +91,17 @@ def build_order_map(
     order_resolution: float,
     min_order_distance: float,
 ) -> OrderMap:
-    """Order map of an rpm spectrogram, reduced over rpm."""
+    """Order map of an rpm spectrogram, reduced over rpm. On a Grid coarser
+    than REFINE_RESOLUTION each grid point holds the highest energy of each
+    row anywhere inside its cell (+-resolution/2), so a narrow line between
+    two grid points is never missed; a finer grid samples the
+    rows at its points."""
     orders = _order_grid(order_min, order_max, order_resolution)
+    half_cell = order_resolution / 2.0 if order_resolution > REFINE_RESOLUTION + 1e-12 else 0.0
     max_energy = np.zeros(orders.size, dtype=np.float64)
     summed_energy = np.zeros(orders.size, dtype=np.float64)
     rows_used = 0
-    for batch_rpm, energy in order_map_rows(block, orders, min_order_distance):
+    for batch_rpm, energy in _order_map_batches(block, orders, min_order_distance, half_cell):
         np.maximum(max_energy, energy.max(axis=0), out=max_energy)
         summed_energy += energy.sum(axis=0)
         rows_used += len(batch_rpm)
@@ -105,6 +116,16 @@ def order_map_rows(
     more than `min_order_distance` orders (lobe_hz * 60 / rpm) are used: a
     slower row smears one line across its neighbours, so it could neither
     separate two orders that far apart nor place one to hundredths."""
+    return _order_map_batches(block, orders, min_order_distance, 0.0)
+
+
+def _order_map_batches(
+    block: NVHDataBlock, orders: np.ndarray, min_order_distance: float, half_cell: float,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """`order_map_rows`, sampled at each grid order when `half_cell` is 0,
+    otherwise the maximum of the row's linear interpolation over the cell
+    +-`half_cell` around it: the interpolation is piecewise linear, so its
+    maximum is the larger of the two cell edges or a whole bin inside."""
     if orders.size == 0:
         return
     frequencies = np.asarray(block.axes[0].values, dtype=np.float64)
@@ -114,7 +135,7 @@ def order_map_rows(
 
     df = float(frequencies[1] - frequencies[0])
     nyquist_hz = float(frequencies[-1])
-    window, _acf, _ecf, _enbw = generate_window(block.processing.window_type, block.processing.fft_size)
+    window, _acf, _ecf, _enbw = generate_window(*spectrogram_window(block))
     main_lobe_hz = measure_main_lobe_width_bins(window) * df
 
     positive_rpm = np.where(rpm_axis > 0.0, rpm_axis, np.nan)
@@ -125,16 +146,35 @@ def order_map_rows(
     rows_energy = p_canon[used]
     last_bin = len(frequencies) - 2
     batch_rows = max(1, _BATCH_CELLS // orders.size)
+    # Cells share their edges: N + 1 edge orders, cell i spans edges i and i + 1.
+    edges = np.append(orders - half_cell, orders[-1] + half_cell)
+
+    def interpolate(batch_energy: np.ndarray, position: np.ndarray) -> np.ndarray:
+        lower = np.clip(np.floor(position).astype(np.int64), 0, last_bin)
+        fraction = np.clip(position - lower, 0.0, 1.0)
+        return (np.take_along_axis(batch_energy, lower, axis=1) * (1.0 - fraction)
+                + np.take_along_axis(batch_energy, lower + 1, axis=1) * fraction)
+
     for start in range(0, len(rows_rpm), batch_rows):
         batch_rpm = rows_rpm[start:start + batch_rows]
         batch_energy = rows_energy[start:start + batch_rows]
-        query_hz = orders[np.newaxis, :] * batch_rpm[:, np.newaxis] / 60.0
-        position = (query_hz - frequencies[0]) / df
-        lower = np.clip(np.floor(position).astype(np.int64), 0, last_bin)
-        fraction = np.clip(position - lower, 0.0, 1.0)
-        energy = (np.take_along_axis(batch_energy, lower, axis=1) * (1.0 - fraction)
-                  + np.take_along_axis(batch_energy, lower + 1, axis=1) * fraction)
-        yield batch_rpm, np.where((query_hz > nyquist_hz) | (query_hz < main_lobe_hz), 0.0, energy)
+        hz_per_order = batch_rpm[:, np.newaxis] / 60.0
+        query_hz = orders[np.newaxis, :] * hz_per_order
+        outside = (query_hz > nyquist_hz) | (query_hz < main_lobe_hz)
+        if half_cell <= 0.0:
+            energy = interpolate(batch_energy, (query_hz - frequencies[0]) / df)
+            yield batch_rpm, np.where(outside, 0.0, energy)
+            continue
+        edge_position = (edges[np.newaxis, :] * hz_per_order - frequencies[0]) / df
+        edge_energy = interpolate(batch_energy, edge_position)
+        energy = np.maximum(edge_energy[:, :-1], edge_energy[:, 1:])
+        first_inside = np.clip(np.ceil(edge_position[:, :-1]).astype(np.int64), 0, last_bin + 1)
+        last_inside = np.clip(np.floor(edge_position[:, 1:]).astype(np.int64), -1, last_bin + 1)
+        for offset in range(int((last_inside - first_inside).max(initial=-1)) + 1):
+            inside_bin = first_inside + offset
+            bin_energy = np.take_along_axis(batch_energy, np.minimum(inside_bin, last_bin + 1), axis=1)
+            np.maximum(energy, np.where(inside_bin <= last_inside, bin_energy, 0.0), out=energy)
+        yield batch_rpm, np.where(outside, 0.0, energy)
 
 
 def _centroid_order(order_map: OrderMap, index: int, half_width: float) -> float:
@@ -176,6 +216,43 @@ def _centroid_order(order_map: OrderMap, index: int, half_width: float) -> float
     return float(np.sum(orders[left:right + 1] * weights) / total)
 
 
+def _refine_orders(
+    block: NVHDataBlock, order_map: OrderMap, indices: Sequence[int], half_width: float,
+    order_resolution: float, min_order_distance: float,
+) -> List[float]:
+    """Centroids of a run of candidates. On a Grid no coarser than
+    REFINE_RESOLUTION the map itself is fine enough. A coarser cell only
+    says a line lies somewhere inside it, and a centroid on 2-3 coarse points
+    would stick to a grid point: each candidate is placed again
+    on a local map at REFINE_RESOLUTION -- its highest point inside the cell
+    -- and refined there exactly as on a fine Grid. The local maps of the
+    whole run are resampled in one pass over the rows."""
+    if order_resolution <= REFINE_RESOLUTION + 1e-12:
+        return [_centroid_order(order_map, index, half_width) for index in indices]
+    half_cell = order_resolution / 2.0
+    reach = half_cell + half_width
+    windows = [_order_grid(max(float(order_map.orders[index]) - reach, 0.0),
+                           float(order_map.orders[index]) + reach, REFINE_RESOLUTION)
+               for index in indices]
+    local_orders = np.concatenate(windows)
+    max_energy = np.zeros(local_orders.size, dtype=np.float64)
+    summed_energy = np.zeros(local_orders.size, dtype=np.float64)
+    for _batch_rpm, energy in order_map_rows(block, local_orders, min_order_distance):
+        np.maximum(max_energy, energy.max(axis=0), out=max_energy)
+        summed_energy += energy.sum(axis=0)
+
+    refined: List[float] = []
+    start = 0
+    for index, window in zip(indices, windows, strict=True):
+        part = slice(start, start + window.size)
+        start += window.size
+        local_map = OrderMap(window, max_energy[part], summed_energy[part], order_map.rows_used)
+        in_cell = np.abs(window - order_map.orders[index]) <= half_cell + 1e-9
+        top = int(np.argmax(np.where(in_cell, local_map.max_energy, -np.inf)))
+        refined.append(_centroid_order(local_map, top, half_width))
+    return refined
+
+
 def detect_from_order_map(
     block: NVHDataBlock,
     *,
@@ -203,13 +280,18 @@ def detect_from_order_map(
         db = 10.0 * np.log10(order_map.max_energy)
     db = np.where(np.isfinite(db), db, -np.inf)
 
+    candidates = local_maxima_by_height(db, order_map.orders, min_order_distance, min_prominence_db)
     detected: List[float] = []
-    for index in local_maxima_by_height(db, order_map.orders, min_order_distance, min_prominence_db):
-        order = round(_centroid_order(order_map, index, min_order_distance / 2.0), ORDER_DECIMALS)
-        if all(abs(order - kept) >= min_order_distance - 1e-9 for kept in detected):
-            detected.append(order)
-            if len(detected) >= n:
-                break
+    run = max(n, 1)
+    for start in range(0, len(candidates), run):
+        refined = _refine_orders(block, order_map, candidates[start:start + run],
+                                 min_order_distance / 2.0, order_resolution, min_order_distance)
+        for centroid in refined:
+            order = round(centroid, ORDER_DECIMALS)
+            if all(abs(order - kept) >= min_order_distance - 1e-9 for kept in detected):
+                detected.append(order)
+                if len(detected) >= n:
+                    return tuple(detected)
     return tuple(detected)
 
 

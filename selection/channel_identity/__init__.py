@@ -13,24 +13,24 @@ how curves are drawn or Qt widgets (view_models/, gui/), or cache layout logic
 """
 
 from ._channel_identity import (
+    ChannelKey,
     build_channel_key,
     format_channel_identity,
     is_channel_name_unique,
     resolve_channel_at_index,
-    resolve_stripped_override,
-    resolve_unit_correction,
+    resolve_channel_label,
     split_channel_base_and_direction,
     strip_order_overlay_prefix,
     strip_reader_label_prefix,
 )
 
 __all__ = [
+    "ChannelKey",
     "build_channel_key",
     "format_channel_identity",
     "is_channel_name_unique",
     "resolve_channel_at_index",
-    "resolve_stripped_override",
-    "resolve_unit_correction",
+    "resolve_channel_label",
     "split_channel_base_and_direction",
     "strip_order_overlay_prefix",
     "strip_reader_label_prefix",

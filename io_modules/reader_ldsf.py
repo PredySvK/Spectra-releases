@@ -8,8 +8,8 @@ The layout was worked out black-box from Testlab files paired with their UNV
 exports; docs/ldsf_format.md describes it and names the sample pair
 that proved each field. The reader is deliberately strict: anything those
 samples did not show (another format version, a sample type other than
-float32 or scaled int24, a second stream, an unknown time-axis field) is
-refused with the file name and the reason, never read on a guess.
+float32 or scaled int24, an unknown time-axis field) is refused with the
+file name and the reason, never read on a guess.
 
 Returns RawChannel parts; DataAccessor assembles the finished NVHDataBlock,
 because classifying a channel needs the unit/name knowledge one layer up.
@@ -19,6 +19,7 @@ import os
 import re
 import struct
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -28,9 +29,10 @@ from core.data_block import Acquisition, RawChannel
 from core.units import determine_channel_type
 
 
+# Version 10: a TecWare ConForm recording (one float32 stream per channel).
 # Version 13: Testlab formula signals (float32). Version 21: a real front-end
-# recording (scaled int24, annotation streams). Both are read; see docs/ldsf_format.md.
-_SUPPORTED_VERSIONS = (13, 21)
+# recording (scaled int24, annotation streams). All are read; see docs/ldsf_format.md.
+_SUPPORTED_VERSIONS = (10, 13, 21)
 _MAGIC_PREFIX = b"LMS Data Streaming Format, version "
 _MAGIC_PATTERN = re.compile(rb"LMS Data Streaming Format, version (\d+), byte order 4321")
 
@@ -53,7 +55,7 @@ _TAG_STORAGE_TYPE = 0x28
 _TAG_TIME_STEP = 0x1A        # time axis storage: the time step as a fraction
 _TAG_START_TIME = 0x19       # time axis storage (version 21): the first sample's time as a fraction
 _TAG_SCALE = 0x1B            # int24 channel storage: f64 multiplier from raw counts to SI
-_TAG_FACTOR = 0x33           # quantity: f64 multiplier from SI to the unit in 0x36
+_TAG_FACTOR = 0x33           # quantity: f64 multiplier from SI (as stored) to the unit in 0x36
 _TAG_QUANTITY = 0x10         # axis: quantity and unit
 _TAG_UNIT = 0x36
 _TAG_CHANNEL_NAME = 0x3B
@@ -69,11 +71,16 @@ _LENGTH_U32 = 0xFE
 _STORAGE_IMPLICIT = 0        # the time axis: computed from the time step
 _STORAGE_FLOAT32 = 7         # a channel: little-endian float32 engineering values
 _STORAGE_INT24 = 4           # a channel: little-endian signed 24-bit counts times a scale
-# The raw stream is the single `0x53` stream of the header (id 0 in version 13, 1 in
-# version 21); other streams of the index are min/max previews.
+# Raw streams are the `0x53` streams of the header: one holding every channel in
+# versions 13 (id 0) and 21 (id 1), one per channel in version 10 (ids 0..). The
+# `0x55` streams of the index are min/max previews.
 _CHANNEL_ALIGNMENT = 4       # every channel starts on a 4-byte boundary inside a record
 _MIN_TIME_STEP = 1e-7        # 10 MHz
 _MAX_TIME_STEP = 1.0         # 1 Hz
+# Version 10 writes the float32 time step as a fraction (1/51200 arrives as
+# 1059592865633 / 54251155933017433); such a step snaps to the simplest fraction
+# with the same float32 value, so the rate reads 51200 Hz, not 51200.0011 Hz.
+_MAX_SNAP_DENOMINATOR = 10 ** 7
 
 
 class LdsfFormatError(ValueError):
@@ -86,7 +93,7 @@ class _Channel:
     unit: str
     num_pts: int
     storage_type: int
-    multiplier: float        # int24: counts -> `unit`; unused for float32 (already in `unit`)
+    multiplier: float        # stored value (int24 counts, float32 SI) -> `unit`
 
     @property
     def sample_width(self) -> int:
@@ -94,7 +101,7 @@ class _Channel:
 
 
 @dataclass(frozen=True)
-class _Layout:
+class _Stream:
     stream_id: int
     time_step: float
     start_time: float
@@ -103,6 +110,24 @@ class _Layout:
     channels: Tuple[_Channel, ...]       # in storage order inside a record
     channel_offsets: Tuple[int, ...]     # byte offset of each channel inside a record
     min_record_bytes: int                # a record holds at least this many bytes
+
+
+@dataclass(frozen=True)
+class _Layout:
+    streams: Tuple[_Stream, ...]         # in header order
+
+    @property
+    def channels(self) -> Tuple[_Channel, ...]:
+        """Every channel of the file: stream by stream, in storage order inside each."""
+        return tuple(channel for stream in self.streams for channel in stream.channels)
+
+    def locate(self, position: int) -> Tuple[_Stream, int]:
+        """The stream of the file's `position`-th channel and the channel's place in it."""
+        for stream in self.streams:
+            if position < len(stream.channels):
+                return stream, position
+            position -= len(stream.channels)
+        raise IndexError(position)
 
 
 def _read_fields(data: bytes, padded: bool = False) -> List[Tuple[int, bytes]]:
@@ -190,8 +215,10 @@ def _read_time_axis(storage: List[Tuple[int, bytes]]) -> Tuple[float, float]:
     """
     (time step, start time) of the implicit time axis. The time step is a
     fraction; a result outside 1 Hz .. 10 MHz means the bytes were not such a
-    fraction and is refused rather than handed on as a timebase. The start
-    time (version 21 only; version 13 starts at 0 s) is a fraction as well.
+    fraction and is refused rather than handed on as a timebase. A step that
+    is the float32 rounding of a simpler fraction (version 10) is that fraction.
+    The start time (version 21 only; versions 10 and 13 start at 0 s) is a
+    fraction as well.
     """
     tags = {tag for tag, _ in storage}
     required = {_TAG_STORAGE_TYPE, _TAG_TIME_STEP}
@@ -201,6 +228,9 @@ def _read_time_axis(storage: List[Tuple[int, bytes]]) -> Tuple[float, float]:
     if numerator == 0:
         raise LdsfFormatError(f"unknown time step encoding {_one(storage, _TAG_TIME_STEP, 'time axis').hex(' ')}")
     time_step = numerator / denominator
+    simple = Fraction(numerator, denominator).limit_denominator(_MAX_SNAP_DENOMINATOR)
+    if np.float32(float(simple)) == np.float32(time_step):
+        time_step = float(simple)
     if not _MIN_TIME_STEP <= time_step <= _MAX_TIME_STEP:
         raise LdsfFormatError(
             f"time step {time_step:g} s ({_one(storage, _TAG_TIME_STEP, 'time axis').hex(' ')}) "
@@ -233,17 +263,29 @@ def _read_layout(file_path: str) -> _Layout:
         index = _read_fields(_read_section(f, index_offset, _HEADER_MARKER, "index"))
 
     streams = _all(header, _TAG_STREAM)
-    if len(streams) != 1:
-        raise LdsfFormatError(f"{len(streams)} streams in the header; only one is known")
-    stream = _read_fields(streams[0])
+    if not streams:
+        raise LdsfFormatError("the header has no stream")
+    index_streams: Dict[int, List[Tuple[int, bytes]]] = {}
+    for fields in (_read_fields(s) for s in _all(index, _TAG_STREAM)):
+        stream_id = _uint(_one(fields, _TAG_STREAM_ID, "index"))
+        if stream_id in index_streams:
+            raise LdsfFormatError(f"the index describes stream {stream_id} twice")
+        index_streams[stream_id] = fields
+    layout = _Layout(streams=tuple(_read_stream(_read_fields(s), index_streams) for s in streams))
+    stream_ids = [stream.stream_id for stream in layout.streams]
+    if len(set(stream_ids)) != len(stream_ids):
+        raise LdsfFormatError("two streams of the header share one id")
+    return layout
+
+
+def _read_stream(stream: List[Tuple[int, bytes]], index_streams: Dict[int, List[Tuple[int, bytes]]]) -> _Stream:
+    """One raw stream of the header with its record offsets and sample counts from the index."""
     stream_id = _uint(_one(stream, _TAG_STREAM_ID, "stream"))
     record_capacity = _uint(_one(stream, _TAG_RECORD_CAPACITY, "stream"))
 
-    index_streams = [_read_fields(s) for s in _all(index, _TAG_STREAM)]
-    index_streams = [s for s in index_streams if _uint(_one(s, _TAG_STREAM_ID, "index")) == stream_id]
-    if len(index_streams) != 1:
-        raise LdsfFormatError("the index does not describe the raw time stream")
-    index_stream = index_streams[0]
+    if stream_id not in index_streams:
+        raise LdsfFormatError(f"the index does not describe the raw time stream {stream_id}")
+    index_stream = index_streams[stream_id]
     offsets = _one(index_stream, _TAG_RECORD_OFFSETS, "index")
     if len(offsets) % 8:
         raise LdsfFormatError("record offsets in the index are not whole u64 values")
@@ -279,11 +321,13 @@ def _read_layout(file_path: str) -> _Layout:
             if len(scale) != 8:
                 raise LdsfFormatError(f"the scale of channel axis {axis_id} is not an f64")
             multiplier = struct.unpack("<d", scale)[0]
-            factors = _all(quantity, _TAG_FACTOR)
-            if len(factors) > 1 or any(len(v) != 8 for v in factors):
-                raise LdsfFormatError(f"the unit factor of channel axis {axis_id} is not one f64")
-            if factors:
-                multiplier *= struct.unpack("<d", factors[0])[0]
+        # Stored values are SI (m/s^2, rad/s); `0x33` converts them to the unit of
+        # the file (g, rpm). Proven for int24 (version 21) and float32 (version 10).
+        factors = _all(quantity, _TAG_FACTOR)
+        if len(factors) > 1 or any(len(v) != 8 for v in factors):
+            raise LdsfFormatError(f"the unit factor of channel axis {axis_id} is not one f64")
+        if factors:
+            multiplier *= struct.unpack("<d", factors[0])[0]
         channels[axis_id] = _Channel(
             name=_text(_one(axis, _TAG_CHANNEL_NAME, "axis")),
             unit=_text(_one(quantity, _TAG_UNIT, "quantity")),
@@ -293,15 +337,21 @@ def _read_layout(file_path: str) -> _Layout:
         )
 
     if time_step is None:
-        raise LdsfFormatError("the stream has no time axis")
+        raise LdsfFormatError(f"stream {stream_id} has no time axis")
     if not channels:
-        raise LdsfFormatError("the stream has no channels")
+        raise LdsfFormatError(f"stream {stream_id} has no channels")
     ordered = tuple(channels[axis_id] for axis_id in sorted(channels))
     channel_offsets, position = [], 0
     for channel in ordered:
         channel_offsets.append(position)
         position += -(-record_capacity * channel.sample_width // _CHANNEL_ALIGNMENT) * _CHANNEL_ALIGNMENT
-    layout = _Layout(
+    for channel in ordered:
+        if not (len(record_offsets) - 1) * record_capacity < channel.num_pts <= len(record_offsets) * record_capacity:
+            raise LdsfFormatError(
+                f"{channel.num_pts} samples of '{channel.name}' do not fill "
+                f"{len(record_offsets)} records of {record_capacity}"
+            )
+    return _Stream(
         stream_id=stream_id,
         time_step=time_step,
         start_time=start_time,
@@ -311,13 +361,6 @@ def _read_layout(file_path: str) -> _Layout:
         channel_offsets=tuple(channel_offsets),
         min_record_bytes=position,
     )
-    for channel in layout.channels:
-        if not (len(record_offsets) - 1) * record_capacity < channel.num_pts <= len(record_offsets) * record_capacity:
-            raise LdsfFormatError(
-                f"{channel.num_pts} samples of '{channel.name}' do not fill "
-                f"{len(record_offsets)} records of {record_capacity}"
-            )
-    return layout
 
 
 def _check_sample_record(f, offset: int, record: int, stream_id: int, min_record_bytes: int) -> None:
@@ -325,7 +368,7 @@ def _check_sample_record(f, offset: int, record: int, stream_id: int, min_record
     The index points at samples; the record header in front of them must agree.
 
     The header ends with the sample-start marker right before the samples and
-    begins with the record marker. Its length is 0x40 bytes in version 13 and
+    begins with the record marker. Its length is 0x40 bytes in versions 10 and 13 and
     grows with the channel count in version 21 (an extra per-channel field), so
     it is found by searching back for the nearest record marker. The length
     field does not count the same way as in the header and index sections, so
@@ -352,24 +395,27 @@ def _check_sample_record(f, offset: int, record: int, stream_id: int, min_record
 def _read_samples(file_path: str, layout: _Layout, position: int) -> np.ndarray:
     """
     One channel's samples as float64 in the channel's unit, gathered record by
-    record. Inside a record every channel fills `record_capacity` samples, one
-    channel after another, each on a 4-byte boundary; the last record is only
-    partly written.
+    record of its stream. Inside a record every channel fills `record_capacity`
+    samples, one channel after another, each on a 4-byte boundary; the last
+    record is only partly written.
     """
-    channel = layout.channels[position]
-    capacity = layout.record_capacity
+    stream, position = layout.locate(position)
+    channel = stream.channels[position]
+    capacity = stream.record_capacity
     samples = np.empty(channel.num_pts, dtype=np.float64)
     with open(file_path, "rb") as f:
-        for record, offset in enumerate(layout.record_offsets):
-            _check_sample_record(f, offset, record, layout.stream_id, layout.min_record_bytes)
+        for record, offset in enumerate(stream.record_offsets):
+            _check_sample_record(f, offset, record, stream.stream_id, stream.min_record_bytes)
             start = record * capacity
             count = min(capacity, channel.num_pts - start)
-            f.seek(offset + layout.channel_offsets[position])
+            f.seek(offset + stream.channel_offsets[position])
             if channel.storage_type == _STORAGE_FLOAT32:
                 chunk = np.empty(count, dtype="<f4")
                 if f.readinto(memoryview(chunk).cast("B")) != count * 4:
                     raise LdsfFormatError(f"sample record {record} is cut short")
                 samples[start:start + count] = chunk
+                if channel.multiplier != 1.0:
+                    samples[start:start + count] *= channel.multiplier
             else:
                 raw = np.empty((count, 3), dtype=np.uint8)
                 if f.readinto(memoryview(raw).cast("B")) != count * 3:
@@ -397,7 +443,7 @@ def _response_dofs(channels: Tuple[_Channel, ...]) -> List[Tuple[int, int]]:
     node_of = {point: rank for rank, point in enumerate(sorted(set(points)), start=1)}
     return [
         (node_of[point], _DIRECTIONS.get(channel.name.rpartition(":")[2], 0) if ":" in channel.name else 0)
-        for point, channel in zip(points, channels)
+        for point, channel in zip(points, channels, strict=True)
     ]
 
 
@@ -425,14 +471,15 @@ class AccReaderLdsf:
         layout = self._layout()
         dofs = _response_dofs(layout.channels)
         for position, channel in enumerate(layout.channels):
+            stream, _ = layout.locate(position)
             channel_type = determine_channel_type(channel.unit, channel.name)
             meta = ChannelMetadata(index=position, name=channel.name, channel_type=channel_type, unit=channel.unit)
             meta.func_type = FUNC_TYPE_TIME_RESPONSE
             meta.rsp_node, meta.rsp_dir = dofs[position]
-            meta.abscissa_inc = layout.time_step
-            meta.abscissa_min = layout.start_time
+            meta.abscissa_inc = stream.time_step
+            meta.abscissa_min = stream.start_time
             meta.num_pts = channel.num_pts
-            meta.sampling_rate = 1.0 / layout.time_step
+            meta.sampling_rate = 1.0 / stream.time_step
             meta.ordinate_axis_units_lab = channel.unit
             # Two channels may share a name (Testlab allows it), the key may not.
             # "Set #N: " is the label channel identity already strips, as for UNV.
@@ -449,15 +496,16 @@ class AccReaderLdsf:
         except LdsfFormatError as exc:
             raise LdsfFormatError(f"{os.path.basename(self.file_path)}: {exc}") from None
 
+        stream, _ = layout.locate(dataset_index)
         channel = layout.channels[dataset_index]
         rsp_node, rsp_dir = _response_dofs(layout.channels)[dataset_index]
         return RawChannel(
             name=channel.name,
             values=samples,
-            times=layout.start_time + np.arange(channel.num_pts, dtype=np.float64) * layout.time_step,
+            times=stream.start_time + np.arange(channel.num_pts, dtype=np.float64) * stream.time_step,
             acquisition=Acquisition(
-                dt=layout.time_step,
-                abscissa_min=layout.start_time,
+                dt=stream.time_step,
+                abscissa_min=stream.start_time,
                 num_pts=channel.num_pts,
                 recorded_unit=channel.unit,
                 rsp_node=rsp_node,

@@ -43,7 +43,7 @@ from core.filter_card_config import (
 )
 from core.models import ChannelIdentity
 from core.project_model import FilterSelection
-from io_modules.metadata_schema import parse_value
+from core.metadata_value import parse_value
 from selection.source_facets import ColumnRule
 from selection.trace_filter import (
     EMPTY_FACET_VALUE, OfferedFacets, PanelRender, ResolvedFacets,
@@ -117,18 +117,6 @@ class FacetGrid(QWidget):
         self.btn_configure.setEnabled(enabled)
 
     def _init_facet_state(self) -> None:
-        # Every set-mask facet's per-value control, kept so a caller can drive
-        # or read one by value. Typed as _Control, not QCheckBox: a column drawn
-        # as a multi-select holds checkable QActions instead (§1.34), and
-        # isChecked/setChecked/text are all anyone here ever wanted from them.
-        self._metadata_checkboxes: Dict[str, List[_Control]] = {}
-        # Built-in Identity facets other than Channel: column key ->
-        # {value: control}.
-        self._identity_value_checkboxes: Dict[str, Dict[str, _Control]] = {}
-        self._channel_checkboxes: List[Tuple[ChannelIdentity, _Control]] = []
-        self._order_checkboxes: Dict[float, _Control] = {}
-        self._parameter_set_checkboxes: Dict[int, QCheckBox] = {}
-        self._result_kind_checkboxes: Dict[str, _Control] = {}
         # Column key -> its dead values as of the last recompute
         # (panel_facets.PanelRender.dead_values on a real populate,
         # _refresh_dead_state() on every checkbox toggle in between) -- read by
@@ -139,9 +127,9 @@ class FacetGrid(QWidget):
         # restyle live controls after a toggle without tearing the panel down
         # and rebuilding it (which populate_facets does, and which would lose
         # scroll position and multi-select menu state for a single click).
-        # Kept alongside (not instead of) each family's own storage above,
-        # which several call sites and tests already read in that family's own
-        # shape.
+        # Typed as _Control, not QCheckBox: a column drawn as a multi-select
+        # holds checkable QActions instead (§1.34), and isChecked/setChecked/
+        # text are all anyone here ever wanted from them.
         self._live_controls: Dict[str, Dict[Any, _Control]] = {}
         # (lo widget, hi widget, kind) per ranged field currently on screen --
         # kind decides how _on_range_changed reads the widgets back (float
@@ -277,9 +265,10 @@ class FacetGrid(QWidget):
         tests rely on.
 
         `is_replay` is set only by FilterPanel._replay_last_populate() (a tab
-        switch, not a real change of scope); it is passed straight through
-        FilterSelectionStore.resolve_render to resolve_panel_render, which is where the §1.29 default-everything
-        heuristic needs to know the difference.
+        switch, not a real change of scope); FilterSelectionStore.resolve_render
+        makes such a round provisional -- it draws but decides nothing (ADR
+        §1.42, §1.342) -- as it does any round while a reopened tab is still
+        landing (§1.343).
 
         Returns that round's PanelRender, so the owner can word its own
         "nothing to filter" status (FilterPanel names its scope there).
@@ -309,14 +298,8 @@ class FacetGrid(QWidget):
                 widget.hide()  # deleteLater() is deferred; a second populate in the same turn would overlap it
                 widget.deleteLater()
 
-        self._metadata_checkboxes = {}
-        self._identity_value_checkboxes = {}
-        self._channel_checkboxes = []
-        self._order_checkboxes = {}
-        self._parameter_set_checkboxes = {}
         self._range_widgets = {}
         self._range_spans = {}
-        self._result_kind_checkboxes = {}
         self._live_controls = {}
         self._dead_values = render.dead_values
 
@@ -565,14 +548,21 @@ class FacetGrid(QWidget):
         layout.setSpacing(4)
 
         lo, hi = bounds
+        # The card + dock this editor was drawn for: a date edit commits on
+        # editingFinished, which also fires when a card or dock switch hides a
+        # still-focused editor -- by then the active key is already the new one
+        # (#1088).
+        owner = self._selection_key()
         is_date = kind == "date"
         if is_date:
             lo_widget: QWidget = QLineEdit(str(lo))
             hi_widget: QWidget = QLineEdit(str(hi))
             lo_widget.setToolTip("YYYY-MM-DD")
             hi_widget.setToolTip("YYYY-MM-DD")
-            lo_widget.editingFinished.connect(lambda k=key: self._on_range_changed(k, side="lo"))
-            hi_widget.editingFinished.connect(lambda k=key: self._on_range_changed(k, side="hi"))
+            lo_widget.editingFinished.connect(
+                lambda k=key: self._on_range_changed(k, side="lo", owner=owner))
+            hi_widget.editingFinished.connect(
+                lambda k=key: self._on_range_changed(k, side="hi", owner=owner))
         else:
             lo_spin = _TrimmedDoubleSpinBox()
             hi_spin = _TrimmedDoubleSpinBox()
@@ -581,8 +571,10 @@ class FacetGrid(QWidget):
                 spin.setDecimals(0 if kind == "int" else 4)
             lo_spin.setValue(float(lo))
             hi_spin.setValue(float(hi))
-            lo_spin.valueChanged.connect(lambda _value, k=key: self._on_range_changed(k, side="lo"))
-            hi_spin.valueChanged.connect(lambda _value, k=key: self._on_range_changed(k, side="hi"))
+            lo_spin.valueChanged.connect(
+                lambda _value, k=key: self._on_range_changed(k, side="lo", owner=owner))
+            hi_spin.valueChanged.connect(
+                lambda _value, k=key: self._on_range_changed(k, side="hi", owner=owner))
             lo_widget, hi_widget = lo_spin, hi_spin
 
         layout.addWidget(QLabel("Min"))
@@ -592,9 +584,11 @@ class FacetGrid(QWidget):
         self._range_widgets[key] = (lo_widget, hi_widget, kind)
         return box
 
-    def _on_range_changed(self, key: str, side: Literal["lo", "hi"]) -> None:
-        """Store one edited side; the other keeps its exact stored or span value
-        (#350, write_range_bound).
+    def _on_range_changed(self, key: str, side: Literal["lo", "hi"],
+                          owner: Tuple[str, Optional[str]]) -> None:
+        """Store one edited side into the selection of `owner`, the card + dock
+        the editor was drawn for, not whichever is active now (#1088); the
+        other side keeps its exact stored or span value (#350, write_range_bound).
 
         A date bound is rewritten to YYYY-MM-DD (#402), the form measurements
         store, so a later string compare stays chronological. An unparsable
@@ -603,18 +597,19 @@ class FacetGrid(QWidget):
         lo_widget, hi_widget, kind = self._range_widgets[key]
         span = self._range_spans[key]
         widget = lo_widget if side == "lo" else hi_widget
+        selection = self._selection_store.active_selection(*owner)
 
         if kind == "date":
             value = parse_value(widget.text(), "date")
             if value is None:
-                current_lo, current_hi = self._sel.checked_ranges.get(key, span)
+                current_lo, current_hi = selection.checked_ranges.get(key, span)
                 widget.setText(str(current_lo if side == "lo" else current_hi))
                 return
             widget.setText(value)
         else:
             value = widget.value()
 
-        write_range_bound(self._sel, key, side, value, span)
+        write_range_bound(selection, key, side, value, span)
         self._emit_selection_changed()
 
     def _value_checks(self, key: str) -> Tuple[Callable[[Any], bool], Callable[[Any, bool], None]]:
@@ -632,13 +627,12 @@ class FacetGrid(QWidget):
     def _build_metadata_group(self, key: str, label: str, values: List[str],
                               widget: str = WIDGET_CHECKBOX_LIST) -> QGroupBox:
         box = QGroupBox(label)
-        controls = self._fill_facet_box(
+        self._fill_facet_box(
             # Categorical text, labelled literally (#405): numeric fields are
             # ranges, so a number-looking value here ('0815') is not a number.
             key, box, widget, _facet_entries(values, str), *self._value_checks(key),
             dead=self._dead_values.get(key),
         )
-        self._metadata_checkboxes[key] = list(controls.values())
         return box
 
     def _build_identity_value_group(self, key: str, label: str, values: List[str],
@@ -650,11 +644,10 @@ class FacetGrid(QWidget):
         carrying it.
         """
         box = QGroupBox(label)
-        controls = self._fill_facet_box(
+        self._fill_facet_box(
             key, box, widget, [(value, value) for value in values], *self._value_checks(key),
             dead=self._dead_values.get(key),
         )
-        self._identity_value_checkboxes[key] = dict(controls)
         return box
 
     def _build_parameter_set_group(self, parameter_sets: List[ParameterSet],
@@ -679,7 +672,6 @@ class FacetGrid(QWidget):
             cb.setToolTip(format_parameter_set_details(ps.params, ps.kind))
             _style_dead_control(cb, ps.index in dead)
             layout.addWidget(cb)
-            self._parameter_set_checkboxes[ps.index] = cb
             live[ps.index] = cb
 
         if offers_empty:
@@ -698,32 +690,29 @@ class FacetGrid(QWidget):
     def _build_result_kind_group(self, kinds: List[str],
                                  widget: str = WIDGET_CHECKBOX_LIST) -> QGroupBox:
         box = QGroupBox("Result Kind")
-        controls = self._fill_facet_box(
+        self._fill_facet_box(
             COLUMN_ANALYSIS_TYPE, box, widget, _facet_entries(kinds, format_result_kind),
             *self._value_checks(COLUMN_ANALYSIS_TYPE), dead=self._dead_values.get(COLUMN_ANALYSIS_TYPE),
         )
-        self._result_kind_checkboxes = dict(controls)
         return box
 
     def _build_channel_group(self, identities: List[ChannelIdentity],
                              widget: str = WIDGET_CHECKBOX_LIST) -> QGroupBox:
         box = QGroupBox("Channel")
-        controls = self._fill_facet_box(
+        self._fill_facet_box(
             COLUMN_CHANNEL, box, widget,
             [(identity, format_channel_identity(identity)) for identity in identities],
             *self._value_checks(COLUMN_CHANNEL), dead=self._dead_values.get(COLUMN_CHANNEL),
         )
-        self._channel_checkboxes = list(controls.items())
         return box
 
     def _build_order_group(self, orders: List[float],
                            widget: str = WIDGET_CHECKBOX_LIST) -> QGroupBox:
         box = QGroupBox("Order")
-        controls = self._fill_facet_box(
+        self._fill_facet_box(
             COLUMN_ORDER, box, widget, _facet_entries(orders, _format_order),
             *self._value_checks(COLUMN_ORDER), dead=self._dead_values.get(COLUMN_ORDER),
         )
-        self._order_checkboxes = dict(controls)
         return box
 
     # ---- reading the current selection ----------------------------------

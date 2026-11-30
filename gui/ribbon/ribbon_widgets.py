@@ -22,7 +22,7 @@ from typing import Iterable, Optional, Union
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLayout, QMenu, QSizePolicy, QSpinBox,
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QLayout, QMenu, QSizePolicy, QSpinBox,
     QToolButton, QVBoxLayout, QWidget, QWidgetAction,
 )
 
@@ -41,7 +41,7 @@ RIBBON_TOOLTIP_QSS = (
 
 _BIG_SIZE = (94, 86)
 _SMALL_HEIGHT = 28
-_STACK_SIZE = QSize(144, 44)  # Refresh over Compute Batch
+_STACK_SIZE = QSize(144, 34)  # Refresh over Auto Refresh over Compute Batch (#1054)
 
 
 def _button_qss(kind: str) -> str:
@@ -124,7 +124,7 @@ class RefreshSplitButton(QToolButton):
     (`clicked`, unchanged -- every existing `.btn_recalculate.clicked.connect(...)`
     keeps working with no call-site change): it recomputes every curve on the
     dock with the ribbon's current config, which the existing Refresh already
-    did (`_restore_pending_overlays` re-drops every overlay through the
+    did (every curve computed from a measurement is re-dropped through the
     current DSP config on every refresh) -- "Refresh All" needed no new
     compute path, just this dropdown next to it.
 
@@ -159,9 +159,8 @@ class RefreshSplitButton(QToolButton):
         self.spin_last_n.setRange(1, 99)
         self.spin_last_n.setValue(1)
         self.spin_last_n.setToolTip(
-            "How many of the most recently added curves to recompute, oldest to "
-            "the base curve excluded once fewer than this many overlays exist -- "
-            "then it is the same as Refresh."
+            "How many of the most recently added channels to recompute; "
+            "covering every channel, it is the same as Refresh."
         )
         row_layout.addWidget(self.spin_last_n)
         btn_go = make_ribbon_button("Go", kind="neutral", tooltip="Recompute just those curves")
@@ -179,17 +178,30 @@ class RefreshSplitButton(QToolButton):
         self.refresh_last_n_requested.emit(self.spin_last_n.value())
 
 
+def make_auto_refresh_check() -> QCheckBox:
+    """The Auto Refresh switch under every analysis tab's Refresh (#1054); all
+    four show the one app-wide setting."""
+    check = QCheckBox("Auto Refresh")
+    check.setObjectName("AutoRefreshCheck")  # Help figure target
+    check.setToolTip(
+        "Auto Refresh: recompute the graph in front as soon as a parameter of this "
+        "tab changes, as if you pressed Refresh. One switch for every analysis tab.")
+    check.setStyleSheet("font-size: 11px;")
+    return check
+
+
 def make_refresh_split_button(tooltip: str = "") -> RefreshSplitButton:
     """Refresh, plus a dropdown to recompute only the last N added curves."""
     return RefreshSplitButton(tooltip)
 
 
 def stack_buttons(*widgets: QWidget) -> QWidget:
-    """Rectangular ribbon buttons one above the other (Refresh over Compute Batch)."""
+    """Rectangular ribbon buttons one above the other (Refresh, its Auto Refresh
+    switch, Compute Batch)."""
     column = QWidget()
     box = QVBoxLayout(column)
     box.setContentsMargins(0, 0, 0, 0)
-    box.setSpacing(6)
+    box.setSpacing(3)
     for widget in widgets:
         box.addWidget(widget)
     return column

@@ -19,7 +19,6 @@ from core.data_block import NVHDataBlock, build_source_ref
 from io_modules.data_accessor import DataAccessor
 from io_modules.result_cache import block_from_stored
 from io_modules.tab_cache import TabCacheMiss, read_tab_cache_file
-from orchestration.live_compute._compute_origin import PHASE_COMPUTE, PHASE_READ
 from orchestration.tab_cache import build_tab_cache_miss_line
 from orchestration.tacho_interpolation import build_tacho_interpolation_line
 from signal_processing.result_blocks import (
@@ -44,12 +43,9 @@ class LiveRequest:
     """
     What a live view asks for: one channel, the Block kind to make of it, and
     the DSP config DTO whole. `tacho_block` is a tacho the view already holds
-    (a Refresh); None reads `tacho_meta`, or the file's own when that is None
-    too (a dropped channel's run is bare and names its tacho instead).
-    `vib_block` is the channel itself already read (a drop onto a
-    spectrogram): then nothing is read and nothing comes from the cache --
-    the view paired these channels itself, and `tacho_block` is the whole
-    tacho.
+    (a spectrogram's tacho the user dropped onto it); None reads `tacho_meta`,
+    or the file's own when that is None too (a dropped channel's run is bare
+    and names its tacho instead).
     `with_overall_level` adds the Overall Level and Residual curves to an
     order cut.
     `tab_cache_path` is a restored curve's Tab cache file, tried before
@@ -63,7 +59,6 @@ class LiveRequest:
     tacho_block: Optional[NVHDataBlock] = None
     with_overall_level: bool = False
     tacho_meta: Any = None
-    vib_block: Optional[NVHDataBlock] = None
     tab_cache_path: Optional[str] = None
     compute_notices: Tuple[str, ...] = ()
 
@@ -88,9 +83,7 @@ class LiveResult:
 
 @dataclasses.dataclass(frozen=True)
 class LiveFailure:
-    """A live compute that will not land: which phase failed (`PHASE_READ` /
-    `PHASE_COMPUTE`) and why."""
-    phase: str
+    """A live compute that will not land, and why."""
     message: str
     notices: Tuple[str, ...] = ()
 
@@ -114,7 +107,7 @@ def run_live_compute(request: LiveRequest, finder: Optional[Callable] = None,
     curve is computed as if there were none.
 
     Never raises for a bad channel or config: the failure comes back as a
-    `LiveFailure` with the phase it failed in.
+    `LiveFailure`.
     """
     if request.tab_cache_path is not None:
         from_tab_cache, miss_line = _read_tab_cache(request)
@@ -127,11 +120,10 @@ def run_live_compute(request: LiveRequest, finder: Optional[Callable] = None,
     try:
         _check_preconditions(request)
     except ValueError as error:
-        return LiveFailure(PHASE_COMPUTE, str(error), before)
+        return LiveFailure(str(error), before)
 
-    # Neither an Overall Level computed with the orders
-    # nor channels the view paired itself (a saved set used the file's tacho).
-    if not request.with_overall_level and request.vib_block is None:
+    # Never an Overall Level computed with the orders.
+    if not request.with_overall_level:
         hit = _lookup(request, finder)
         if hit is not None:
             return dataclasses.replace(hit, notices=before + hit.notices)
@@ -139,12 +131,12 @@ def run_live_compute(request: LiveRequest, finder: Optional[Callable] = None,
     try:
         vib_block, tacho_block = _read(request)
     except Exception as error:
-        return LiveFailure(PHASE_READ, str(error), before)
+        return LiveFailure(str(error), before)
 
     try:
         blocks, notices = _run_dsp(request, vib_block, tacho_block, tracking)
     except Exception as error:
-        return LiveFailure(PHASE_COMPUTE, str(error), before)
+        return LiveFailure(str(error), before)
 
     return LiveResult(
         blocks=tuple(blocks), vib_block=vib_block, tacho_block=tacho_block,
@@ -179,6 +171,12 @@ def _read_tab_cache(request: LiveRequest) -> Tuple[Optional[LiveResult], str]:
             require_uniform_rpm_axis(blocks[0])
     except (TabCacheMiss, UnevenRpmAxisError) as miss:
         return None, build_tab_cache_miss_line(channel_name, str(miss))
+    if request.run_index is not None and request.channel_meta is not None:
+        # The file stores where the channel was when it was written; the
+        # curve is the one of the file where it sits now -- the project
+        # folder may have moved since (S14-1).
+        source = build_source_ref(request.run_index, request.channel_meta)
+        blocks = tuple(dataclasses.replace(block, source=source) for block in blocks)
     return LiveResult(blocks=blocks, from_tab_cache=True,
                       notices=_invalid_samples_notices(blocks)), ""
 
@@ -236,13 +234,18 @@ def _rebuild_cached_blocks(request: LiveRequest, cached) -> list:
     channel itself -- no raw read (a hit is always cheaper than a miss,
     ADR §1.54). Its `SourceRef` is the one a fresh read stamps: left unset,
     the order-2.. curves would not match the base channel any more and a
-    later Refresh would re-drop them as overlays (#379).
+    later Refresh would re-drop them as curves of their own (#379). Every
+    other kind keeps its stored numbers but takes that same `SourceRef`: the
+    stored one names the file where it was when the set was written, and the
+    lookup follows the file by its `SourceEntry`, so it hits after the
+    Project folder moved too (S35-2, as a Tab cache read, S14-1).
     """
+    channel_meta = request.channel_meta
     if request.block_kind != KIND_ORDER_CUT:
-        return [block_from_stored(cached.blocks[0], request.block_kind)]
+        block = block_from_stored(cached.blocks[0], request.block_kind)
+        return [dataclasses.replace(block, source=build_source_ref(request.run_index, channel_meta))]
 
     config = request.config
-    channel_meta = request.channel_meta
     first = cached.blocks[0]
     source_block = NVHDataBlock.time_response(
         name=channel_meta.name,
@@ -256,7 +259,7 @@ def _rebuild_cached_blocks(request: LiveRequest, cached) -> list:
     # stored blocks come back in requested order and this zip is safe.
     blocks = build_order_cut_blocks(
         source_block, first.axes[0].values,
-        {order: block.values for order, block in zip(config.orders_to_extract, cached.blocks)},
+        {order: block.values for order, block in zip(config.orders_to_extract, cached.blocks, strict=True)},
         window_type=config.window_type, fft_size=config.fft_size,
         value_unit=first.value_unit,
         curve_recipe=build_order_tracking_curve_recipe(config),
@@ -277,29 +280,12 @@ def _read(request: LiveRequest):
     kind = request.block_kind
     if kind not in (KIND_SPECTRUM, KIND_SPECTROGRAM, KIND_ORDER_CUT, KIND_OVERALL_LEVEL):
         raise ValueError(f"no live compute for block kind '{kind}'")
-    if kind == KIND_SPECTROGRAM:
-        # A `vib_block` already read is kept; its tacho is still read when
-        # missing -- a channel dropped onto a spectrogram restored from the Tab
-        # cache, which holds no tacho.
-        if config.tracking_mode == "rpm":
-            return _read_with_tacho(request)
-        return _read_vib(request), request.tacho_block
-    if request.vib_block is not None:
-        return request.vib_block, request.tacho_block
-
     if kind == KIND_SPECTRUM:
         return DataAccessor.fetch_channel_data(run_index, channel_meta), None
 
     if kind == KIND_ORDER_CUT or config.tracking_mode == "rpm":
         return _read_with_tacho(request)
     return DataAccessor.fetch_channel_data(run_index, channel_meta), request.tacho_block
-
-
-def _read_vib(request: LiveRequest):
-    """The vibration channel: the block the request carries, else read from disk."""
-    if request.vib_block is not None:
-        return request.vib_block
-    return DataAccessor.fetch_channel_data(request.run_index, request.channel_meta)
 
 
 def _read_with_tacho(request: LiveRequest):
@@ -309,7 +295,7 @@ def _read_with_tacho(request: LiveRequest):
     file with no tacho gives None for it, for the compute to refuse; a tacho
     that does not read fails the read like the vibration channel would.
     """
-    vib_block = _read_vib(request)
+    vib_block = DataAccessor.fetch_channel_data(request.run_index, request.channel_meta)
     if request.tacho_block is not None:
         return vib_block, request.tacho_block
     tacho_meta = request.tacho_meta or find_tacho_channel(request.run_index)

@@ -19,9 +19,9 @@ model, project save -- and rolls the model back when the save fails.
 """
 
 import os
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
-from core.project_model import ResultSetRef
+from core.project_model import NVHProject, ResultSetRef
 from io_modules.project_store import CACHE_DIR_NAME, cache_folder, names_a_cache_subfolder
 from io_modules.result_cache import (
     create_draft, discard_draft, finish_swap_in, label_folder_exists, swap_in_draft,
@@ -30,6 +30,19 @@ from io_modules.result_cache import (
 
 class ResultSetsMixin:
     """Result-set begin/commit/abort and label bookkeeping, mixed into ProjectSession."""
+
+    # What this mixin reads from ProjectSession, declared for the type checker.
+    _project: NVHProject
+    _path: Optional[str]
+
+    if TYPE_CHECKING:
+        @property
+        def has_file(self) -> bool: ...
+        @property
+        def _saved_path(self) -> str: ...
+        def _write(self) -> None: ...
+        def _finish_write(self, *steps: Callable[[], None]) -> None: ...
+        def _remove_unreferenced_tab_cache(self) -> None: ...
 
     # Counts commits, so a Save As copy plan can tell it went stale (#674).
     _result_set_commits = 0
@@ -77,7 +90,7 @@ class ResultSetsMixin:
                 label = clean
             label = self._unique_label(label) if label else self._next_result_set_label(kind)
 
-        return create_draft(cache_folder(self._path), kind, label, params,
+        return create_draft(cache_folder(self._saved_path), kind, label, params,
                             overwrite=bool(overwrite_result_set_id),
                             compression=compression)
 
@@ -186,7 +199,7 @@ class ResultSetsMixin:
     def _write_cache_index(self) -> None:
         from io_modules.result_cache import build_cache_index, write_cache_index
         try:
-            write_cache_index(self._path, build_cache_index(self._project, self._path))
+            write_cache_index(self._saved_path, build_cache_index(self._project, self._saved_path))
         except OSError:
             pass    # the index is derived; a failure to write it costs a rebuild, not data
 
@@ -196,7 +209,7 @@ class ResultSetsMixin:
             raise ValueError(f"No result set with id '{result_set_id}' to overwrite.")
         return existing
 
-    def find_duplicate_result_set(self, params: Dict, kind: str = None) -> Optional[ResultSetRef]:
+    def find_duplicate_result_set(self, params: Dict, kind: Optional[str] = None) -> Optional[ResultSetRef]:
         """
         Looks for an existing result set of `kind` computed with exactly these
         settings, so the caller can offer to overwrite it instead of writing a

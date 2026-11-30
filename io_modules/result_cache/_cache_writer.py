@@ -21,7 +21,7 @@ ProjectSession's job, on the GUI thread.
 """
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import AbstractSet, Any, Dict, List, Optional
 
 import h5py
 
@@ -41,6 +41,19 @@ class ChannelBlocks:
     kind-specific shape on the way to disk and packed back on the way out."""
     channel_name: str
     blocks: List[NVHDataBlock]
+
+
+def shard_channel_name(name: str, index: int, clashing: AbstractSet[str]) -> str:
+    """
+    The name a shard files one channel under: its own name, or the name plus
+    its channel index when another channel of the same file shares the name
+    (`clashing`). Neither twin claims the bare name, so a lookup by that name
+    misses rather than guessing which one it meant (#320).
+
+    The one rule for both sides -- the batch that files a channel and Load
+    Result Sets that looks it up again (#1085).
+    """
+    return f"{name} #{index}" if name in clashing else name
 
 
 @dataclass

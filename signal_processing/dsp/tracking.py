@@ -5,8 +5,9 @@
 Where in a record an analysis block is cut, and the speed trace that decides it.
 
 `clean_rpm_profile` is Tacho cleaning: it turns a raw tacho, on its own rate,
-into a usable speed trace. `build_tracking_plan` takes that trace on the
-channel's time axis (after Tacho interpolation, ADR §1.306) and places the
+into a usable speed trace; `compute_interpolated_rpm` (Tacho interpolation,
+ADR §1.306) carries it onto the channel's time axis. `build_tracking_plan` takes
+that trace and places the
 sample indices a spectrum is computed at -- every N seconds (time mode) or
 every N rpm on the way up or down a sweep (rpm mode). The trigger search behind
 it is private: it trusts the plan's checked mode and direction, ordered limits
@@ -107,6 +108,43 @@ def clean_rpm_profile(
 
     return cleaned_rpm
 
+
+def compute_interpolated_rpm(times: np.ndarray, tacho_times: np.ndarray, tacho_rpm: np.ndarray,
+                             fs: float, tacho_fs: float) -> np.ndarray:
+    """
+    Tacho interpolation: the speed at each instant of `times`, a
+    channel sampled at `fs`, linear between the tacho's samples. A faster tacho
+    is averaged over one step of the channel on the way, or its noise would alias
+    into slow swings of the speed (`_average_rpm`). The caller checks that the
+    tacho starts with the channel and covers it.
+    """
+    if tacho_fs > fs:
+        return _average_rpm(times, tacho_times, tacho_rpm, fs)
+    return np.interp(times, tacho_times, tacho_rpm)
+
+
+def _average_rpm(times: np.ndarray, tacho_times: np.ndarray, tacho_rpm: np.ndarray,
+                 fs: float) -> np.ndarray:
+    """
+    The mean speed over one step of the channel, centred on each of its instants.
+
+    A window of exactly one step cancels whatever would fold down to a slow swing,
+    the frequencies next to a multiple of `fs`. Hence the difference of the running
+    integral rather than a count of tacho samples: a count would miss that width at
+    a fractional ratio, and at a ratio under 1.5 would not average at all. A window
+    is clipped at the ends of the tacho; past its end the last value holds.
+    """
+    areas = 0.5 * (tacho_rpm[1:] + tacho_rpm[:-1]) * np.diff(tacho_times)
+    integral = np.concatenate(([0.0], np.cumsum(areas)))
+
+    window_start = np.clip(times - 0.5 / fs, tacho_times[0], tacho_times[-1])
+    window_end = np.clip(times + 0.5 / fs, tacho_times[0], tacho_times[-1])
+    width = window_end - window_start
+    inside = width > 0.0
+    averaged = np.full(len(times), float(tacho_rpm[-1]))
+    averaged[inside] = (np.interp(window_end[inside], tacho_times, integral)
+                        - np.interp(window_start[inside], tacho_times, integral)) / width[inside]
+    return averaged
 
 def _interpolated_crossing_indices(
         rpm_profile: np.ndarray, samples_after: np.ndarray, targets: np.ndarray
@@ -422,6 +460,8 @@ def build_tracking_plan(
         )
 
     time_vector = start_time + np.arange(n_samples) / fs
+    # The lowest speed of the sweep (rpm mode); see the clamp below.
+    floor_rpm = 0.0 if rpm_min is None else float(rpm_min)
 
     if sweep.mode == "time" or speed_rpm is None:
         mode = "time"
@@ -452,7 +492,6 @@ def build_tracking_plan(
         # The Tracking range (#805) narrows that sweep: the grid starts at the
         # first multiple of the step at or above the minimum, and stops at the
         # maximum. Auto (None) is exactly the sweep above.
-        floor_rpm = 0.0 if rpm_min is None else float(rpm_min)
         start_limit = max(0.0, floor_rpm, float(np.min(cleaned_rpm)))
         stop_limit = float(np.max(cleaned_rpm))
         if rpm_max is not None:
@@ -482,6 +521,7 @@ def build_tracking_plan(
     elif mode == "time":
         indices, values = _compute_time_triggers(time_vector, start_limit, stop_limit, step)
     else:
+        assert direction is not None  # rpm mode: checked by _require_choice above
         indices, values = _compute_rpm_triggers(
             cleaned_rpm[first:last], start_limit, stop_limit, step, direction)
 
@@ -501,7 +541,7 @@ def build_tracking_plan(
     )
 
 
-def _require_choice(value: str, valid: tuple, field_name: str) -> None:
+def _require_choice(value: Optional[str], valid: tuple, field_name: str) -> None:
     # resolve_tracking_sweep spells the mode and direction but leaves an
     # unknown one for the computation to refuse.
     if value not in valid:

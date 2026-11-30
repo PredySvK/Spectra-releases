@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QTabWidget
 
 from gui.workspace.graph_dock import GraphDock
 from gui.workspace.spectrogram_dock import SpectrogramDock
+from view_models.plot import build_curve_tab_source
 from view_models.tab_label import (
     TabLabel,
     TabSource,
@@ -18,45 +19,21 @@ def resolve_dock_sources(dock_instance) -> List[TabSource]:
     if isinstance(dock_instance, GraphDock):
         model = dock_instance.curves.model
         if model is not None and model.traces:
-            return [_trace_source(trace, dock_instance) for trace in model.traces]
+            return [build_curve_tab_source(trace) for trace in model.traces]
 
-    if isinstance(dock_instance, SpectrogramDock) and dock_instance.vib_block is not None:
-        source = dock_instance.vib_block.source
-        if source.file_name or source.channel_name:
-            return [TabSource(file_name=source.file_name, channel_name=source.channel_name)]
-
-    # No content yet (e.g. before the initial compute completes): what the dock was opened on.
-    run_index = dock_instance.run_index
-    channel_meta = dock_instance.channel_meta
-    if run_index is not None or channel_meta is not None:
-        file_name = run_index.file_name if run_index is not None else ""
-        channel_name = channel_meta.name if channel_meta is not None else ""
-        return [TabSource(file_name=file_name, channel_name=channel_name)]
+    if isinstance(dock_instance, SpectrogramDock) and not dock_instance.spectrogram.is_empty:
+        return [TabSource(file_name=channel.descriptor.get("file_name", ""),
+                          channel_name=channel.descriptor.get("channel_name", ""))
+                for channel in dock_instance.spectrogram.channels]
 
     return []
 
 
-def _trace_source(trace, dock_instance) -> TabSource:
-    """One curve of a graph dock as a TabSource; its base curve is named after the dock's channel."""
-    meta = trace.meta_ref or {}
-    file_name = meta.get("file_name", "") or trace.file_name
-    if not file_name and trace.is_base and dock_instance.run_index is not None:
-        file_name = dock_instance.run_index.file_name
-
-    channel_name = meta.get("channel_name", "") or trace.channel_name
-    if trace.is_base and dock_instance.channel_meta is not None:
-        channel_name = dock_instance.channel_meta.name
-
-    return TabSource(file_name=file_name, channel_name=channel_name, result_set_id=trace.result_set_id)
-
-
 def resolve_dock_tab_label(dock_instance) -> TabLabel:
-    """Builds the TabLabel for `dock_instance` from its state, warnings included."""
+    """Builds the TabLabel for `dock_instance` from its state."""
     return build_tab_label(
         dock_instance.analysis_kind,
         resolve_dock_sources(dock_instance),
-        dead_link=dock_instance.dead_link,
-        compute_failed=dock_instance.compute_failed,
         custom_label=dock_instance.custom_tab_label,
     )
 

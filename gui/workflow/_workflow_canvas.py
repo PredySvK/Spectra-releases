@@ -227,9 +227,13 @@ class WorkflowCanvasView(QGraphicsView):
         item = self._block_at(event.position().toPoint())
         if event.button() == Qt.MouseButton.LeftButton and item is not None:
             self._block_drag = None
-            self.select_block(item.data(0))
-            self.block_selected.emit(item.data(0))
-            self.properties_requested.emit(item.data(0))
+            block_id = item.data(0)
+            # Re-selecting the block on screen would rebuild Properties and drop
+            # what was typed there.
+            if self.selected_block_ids() != (block_id,):
+                self.select_block(block_id)
+                self.block_selected.emit(block_id)
+            self.properties_requested.emit(block_id)
             event.accept()
             return
         super().mouseDoubleClickEvent(event)

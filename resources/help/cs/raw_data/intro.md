@@ -31,7 +31,7 @@ Tacho se otevře jako každý jiný kanál a ukazuje otáčky v jednotce zapsan�
 | Hledejte | Proč na tom záleží |
 |---|---|
 | ploché vrcholy na stejné úrovni | senzor nebo záznamník saturoval; spektrum získá falešné harmonické |
-| úroveň daleko od očekávané | špatná jednotka kanálu -- opravte ji přes **Fix Unit** ([Jednotky](topic:units/intro)) |
+| úroveň daleko od očekávané | špatná jednotka v souboru -- viz [Jednotky](topic:units/intro) |
 | pomalý drift nebo velký offset | DC; analýzy střední hodnotu odečtou (**Remove DC Offset**), časový graf ne |
 | špičky nebo výpadky | jednotlivé vadné vzorky se rozlijí do všech frekvencí bloku ([FFT](topic:shared/fft_size)), do kterého padnou |
 | zašuměné nebo přerušované tacho | na něm závisí [order tracking](topic:order_tracking/intro) i každá osa otáček ([Tracking](topic:shared/tracking)) |

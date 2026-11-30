@@ -656,10 +656,15 @@ class EvaluationCard(QWidget):
             if self._state.land_failure(run, message):
                 self._render()
 
+        def _on_cancelled() -> None:
+            if self._state.land_cancelled(run):
+                self._render()
+
         self.workspace.dock_tasks.run(
             run.dock_id, evaluate, run.evaluation_name, curves, run.params,
             on_success=_on_success,
             on_error=_on_error,
+            on_cancelled=_on_cancelled,
             purpose=PURPOSE_EVALUATION,
         )
 
@@ -696,7 +701,7 @@ class EvaluationCard(QWidget):
         self.table.setHorizontalHeaderLabels(list(view.headers))
         self.table.setRowCount(len(view.rows))
         for row_index, row_cells in enumerate(view.rows):
-            for col_index, (text, s_key) in enumerate(zip(row_cells.texts, row_cells.sort_keys)):
+            for col_index, (text, s_key) in enumerate(zip(row_cells.texts, row_cells.sort_keys, strict=True)):
                 item = EvaluationTableItem(text, sort_key=s_key, is_dash=row_cells.is_dash)
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 if col_index == 0:

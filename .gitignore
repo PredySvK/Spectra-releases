@@ -41,10 +41,6 @@ api_key.env
 
 .cursor/rules/local-*.mdc
 
-# graphify
-graphify-out/
-.graphifyignore
-
 # --- Frozen build (packaging/build_exe.ps1) ---
 .build-venv/
 build/

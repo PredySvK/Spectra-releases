@@ -7,6 +7,7 @@ Order input parsing for the Evaluation view model.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import List, Optional
 
@@ -23,6 +24,7 @@ def parse_orders_text(text: str) -> Optional[List[float]]:
         - [] if text is empty or only whitespace.
         - List of positive floats if all entries are valid.
         - None if any entry is invalid (unparseable text, negative/zero order,
+          a number too large to be finite,
           missing entry between delimiters or trailing/leading delimiter).
     """
     stripped = text.strip()
@@ -39,7 +41,7 @@ def parse_orders_text(text: str) -> Optional[List[float]]:
             val = float(p)
         except ValueError:
             return None
-        if val <= 0.0:
+        if val <= 0.0 or not math.isfinite(val):
             return None
         orders.append(val)
     return orders

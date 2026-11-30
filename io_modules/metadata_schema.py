@@ -9,7 +9,7 @@ All internal documentation strings and variable labels are standardly written in
 import datetime as _dt
 import re
 from typing import List, Dict, Any, Callable, Iterable, Optional
-from core.import_template import FIELD_KINDS
+from core.metadata_value import DATE_FORMATS, is_blank, parse_value
 from core.models import MeasurementRunIndex
 from io_modules.metadata_parser import find_matching_row, normalize_file_key
 
@@ -24,78 +24,6 @@ from io_modules.metadata_parser import find_matching_row, normalize_file_key
 # filter -- a numeric facet compares numbers, not "10000" < "9000" as text.
 NUMERIC_KINDS = ("int", "float")
 
-# Accepted on input; a date value is *stored* normalised to ISO "YYYY-MM-DD"
-# (a string), which is both JSON-native for the project file and chronologically
-# sortable as-is. The facet layer parses it back to a date for range compares.
-_DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y")
-
-
-def _is_blank(value: Any) -> bool:
-    return value is None or (isinstance(value, str) and not value.strip())
-
-
-def _parse_int(raw: Any) -> Optional[int]:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, int):
-        return raw
-    text = str(raw).strip().replace(" ", "")
-    if text.endswith(".0"):
-        text = text[:-2]
-    try:
-        return int(text)
-    except (TypeError, ValueError):
-        return None
-
-
-def _parse_float(raw: Any) -> Optional[float]:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    text = str(raw).strip().replace(" ", "")
-    # A lone comma is a decimal separator here (European sheets); a string with
-    # both is left alone rather than guessed at.
-    if "," in text and "." not in text:
-        text = text.replace(",", ".")
-    try:
-        return float(text)
-    except (TypeError, ValueError):
-        return None
-
-
-def _parse_date(raw: Any, date_format: Optional[str] = None) -> Optional[str]:
-    """A raw cell -> ISO 'YYYY-MM-DD', or None. Any time component is dropped."""
-    if isinstance(raw, _dt.datetime):
-        return raw.date().isoformat()
-    if isinstance(raw, _dt.date):
-        return raw.isoformat()
-    text = str(raw).strip()
-    if not text:
-        return None
-    head = text.split()[0]
-    formats = (date_format,) if date_format else _DATE_FORMATS
-    for fmt in formats:
-        try:
-            return _dt.datetime.strptime(head, fmt).date().isoformat()
-        except (ValueError, TypeError):
-            continue
-    return None
-
-
-def parse_value(raw: Any, kind: str, date_format: Optional[str] = None) -> Any:
-    """One raw metadata cell -> its typed form, or None when blank/unparseable."""
-    if _is_blank(raw):
-        return None
-    if kind == "int":
-        return _parse_int(raw)
-    if kind == "float":
-        return _parse_float(raw)
-    if kind == "date":
-        return _parse_date(raw, date_format=date_format)
-    return raw.strip() if isinstance(raw, str) else str(raw)
-
-
 def resolve_date_format(values: Iterable[Any]) -> Optional[str]:
     """
     Finds a single unambiguous date format that fits every non-blank value in a column.
@@ -104,7 +32,7 @@ def resolve_date_format(values: Iterable[Any]) -> Optional[str]:
     cannot be parsed as dates, values requiring conflicting formats, or ambiguous
     date formats (such as %d/%m/%Y vs %m/%d/%Y where all day and month values <= 12).
     """
-    seen = [value for value in values if not _is_blank(value)]
+    seen = [value for value in values if not is_blank(value)]
     if not seen:
         return None
 
@@ -123,7 +51,7 @@ def resolve_date_format(values: Iterable[Any]) -> Optional[str]:
         return "%Y-%m-%d"
 
     matching = []
-    for fmt in _DATE_FORMATS:
+    for fmt in DATE_FORMATS:
         fits_all = True
         for s in string_values:
             try:
@@ -153,12 +81,12 @@ def infer_field_kind(values: Iterable[Any]) -> str:
     value in the column. If multiple formats match (ambiguous day/month) or
     conflicting formats are needed per cell, the column falls back to str.
     """
-    seen = [value for value in values if not _is_blank(value)]
+    seen = [value for value in values if not is_blank(value)]
     if not seen:
         return "str"
-    if all(_parse_int(value) is not None for value in seen):
+    if all(parse_value(value, "int") is not None for value in seen):
         return "int"
-    if all(_parse_float(value) is not None for value in seen):
+    if all(parse_value(value, "float") is not None for value in seen):
         return "float"
     if resolve_date_format(seen) is not None:
         return "date"

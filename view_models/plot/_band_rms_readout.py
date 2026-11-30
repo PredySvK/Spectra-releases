@@ -15,7 +15,7 @@ import numpy as np
 
 from core.axis_projections import XAxisDisplay
 from core.units import UnitPreferences, check_units_compatibility, convert_numeric_array
-from signal_processing.dsp.levels import compute_band_rms
+from signal_processing.dsp.levels import compute_band_rms, compute_density_band_rms
 from view_models.display_prefix import resolve_number_format
 
 from ._legend_settings import base_display_unit
@@ -63,13 +63,21 @@ def _plain_unit(trace: Trace) -> str:
     return base_display_unit(unit)
 
 
-def _resolve_level(trace: Trace, start: float, stop: float, unit: str) -> float:
-    """The Band RMS of ``trace`` between ``start`` and ``stop``, in ``unit``."""
+def _resolve_level(trace: Trace, start: float, stop: float, unit: str) -> Tuple[float, str]:
+    """The Band RMS of ``trace`` between ``start`` and ``stop`` and the unit it is in:
+    ``unit`` when the level converts to it, else the block's own plain unit, so the
+    number never stands beside a unit it is not in. The level is an RMS of the
+    block's energy, so it converts from the unit behind the block's label --
+    'g', not '(g)^2' or '(g)^2/Hz' (AS03)."""
     block = trace.block
-    level = compute_band_rms(frequencies=trace.x, p_canon=block.values, f_start=start, f_stop=stop)
-    if unit and block.value_unit and check_units_compatibility(block.value_unit, unit):
-        return float(convert_numeric_array(np.array([level]), from_unit=block.value_unit, to_unit=unit)[0])
-    return level
+    if block.is_canonical:
+        level = compute_band_rms(frequencies=trace.x, p_canon=block.values, f_start=start, f_stop=stop)
+    else:   # an imported PSD (`has_band_rms`)
+        level = compute_density_band_rms(trace.x, block.values, f_start=start, f_stop=stop)
+    level_unit = base_display_unit(block.value_unit) if block.value_unit else unit
+    if unit and level_unit and check_units_compatibility(level_unit, unit):
+        return float(convert_numeric_array(np.array([level]), from_unit=level_unit, to_unit=unit)[0]), unit
+    return level, level_unit
 
 
 def build_band_rms_readout(trace: Trace, start: float, stop: float, x_axis: XAxisDisplay,
@@ -78,13 +86,13 @@ def build_band_rms_readout(trace: Trace, start: float, stop: float, x_axis: XAxi
     ``stop`` (Hz), the band's edges on the X axis as drawn and the curve's legend
     text, since a graph may hold several curves and the one measured may be hidden.
     Two lines, because a third would lie on the legend's first row. Says it is
-    unavailable when the curve has no canonical bin energy or the band cannot be
-    measured (#673)."""
-    if trace.block is None or not trace.block.is_canonical:
+    unavailable when the curve has no exact Band RMS (neither canonical bin
+    energy nor an imported PSD) or the band cannot be measured (#673)."""
+    if trace.block is None or not trace.block.has_band_rms:
         return f"{UNAVAILABLE}\n{trace.label}"
     unit = _plain_unit(trace)
     try:
-        level = _resolve_level(trace, start, stop, unit)
+        level, unit = _resolve_level(trace, start, stop, unit)
     except Exception as exc:
         return f"{UNAVAILABLE}: {exc}\n{trace.label}"
     number_format = resolve_number_format(unit, prefs)

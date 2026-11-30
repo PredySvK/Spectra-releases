@@ -101,7 +101,7 @@ def result_set_signature(result_set: ResultSetRef) -> Signature:
 
 @dataclass
 class ParameterSet:
-    index: int  # 1-based, stable for the project's lifetime (see module docstring)
+    index: int  # 1-based display label, renumbered as sets come and go; identity is `signature` (filter-semantics §1.93)
     signature: Signature
     result_set_ids: List[str] = field(default_factory=list)
     params: dict = field(default_factory=dict)  # one representative full params dict, for the detail view
@@ -173,7 +173,7 @@ def signatures_match(a: Signature, b: Signature) -> bool:
         return False
     return all(
         key_a == key_b and signature_value_matches(value_a, value_b)
-        for (key_a, value_a), (key_b, value_b) in zip(a, b)
+        for (key_a, value_a), (key_b, value_b) in zip(a, b, strict=True)
     )
 
 

@@ -4,6 +4,7 @@ import os
 
 from openpyxl import Workbook, load_workbook
 
+from io_modules.atomic_write import write_bytes_atomic
 from io_modules.project_store import PAIRING_FILE_NAME, project_folder
 
 from selection.channel_identity import split_channel_base_and_direction
@@ -67,15 +68,7 @@ def write_channel_pairing(path: str, pairs) -> None:
             # Typed as text: openpyxl would store a name starting with "=" as a formula.
             cell = sheet.cell(row=row, column=column, value=_cell_name(identity))
             cell.data_type = "s"
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    temp_path = path + ".tmp"
-    try:
-        workbook.save(temp_path)
-        os.replace(temp_path, path)
-    except Exception:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        raise
+    write_bytes_atomic(path, workbook.save)
 
 
 def resolve_channel_pairing_path(project_path: str) -> str:

@@ -20,7 +20,7 @@ Runs synchronously on the GUI thread (the pen swap measured in ADR §1.150).
 from typing import Any, Dict, List, Optional, Tuple
 
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 
 from gui.workspace.plot_area import GRAPH_TOKENS
@@ -141,9 +141,6 @@ class HighlightMixin:
             return
         self._apply_curve_looks(target, track_dimming, legend=target is not self._highlighted)
 
-    def _apply_highlight(self, target: Trace) -> None:
-        self._apply_curve_looks(target, self._track_dimming, legend=True)
-
     def _apply_curve_looks(self, target: Optional[Trace], track_dimming: bool, *, legend: bool) -> None:
         self._highlighted = target
         self._track_dimming = track_dimming
@@ -209,7 +206,3 @@ class HighlightMixin:
             label.setText(label.text, color=color)
             label.setOpacity(opacity)
             sample.update()
-
-    def update_highlight_at(self, scene_pos: QPointF) -> None:
-        """Highlight the curve under a mouse at ``scene_pos`` via the shared hover gate."""
-        self.update_cursor_at(scene_pos)

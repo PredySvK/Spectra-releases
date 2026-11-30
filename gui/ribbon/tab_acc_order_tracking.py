@@ -10,6 +10,7 @@ orders a *batch* extracts are asked in the Compute Result Set dialog, not here;
 the batch swaps them into get_dsp_config() itself (#770).
 Generates an OrderTrackingConfig DTO for the DSP backend.
 """
+import dataclasses
 from typing import List
 
 from PySide6.QtCore import Signal
@@ -18,7 +19,9 @@ from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QHBoxLayout, QLineEdit
 from core.dsp_configs import OrderTrackingConfig
 from gui.appearance import APP_TOKENS
 from gui.ribbon.ribbon_dsp_tab import RibbonDspTab
-from gui.ribbon.ribbon_widgets import RibbonGroup, build_tab_layout, make_refresh_split_button, stack_buttons, vertical_separator
+from gui.ribbon.ribbon_widgets import (
+    RibbonGroup, build_tab_layout, make_auto_refresh_check, make_refresh_split_button, stack_buttons, vertical_separator
+)
 from gui.ribbon.save_section import ComputeResultSetButton
 from view_models.analysis_kinds import ANALYSIS_ORDERS
 from view_models.evaluation import parse_orders_text
@@ -47,7 +50,8 @@ class TabAccOrderTracking(RibbonDspTab):
                      "or a saved query, and save them as a result set."),
             parent=self,
         )
-        layout.addWidget(stack_buttons(self.btn_recalculate, self.save_section))
+        self.cb_auto_refresh = make_auto_refresh_check()
+        layout.addWidget(stack_buttons(self.btn_recalculate, self.cb_auto_refresh, self.save_section))
         layout.addWidget(vertical_separator())
 
         # -- Spectrum --
@@ -86,7 +90,10 @@ class TabAccOrderTracking(RibbonDspTab):
         # Saved only once it parses, so the tab saves it itself.
         self._bind_field("orders_to_extract", self.edit_target_orders, save_on_change=False)
         self._show_target_orders_validity()
-        self.edit_target_orders.textChanged.connect(self._on_target_orders_changed)
+        # Shown valid or not as it is typed; saved, like a number field, on
+        # Enter or leaving the field (#1054).
+        self.edit_target_orders.textChanged.connect(lambda _text: self._show_target_orders_validity())
+        self.edit_target_orders.editingFinished.connect(self._on_target_orders_edited)
 
         self.spin_order_width = QDoubleSpinBox()
         self.spin_order_width.setDecimals(2)
@@ -124,6 +131,11 @@ class TabAccOrderTracking(RibbonDspTab):
     def _after_push(self):
         self.app_context.order_tracking_overall_level = self.cb_overall_level.isChecked()
 
+    def resolve_published_settings(self):
+        # Overall Level + Residual is computed with the orders, outside the config.
+        return {**dataclasses.asdict(self.get_dsp_config()),
+                "with_overall_level": self.cb_overall_level.isChecked()}
+
     def _sync_dependent_widgets(self):
         self._show_target_orders_validity()
 
@@ -142,9 +154,9 @@ class TabAccOrderTracking(RibbonDspTab):
         self._last_valid_orders = parsed
         return True
 
-    def _on_target_orders_changed(self, text: str) -> None:
+    def _on_target_orders_edited(self) -> None:
         if self._show_target_orders_validity():
-            self._save_field("orders_to_extract", text)
+            self._save_field("orders_to_extract", self.edit_target_orders.text())
 
     def get_dsp_config(self) -> OrderTrackingConfig:
         """Translates UI selections into standard DTOs for the DSP layer."""

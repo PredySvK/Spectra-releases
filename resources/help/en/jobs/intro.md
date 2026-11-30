@@ -32,6 +32,7 @@ The folder watcher re-scans a folder whenever a file lands in it. Such **quiet**
 - **Cancel** on the strip and **Cancel Selected** stop one job; **Cancel All** stops every job; **Clear List** removes finished jobs from the table (running ones stay).
 - Cancel stops **further steps** from starting. (Batch details: [Compute Batch](topic:batch/intro).) A step that is already running is allowed to end and its result is **dropped**; long calculations that check for the stop end sooner.
 - A cancelled *Calculate &amp; Save Data* discards what it had written, so no half-finished result set is left in the project.
+- A cancelled channel drop draws nothing, not even the channels it had already computed; drop them again to compute them. A cancelled count of a Selection reads *not counted* (Selections tab) or *Count cancelled* (Selection editor), and a cancelled Evaluation says so in place of its table.
 - Closing the window cancels all jobs and waits up to 2 seconds for them to end.
 
 ## How many at once

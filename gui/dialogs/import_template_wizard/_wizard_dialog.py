@@ -11,12 +11,12 @@ GUI thread (§1.137).
 
 It also edits a template (#1034): every step shows its choices and
 the last step ends in Save (a built-in template only
-Save as), Overwrite and Save as new from the misfit report, Apply in the project.
+Save as), Apply and Save as new from the misfit report, Apply in the project.
 """
 
 from typing import Iterable, Optional, Sequence
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout,
@@ -30,7 +30,7 @@ from orchestration.import_template import (
 )
 from orchestration.jobs import JobRunner
 from view_models.import_template import (
-    ACTION_OVERWRITE, ACTION_SAVE, ACTION_SAVE_AS_NEW, ENDING_LIBRARY, ENDING_PROJECT, SAVED_OVERWRITE, STEP_CHECK,
+    ACTION_APPLY, ACTION_SAVE, ACTION_SAVE_AS_NEW, ENDING_LIBRARY, SAVED_APPLIED, STEP_CHECK,
     STEP_ROLES, STEP_SAMPLES, STEP_TABLE, WizardEnding,
 )
 
@@ -40,7 +40,6 @@ from ._sample_grid import MODE_CHANNELS, MODE_ROLES, MODE_TABLE, RED, SampleGrid
 from ._samples_step import SamplesStep
 from ._table_step import TableStep
 
-_PREVIEW_DELAY_MS = 250
 _STEP_TITLES = ("1. Samples and what it is", "2. Table", "3. Texts → roles", "4. Check and save")
 
 
@@ -50,14 +49,14 @@ class TemplateWizardDialog(QDialog):
     one's suffix; another is refused with the reason). After `exec()` accepts,
     `saved_template` is the template it ended with and `saved_as` how:
     `SAVED_NEW` was written into the library (`library_folder`, the user's
-    library when None), `SAVED_OVERWRITE` replaces the template loaded and was
+    library when None), `SAVED_APPLIED` replaces the template loaded and was
     written nowhere. `builtin_names` are the names a template cannot be saved
     under (read from the installation when None).
 
     With `template` it edits that template:
     in the library (`ENDING_LIBRARY`) a built-in one is read-only, so it opens
     under a free name and ends in "Save as" only; a project's copy opened from
-    the misfit report (`ENDING_MISFIT`) ends in Overwrite or Save as new (a name
+    the misfit report (`ENDING_MISFIT`) ends in Apply or Save as new (a name
     none of `taken_names` has); one opened in the project (`ENDING_PROJECT`)
     keeps its name and ends in Apply.
     """
@@ -79,9 +78,6 @@ class TemplateWizardDialog(QDialog):
         self.saved_template: Optional[ImportTemplate] = None
         self.saved_as = ""
         self.jobs = TemplateWizardJobs(job_runner, self._on_jobs, self.ending_rules)
-        self.preview_timer = QTimer(self)
-        self.preview_timer.setSingleShot(True)
-        self.preview_timer.timeout.connect(self.submit_preview)
         self._build()
         self._set_step(STEP_SAMPLES)
         self.pages.setEnabled(False)
@@ -115,7 +111,7 @@ class TemplateWizardDialog(QDialog):
         self.pages.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.body.addWidget(self.pages)
         self.body.addWidget(self.grid)
-        self.body.addWidget(self.roles_step.results)        # step 3's results, under the preview
+        self.body.addWidget(self.roles_step.channel_preview)        # step 3's channel preview, under it
         self.body.setStretchFactor(0, 2)
         self.body.setStretchFactor(1, 3)
         self.body.setStretchFactor(2, 2)
@@ -134,19 +130,19 @@ class TemplateWizardDialog(QDialog):
         self.save_button = QPushButton("Save as" if self.edits_builtin else "Save")
         self.next_button.setObjectName("WizardNext")  # Help figure targets
         self.save_button.setObjectName("WizardSave")
-        self.overwrite_button = QPushButton("Apply to project" if self.ending == ENDING_PROJECT else "Overwrite")
+        self.apply_button = QPushButton("Apply to project")
         self.save_new_button = QPushButton("Save as new")
-        self._action_buttons = {ACTION_SAVE: self.save_button, ACTION_OVERWRITE: self.overwrite_button,
+        self._action_buttons = {ACTION_SAVE: self.save_button, ACTION_APPLY: self.apply_button,
                                 ACTION_SAVE_AS_NEW: self.save_new_button}
         cancel = QPushButton("Cancel")
-        for button in (self.back_button, self.next_button, self.save_button, self.overwrite_button,
+        for button in (self.back_button, self.next_button, self.save_button, self.apply_button,
                        self.save_new_button, cancel):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.back_button.clicked.connect(lambda: self._set_step(self.step - 1))
         self.next_button.clicked.connect(self.next_step)
         self.save_button.clicked.connect(self.save)
-        self.overwrite_button.clicked.connect(self.overwrite)
+        self.apply_button.clicked.connect(self.apply)
         self.save_new_button.clicked.connect(self.save_as_new)
         cancel.clicked.connect(self.reject)
         QShortcut(QKeySequence("Alt+Left"), self, activated=lambda: self._set_step(self.step - 1))
@@ -169,11 +165,9 @@ class TemplateWizardDialog(QDialog):
             if kind in (SAMPLES_OPENED, SAMPLES_CHANGED, SAMPLES_CHOICE, SAMPLES_ROLES, SAMPLES_DUPLICATES):
                 for step in (self.samples_step, self.table_step, self.check_step):
                     step.show_wizard(self.wizard)
-            if kind == SAMPLES_CHOICE:
-                self.preview_timer.start(_PREVIEW_DELAY_MS)
             if kind == SAMPLES_PREVIEW:
                 self._show_preview()
-            if kind in (SAMPLES_OPENED, SAMPLES_CHOICE, SAMPLES_DUPLICATES):
+            if kind in (SAMPLES_OPENED, SAMPLES_CHANGED, SAMPLES_CHOICE, SAMPLES_DUPLICATES):
                 self.check_step.show_duplicates(self.jobs.duplicate_groups, self.jobs.duplicate_note)
             if kind != SAMPLES_PREVIEW and self.step == STEP_ROLES:
                 self.roles_step.refresh()
@@ -230,7 +224,7 @@ class TemplateWizardDialog(QDialog):
         self.pages.setCurrentIndex(step)
         self.roles_step.stop_picking()
         self.grid.setVisible(step >= STEP_TABLE)
-        self.roles_step.results.setVisible(step == STEP_ROLES)
+        self.roles_step.channel_preview.setVisible(step == STEP_ROLES)
         self.grid.set_mode({STEP_TABLE: MODE_TABLE, STEP_ROLES: MODE_ROLES}.get(step, MODE_CHANNELS))
         if step == STEP_ROLES:
             self.roles_step.refresh()
@@ -240,11 +234,6 @@ class TemplateWizardDialog(QDialog):
     def next_step(self) -> None:
         if self.step < STEP_CHECK and not self.jobs.resolve_step_problem(self.step, self.builtin_names):
             self._set_step(self.step + 1)
-
-    def submit_preview(self) -> None:
-        """Previews the current choices on a worker; the newest request wins."""
-        self.preview_timer.stop()
-        self.jobs.run_preview()
 
     def _on_channel_selected(self, path: str, sheet: str, x_column: int, y_column: int) -> None:
         columns = tuple(column for column in (x_column, y_column) if column >= 0)
@@ -258,9 +247,9 @@ class TemplateWizardDialog(QDialog):
         """Writes the edited template into the library under its new name and accepts."""
         self._end(ACTION_SAVE_AS_NEW)
 
-    def overwrite(self) -> None:
+    def apply(self) -> None:
         """Accepts the edited template in place of the one loaded; writes nothing."""
-        self._end(ACTION_OVERWRITE)
+        self._end(ACTION_APPLY)
 
     def _end(self, action: str) -> None:
         problem = self.jobs.resolve_action_problems().get(action, f"This wizard does not offer '{action}'.")
@@ -269,12 +258,11 @@ class TemplateWizardDialog(QDialog):
             return
         template = self.jobs.template
         saved_as = self.ending_rules.resolve_saved_as(action)
-        if saved_as != SAVED_OVERWRITE and not write_library_copy(self, template, self.library_folder):
+        if saved_as != SAVED_APPLIED and not write_library_copy(self, template, self.library_folder):
             return
         self.saved_template, self.saved_as = template, saved_as
         self.accept()
 
     def done(self, result) -> None:
-        self.preview_timer.stop()
         self.jobs.cancel()
         super().done(result)

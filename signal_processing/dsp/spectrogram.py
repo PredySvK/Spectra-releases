@@ -38,7 +38,7 @@ def compute_tracked_spectrogram_with_window(
     The window description rides along so a caller building the result block does
     not generate the same window a second time.
     """
-    require_plan(plan)
+    plan = require_plan(plan)
 
     matrix = compute_tracked_power_matrix(
         vib_data, fs, fft_size, window_type, plan,

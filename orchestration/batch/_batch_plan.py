@@ -10,6 +10,7 @@ tacho in as a vibration channel.
 
 No Qt, no window and no app_context.
 """
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -47,7 +48,15 @@ class PlannedSaveBlock:
 
 @dataclass(frozen=True)
 class BatchStep:
-    """One measurement's worth of work: the file, where it lives, its channels."""
+    """
+    One measurement's worth of work: the file, where it lives, its channels.
+
+    `entry` is the plan's own copy of the project entry, taken at the click: the
+    project keeps mutating its entries in place (Remove from the Data Pool clears
+    `in_pool`, a setup or metadata edit rewrites them), and a run waiting behind
+    another must compute what was planned, not what the pool says later
+   .
+    """
     entry: Any
     directory: str
     channel_labels: Tuple[str, ...]
@@ -186,7 +195,7 @@ def plan_batch(workflow: Workflow, selection: MeasurementSelection, *,
             errors.append(f"{entry.relpath}: its data folder is not available")
             continue
         steps.append(BatchStep(
-            entry=entry, directory=directory,
+            entry=deepcopy(entry), directory=directory,
             channel_labels=tuple(resolution.channels_by_source[entry.id]),
         ))
 

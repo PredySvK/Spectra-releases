@@ -705,7 +705,7 @@ class ProjectDocumentHandler:
         from gui.dialogs.import_template_library import ImportTemplateLibraryDialog
         ImportTemplateLibraryDialog(
             self.parent_widget, self.job_runner,
-            project_templates=self.app_context.project_session.resolve_import_templates(),
+            resolve_project_templates=self.app_context.project_session.resolve_import_templates,
             edit_project_template=self.data_pool.edit_project_template).exec()
 
     def open_metadata_editor(self) -> None:
@@ -727,7 +727,6 @@ class ProjectDocumentHandler:
         # A schema edit is worth keeping, so it needs a project file to be kept in.
         # Asking before the dialog rather than after means the user is not offered a
         # save prompt for work they have not done yet.
-        session = context.project_session
         if not ensure_project_saved(context, self.parent_widget):
             self.log_panel.log_message(
                 "SYSTEM: Metadata and Filter Settings cancelled -- the schema needs a saved project to live in."

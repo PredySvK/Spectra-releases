@@ -21,7 +21,7 @@ in English.
 
 from PySide6.QtWidgets import QInputDialog
 
-from session.project import apply_setup_label
+from session.source_entries import apply_setup_label
 
 
 def execute_assign_test_setup(app_context, explorer_widget, file_paths):

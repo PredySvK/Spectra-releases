@@ -24,7 +24,7 @@ from view_models.workflow import (
     BlockAdd, BlockDelete, BlockMove, BlockSettingsApply, InputChoice,
     WireConnect, WireDisconnect, WorkflowEdit, WorkflowEditResult,
     BlockSettingsDraft, build_block_form, build_input_options, build_workflow_canvas, format_workflow_status,
-    resolve_block_form_params, resolve_block_settings_draft, resolve_wire_targets, resolve_workflow_edit,
+    resolve_block_form_entries, resolve_block_form_params, resolve_block_settings_draft, resolve_wire_targets, resolve_workflow_edit,
 )
 
 # `add_block`'s default `wire_to`: connect the new block to the canvas's selected
@@ -182,6 +182,7 @@ class WorkflowView(QWidget):
         right_col.addWidget(self.input_row)
 
         self.param_form = BlockParamForm()
+        self.param_form.sig_choice_changed.connect(self._on_form_choice_changed)
         self.param_form.layout().setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         right_col.addWidget(self.param_form)
 
@@ -243,7 +244,15 @@ class WorkflowView(QWidget):
             return
 
         target = names.index(previous) if previous in names else 0
+        self.workflow_tabs.blockSignals(True)
         self.workflow_tabs.setCurrentIndex(target)
+        self.workflow_tabs.blockSignals(False)
+        if self._workflow is not None and session.find_workflow(names[target]) is self._workflow:
+            # The same document is still on screen -- a return to the Workflow tab,
+            # an import of another workflow: keep its block, typed settings and
+            # view.
+            self._refresh_canvas(self._selected_block_id, keep_draft=True)
+            return
         self._load_selected_workflow()
 
     def select_workflow(self, name: str) -> None:
@@ -513,6 +522,19 @@ class WorkflowView(QWidget):
 
     def _delete_blocks(self, block_ids) -> None:
         self._edit(BlockDelete(tuple(block_ids)))
+
+    def _on_form_choice_changed(self, name: str) -> None:
+        """Show what follows from a dropdown before Apply: a new Tracking Mode
+        starts at its own step (#1077)."""
+        form = self.param_form.block_form
+        if form is None or self._workflow is None or self._selected_block_id is None:
+            return
+        entries = self.param_form.entries()
+        followed = resolve_block_form_entries(form.block_type, entries, name)
+        if followed == entries:
+            return
+        block = self._workflow.block(self._selected_block_id)
+        self.param_form.show_values(build_block_form(form.block_type, block.params, followed))
 
     def _on_apply_params(self) -> None:
         """"Apply block settings" -- writes the parameter form *and* the save spec

@@ -29,7 +29,7 @@ import numpy as np
 
 from core.benchmark import benchmark_step
 from core.block_kinds import (
-    INVALID_SAMPLE_KEYS, KIND_ORDER_CUT, KIND_OVERALL_LEVEL, KIND_SPECTROGRAM,
+    KIND_ORDER_CUT, KIND_OVERALL_LEVEL, KIND_SPECTROGRAM,
     KIND_SPECTRUM, META_EMPTY_STEPS, META_FRAMES, META_INVALID_SAMPLES, META_SKIPPED_FRAMES,
     META_STEPS, PARAM_ORDERS,
 )
@@ -50,7 +50,8 @@ from signal_processing.dsp.order_cut import (
     compute_tracked_order_cuts, compute_tracked_order_cuts_with_overall_level,
 )
 from signal_processing.dsp.tracking import (
-    TrackingPlan, build_tracking_plan, clean_rpm_profile, require_tracking_triggers,
+    TrackingPlan, build_tracking_plan, clean_rpm_profile, compute_interpolated_rpm,
+    require_tracking_triggers,
 )
 from signal_processing.dsp.spectrogram import compute_tracked_spectrogram_with_window
 from signal_processing.dsp.dc_offset import remove_dc_offset
@@ -156,8 +157,7 @@ def _interpolate_tacho(vib_block: NVHDataBlock, tacho_block: NVHDataBlock, fs: f
     The start is checked first, or the message would blame the rate. Past the
     tacho's last sample its value holds for one tacho step, the usual end of a
     recording; a channel running on beyond that is refused rather than silently cut.
-    A faster tacho is averaged over one step of the channel on the way, or its noise
-    would alias into slow swings of the speed (`_average_tacho`).
+    The arithmetic itself is `compute_interpolated_rpm`.
     """
     vib_times, tacho_times = vib_block.primary_axis.values, tacho_block.primary_axis.values
     if not len(vib_times) or not len(tacho_times):
@@ -174,33 +174,7 @@ def _interpolate_tacho(vib_block: NVHDataBlock, tacho_block: NVHDataBlock, fs: f
             f"Tacho does not cover the channel: '{tacho_block.name}' ends at {tacho_end:.6g}s, "
             f"'{vib_block.name}' at {vib_end:.6g}s."
         )
-    if tacho_fs > fs:
-        return _average_tacho(vib_times, tacho_times, tacho_rpm, fs)
-    return np.interp(vib_times, tacho_times, tacho_rpm)
-
-
-def _average_tacho(vib_times: np.ndarray, tacho_times: np.ndarray, tacho_rpm: np.ndarray,
-                   fs: float) -> np.ndarray:
-    """
-    The mean speed over one step of the channel, centred on each of its instants.
-
-    A window of exactly one step cancels whatever would fold down to a slow swing,
-    the frequencies next to a multiple of `fs`. Hence the difference of the running
-    integral rather than a count of tacho samples: a count would miss that width at
-    a fractional ratio, and at a ratio under 1.5 would not average at all. A window
-    is clipped at the ends of the tacho; past its end the last value holds.
-    """
-    areas = 0.5 * (tacho_rpm[1:] + tacho_rpm[:-1]) * np.diff(tacho_times)
-    integral = np.concatenate(([0.0], np.cumsum(areas)))
-
-    window_start = np.clip(vib_times - 0.5 / fs, tacho_times[0], tacho_times[-1])
-    window_end = np.clip(vib_times + 0.5 / fs, tacho_times[0], tacho_times[-1])
-    width = window_end - window_start
-    inside = width > 0.0
-    averaged = np.full(len(vib_times), float(tacho_rpm[-1]))
-    averaged[inside] = (np.interp(window_end[inside], tacho_times, integral)
-                        - np.interp(window_start[inside], tacho_times, integral)) / width[inside]
-    return averaged
+    return compute_interpolated_rpm(vib_times, tacho_times, tacho_rpm, fs, tacho_fs)
 
 
 _TACHO_KEY = ("tacho_rpm",)
@@ -211,7 +185,7 @@ def _channel_grid(fs: float, n_samples: int, start_time: float) -> Tuple[float, 
     return float(fs), n_samples, start_time
 
 
-def _cleaned_tacho(scratch: Optional[MutableMapping[str, Any]], tacho_rpm: np.ndarray, tacho_fs: float,
+def _cleaned_tacho(scratch: Optional[MutableMapping[Any, Any]], tacho_rpm: np.ndarray, tacho_fs: float,
                    tacho_cleaning: TachoCleaning) -> np.ndarray:
     """The tacho through Tacho cleaning on its own rate, once per bag and cleaning (read-only)."""
     key = _TACHO_KEY + (tacho_cleaning,)
@@ -225,7 +199,7 @@ def _cleaned_tacho(scratch: Optional[MutableMapping[str, Any]], tacho_rpm: np.nd
 
 
 def resolve_and_convert_tacho(vib_block: NVHDataBlock, tacho_block: NVHDataBlock,
-                              scratch: Optional[MutableMapping[str, Any]] = None, *,
+                              scratch: Optional[MutableMapping[Any, Any]] = None, *,
                               tacho_cleaning: TachoCleaning) -> tuple:
     """
     The vibration sampling frequency, and the speed the triggers are placed on:
@@ -584,7 +558,7 @@ def _resolve_start_time(block: NVHDataBlock) -> float:
     return float(times[0]) if len(times) else 0.0
 
 
-def _tracking_plan_for(scratch: Optional[MutableMapping[str, Any]],
+def _tracking_plan_for(scratch: Optional[MutableMapping[Any, Any]],
                        config: Union[OrderTrackingConfig, SpectrogramConfig, OverallLevelConfig],
                        tacho_rpm: Optional[np.ndarray],
                        n_samples: int, fs: float, vib_block: NVHDataBlock) -> TrackingPlan:
@@ -653,7 +627,7 @@ class TrackingScratch:
 
     def resolve_scratch(self, tacho_block: Optional[NVHDataBlock],
                     config: Union[OrderTrackingConfig, SpectrogramConfig, OverallLevelConfig]
-                    ) -> MutableMapping[str, Any]:
+                    ) -> MutableMapping[Any, Any]:
         return self._resolve(tacho_block, config)[0]
 
     def _resolve(self, tacho_block, config):
@@ -696,7 +670,7 @@ class TrackingScratch:
 
 def compute_order_cuts(vib_block: NVHDataBlock, tacho_block: NVHDataBlock,
                        config: OrderTrackingConfig,
-                       scratch: Optional[MutableMapping[str, Any]] = None,
+                       scratch: Optional[MutableMapping[Any, Any]] = None,
                        *, with_overall_level: bool = False,
                        ) -> List[NVHDataBlock]:
     """
@@ -748,30 +722,34 @@ def compute_order_cuts(vib_block: NVHDataBlock, tacho_block: NVHDataBlock,
             orders_to_extract=config.orders_to_extract, order_width=config.order_width,
             fft_size=config.fft_size, window_type=config.window_type, plan=plan,
         )
+        band_blocks = []
     else:
         rpm_axis, order_cuts_dict, levels, residual = compute_tracked_order_cuts_with_overall_level(
             values, fs, config.orders_to_extract, config.order_width,
             config.fft_size, config.window_type,
             f_start=band[0], f_stop=band[1], plan=plan,
         )
+        band_blocks = [
+            build_overall_level_block(
+                vib_block, rpm_axis, levels,
+                tracked_against_speed=True, window_type=overall_level_config.window_type,
+                fft_size=overall_level_config.fft_size, f_start=overall_level_config.f_start,
+                f_stop=overall_level_config.f_stop, effective_band=band,
+                curve_recipe=build_curve_recipe(KIND_OVERALL_LEVEL, asdict(overall_level_config)),
+            ),
+            build_order_residual_block(
+                vib_block, rpm_axis, residual, window_type=config.window_type,
+                fft_size=config.fft_size, orders=config.orders_to_extract,
+                curve_recipe=build_order_residual_curve_recipe(asdict(config)),
+            ),
+        ]
 
     blocks = _timed("result_blocks", build_order_cut_blocks,
         vib_block, rpm_axis, order_cuts_dict,
         window_type=config.window_type, fft_size=config.fft_size,
         curve_recipe=build_order_tracking_curve_recipe(config),
     )
-    if band is not None:
-        blocks.append(build_overall_level_block(
-            vib_block, rpm_axis, levels,
-            tracked_against_speed=True, window_type=overall_level_config.window_type,
-            fft_size=overall_level_config.fft_size, f_start=overall_level_config.f_start, f_stop=overall_level_config.f_stop,
-            effective_band=band, curve_recipe=build_curve_recipe(KIND_OVERALL_LEVEL, asdict(overall_level_config)),
-        ))
-        blocks.append(build_order_residual_block(
-            vib_block, rpm_axis, residual, window_type=config.window_type,
-            fft_size=config.fft_size, orders=config.orders_to_extract,
-            curve_recipe=build_order_residual_curve_recipe(asdict(config)),
-        ))
+    blocks.extend(band_blocks)
     return [_note_invalid_samples(block, vib_block, loss) for block in blocks]
 
 
@@ -821,7 +799,7 @@ def build_invalid_samples_line(blocks: List[NVHDataBlock]) -> Optional[str]:
 
 def compute_spectrogram(vib_block: NVHDataBlock, tacho_block: Optional[NVHDataBlock],
                         config: SpectrogramConfig,
-                        scratch: Optional[MutableMapping[str, Any]] = None) -> NVHDataBlock:
+                        scratch: Optional[MutableMapping[Any, Any]] = None) -> NVHDataBlock:
     """
     Vibration block (and tacho, unless tracking against time) in, one tracked
     waterfall block out.
@@ -911,7 +889,7 @@ def _effective_overall_level_band(config: OverallLevelConfig, fs: float) -> Tupl
 
 def compute_overall_level(vib_block: NVHDataBlock, tacho_block: Optional[NVHDataBlock],
                           config: OverallLevelConfig,
-                          scratch: Optional[MutableMapping[str, Any]] = None) -> NVHDataBlock:
+                          scratch: Optional[MutableMapping[Any, Any]] = None) -> NVHDataBlock:
     """
     Vibration block (and tacho, unless tracking against time) in, one Overall
     Level curve out: the energy of one fixed band per tracking step.

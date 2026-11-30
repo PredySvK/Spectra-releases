@@ -24,4 +24,6 @@ Nastavení vykreslování křivek popisuje [Graph Rendering](topic:settings/grap
 
 Informace při najetí myší a zvýraznění vybrané křivky popisuje [Kurzor a zvýraznění](topic:tools/cursor).
 
+Kliknutím na vzorek křivky v legendě křivku skryjete, dalším kliknutím ji znovu zobrazíte. Skrytou křivku [Cursor Box, Highlight](topic:tools/cursor) a [Track cursor](topic:tools/track_cursor) vynechají, v Evaluation zůstává. Při dalším překreslení grafu — změně jednotky, Formatu nebo Trace filtru či po Refresh — se znovu zobrazí a uložený projekt si ji nepamatuje.
+
 Které části pojmenují každou křivku v legendě, zvolíte pravým tlačítkem v grafu přes **Legend Settings…** ([Legend Settings](topic:graphs/legend_settings)).

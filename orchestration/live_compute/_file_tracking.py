@@ -1,7 +1,7 @@
 """Each source file's own tacho block and TrackingPlan bag inside one worker call."""
 
 import dataclasses
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 
 from orchestration.live_compute._live_result import LiveResult, run_live_compute
 from orchestration.tacho_interpolation import is_tacho_interpolation_line
@@ -21,17 +21,18 @@ class FileTracking:
 
     Lives for one worker call only, so it keeps every file it met -- unlike
     the cross-job bag a live view keeps, which holds only the latest.
+    `held_tachos` (file path -> tacho block) are the tachos the tab already
+    read: a file among them is not read for one again. `shared_scratch` is
+    that cross-job bag: the first file the call meets computes with it, so a
+    Refresh of a tab on one file reuses the TrackingPlan of its last compute.
     """
 
-    def __init__(self):
-        self._tacho_by_path: dict = {}
+    def __init__(self, held_tachos: Optional[Mapping] = None,
+                 shared_scratch: Optional[TrackingScratch] = None):
+        self._tacho_by_path: dict = dict(held_tachos or {})
         self._tracking_by_path: dict = {}
+        self._shared_scratch = shared_scratch
         self._said: set = set()
-
-    def seed_tacho(self, file_path, tacho_block) -> None:
-        """Reuse a tacho block the dock already holds for `file_path`."""
-        if tacho_block is not None:
-            self._tacho_by_path[file_path] = tacho_block
 
     def run(self, request, finder: Optional[Callable] = None):
         """
@@ -44,7 +45,11 @@ class FileTracking:
         tacho_block = self._tacho_by_path.get(file_path)
         if tacho_block is not None and request.tacho_block is None:
             request = dataclasses.replace(request, tacho_block=tacho_block)
-        tracking = self._tracking_by_path.setdefault(file_path, TrackingScratch())
+        tracking = self._tracking_by_path.get(file_path)
+        if tracking is None:
+            first = not self._tracking_by_path and self._shared_scratch is not None
+            tracking = self._shared_scratch if first else TrackingScratch()
+            self._tracking_by_path[file_path] = tracking
         result = run_live_compute(request, finder, tracking)
         if isinstance(result, LiveResult):
             result = self._say_tacho_interpolation_once(result)

@@ -65,6 +65,8 @@ VALID_SWEEP_DIRECTIONS = ("up", "down")
 def allows_format(averaging_type: Optional[str], spectrum_format: str) -> bool:
     """Whether a spectrum averaged by `averaging_type` may be shown in
     `spectrum_format`; None (no averaging, e.g. a spectrogram) shows every one."""
+    if averaging_type is None:
+        return True
     formats = AVERAGING_FORMATS.get(averaging_type)
     return formats is None or spectrum_format in formats
 

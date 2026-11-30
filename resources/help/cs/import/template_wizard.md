@@ -13,6 +13,7 @@ Průvodce má čtyři kroky, pojmenované v řádku nahoře, a dál pustí, jen 
 - **Add files…** přidá další vzorky. Více vzorků ukáže, co se mezi soubory mění, a průvodce nabídne i ostatní soubory stejné přípony ve složce. Vzorek jiné přípony se odmítne s udáním důvodu.
 - **Data kind** říká, co křivky jsou: order cut, spektrum, Overall Level, order residual nebo časový signál. Průvodce to odhadne a uvede buňku, ze které odhadoval.
 - **Origin**, **Values** a **Amplitude in the file** soubor neřekne, proto začínají bez odpovědi (červená hvězdička) a **Next** zůstává vypnuté, dokud neodpovíte. Špatná odpověď by změnila čísla bez jakéhokoli znamení. Values *In dB* se ptají na referenční úroveň; *From the header* se nabízí, jen když hlavička amplitudy říká Peak, RMS nebo Peak-to-Peak.
+- **Format in the file** (jen spektrum): *Linear (g)*, *Power (g²)* nebo *PSD (g²/Hz)*, navrženo podle jednotky v nadpisu. PSD zůstane v grafu jako PSD a jeho amplituda je vždy RMS. Červený řádek varuje, když odpověď odporuje nadpisu; platí ale vaše odpověď.
 - **Channel type**: *Automatic* se řídí jednotkou.
 - Časový signál se ještě ptá, odkud je čas (první sloupec, pevná vzorkovací frekvence, nebo text vybraný v kroku 3).
 
@@ -46,6 +47,6 @@ Každý text kolem křivky (buňky záhlaví, jméno listu, souboru a složky) s
 - **Template name** a **File name pattern** (které soubory šablona čte, např. `*.xlsx`). Jméno vestavěné šablony se odmítne.
 - Tabulka vypisuje každý kanál, který šablona čte, s řádem, jednotkami a počtem bodů.
 - **Advanced** obsahuje volitelnou kontrolu duplicitních křivek (stejný kanál a řád s rovnými hodnotami po převodu na RMS) s volbou ponechat jednu z nich. Běží jen na prvním vzorku.
-- **Save** zapíše šablonu do vaší knihovny a přidá s ní soubory. Vestavěnou šablonu lze uložit jen pod novým jménem (**Save as**). Když byl průvodce otevřen na šabloně projektu, tlačítko je **Apply to project**, případně **Overwrite** / **Save as new**.
+- **Save** zapíše šablonu do vaší knihovny a přidá s ní soubory. Vestavěnou šablonu lze uložit jen pod novým jménem (**Save as**). Když byl průvodce otevřen na šabloně projektu, tlačítko je **Apply to project**, z hlášení o souborech, které neodpovídají šabloně, také **Save as new**. Nové jméno nesmí patřit šabloně, kterou projekt už má.
 
 Viz také: [Import dat](topic:import/intro), [Podporované formáty](topic:import/formats).

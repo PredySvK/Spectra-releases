@@ -1,95 +1,109 @@
-"""Pure decisions for pairing channels dropped on a spectrogram dock."""
+"""Pure decisions for the channels dropped on a spectrogram (#1063)."""
 
 from dataclasses import dataclass
-from typing import Any, Literal, Optional
+from typing import Mapping, Optional, Sequence
 
-from core.channel_types import CHANNEL_TYPE_TACHO
+from core.channel_drop import TACHO_KEY, build_channel_address
 
-
-SpectrogramDropAction = Literal["reject", "replace", "wait", "compute"]
+from orchestration.channel_drop._drop_plan import RECOMPUTE_KEY
+from orchestration.channel_drop._routing import drop_key
 
 
 @dataclass(frozen=True)
-class SpectrogramDropDecision:
-    """The data-only result of routing one channel to a spectrogram."""
+class SpectrogramDropPlan:
+    """What a drop computes on a spectrogram: ``computes`` are the descriptors
+    to compute, in drop order -- a tacho the user dropped rides on the channel
+    it tracks (``TACHO_KEY``); ``of_held`` the ``drop_key``s among them that
+    compute a channel the spectrogram held when the drop came, which land only
+    while it still does; ``messages`` what the log says about the rest."""
 
-    action: SpectrogramDropAction
-    vib_block: Any = None
-    tacho_block: Any = None
+    computes: tuple[dict, ...] = ()
+    of_held: frozenset = frozenset()
     messages: tuple[str, ...] = ()
 
-    @property
-    def is_rejected(self) -> bool:
-        return self.action == "reject"
 
-    @property
-    def should_compute(self) -> bool:
-        return self.action in ("replace", "compute")
-
-
-def decide_spectrogram_drop(
-    data_block: Any,
-    existing_vib_block: Any,
-    existing_tacho_block: Any,
-    tracking_mode: str,
+def plan_spectrogram_drop(
+    dropped: Sequence[tuple[dict, bool]],
+    held: Sequence[Mapping],
+    capacity: Optional[int],
     *,
-    channel_name: str,
-    measurement_path: Optional[str] = None,
-) -> SpectrogramDropDecision:
-    """Decide how a dropped channel changes a spectrogram's channel pair.
+    kind_name: str,
+) -> SpectrogramDropPlan:
+    """Decide what the pooled channels ``dropped`` -- ``(descriptor, is_tacho)``
+    in drop order -- do to a spectrogram holding the channels ``held`` (their
+    descriptors, ``TACHO_KEY`` included), of an Analysis kind that holds
+    ``capacity`` channels.
 
-    The caller supplies already-read blocks and applies the returned state.
-    This function does not inspect or mutate a dock, log, or dispatch work.
-
-    `measurement_path` is the file of a spectrogram that shows its image
-    without holding the raw channels it was computed from (restored from the
-    Tab cache, ADR §1.178): the channel it lacks is read from there by the
-    compute, so the drop does not wait for it -- and, as with a channel it
-    held, a channel of another file is refused when that one is needed.
+    - A channel the spectrogram holds (the plan marked it a recompute) is
+      computed again, with the tacho the user dropped onto it, if any.
+    - A new channel is taken, the first ``capacity`` in drop order; the rest
+      are logged. At the limit a new one replaces the oldest when it lands,
+      and a held channel it pushes out is not computed again.
+    - A tacho is one the user drops onto a channel: it rides on the new
+      channel the drop brings, else on the channels held, which are computed
+      again against it. A tacho of another file than its channel is refused.
+      Onto an empty spectrogram, with no other channel in the drop, a tacho is
+      a channel of its own -- as when it is opened. One tacho per drop.
     """
-    channel_type = data_block.channel_type
-    is_tacho = channel_type == CHANNEL_TYPE_TACHO
-    other = existing_vib_block if is_tacho else existing_tacho_block
-    source_path = data_block.source.file_path
-    # The channel the dock lacks, still to be read from its measurement.
-    reads_other = (other is None and measurement_path is not None
-                   and (is_tacho or tracking_mode == "rpm"))
-    other_path = other.source.file_path if other is not None else (
-        measurement_path if reads_other else None)
-
-    if other_path is not None and other_path != source_path:
-        return SpectrogramDropDecision(
-            "reject",
-            existing_vib_block,
-            existing_tacho_block,
-            (
-                f"ERROR: '{channel_name}' comes from a different file than the channel already "
-                "on this spectrogram. Vibration and tacho must come from the same measurement.",
-            ),
-        )
-
     messages: list[str] = []
-    vib_block = existing_vib_block
-    tacho_block = existing_tacho_block
+    held_by_key = {drop_key(desc): desc for desc in held}
 
-    if is_tacho:
-        if existing_tacho_block is not None:
-            messages.append(f"SYSTEM: Replacing previous tacho channel with '{channel_name}'.")
-        tacho_block = data_block
-        if vib_block is None and not reads_other:
-            messages.append("SYSTEM: Tacho registered. Drop a vibration channel to build the waterfall.")
-            return SpectrogramDropDecision("wait", vib_block, tacho_block, tuple(messages))
-        messages.append("SYSTEM: Tacho registered. Computing waterfall...")
-    else:
-        if existing_vib_block is not None:
-            messages.append(f"SYSTEM: Replacing previous spectrogram channel with '{channel_name}'.")
-        vib_block = data_block
+    recomputes = []
+    for desc, _is_tacho in dropped:
+        if not desc.get(RECOMPUTE_KEY):
+            continue
+        held_tacho = held_by_key.get(drop_key(desc), {}).get(TACHO_KEY)
+        recomputes.append({TACHO_KEY: held_tacho, **desc} if held_tacho and not desc.get(TACHO_KEY) else desc)
+    channels = [desc for desc, is_tacho in dropped if not desc.get(RECOMPUTE_KEY) and not is_tacho]
+    tachos = [desc for desc, is_tacho in dropped if not desc.get(RECOMPUTE_KEY) and is_tacho]
+    if not channels and not held and not recomputes and tachos:
+        channels.append(tachos.pop(0))
 
-    if tracking_mode == "rpm" and tacho_block is None and not reads_other:
-        messages.append("SYSTEM: Vibration loaded. Drop a tacho channel to build the waterfall.")
-        return SpectrogramDropDecision("wait", vib_block, tacho_block, tuple(messages))
+    taken = channels if capacity is None else channels[:capacity]
+    if len(channels) > len(taken):
+        messages.append(f"WARN: {kind_name} holds {capacity} channel(s); not added: "
+                        f"{_names(channels[len(taken):])}.")
+    if taken and capacity is not None and len(held) + len(taken) > capacity:
+        messages.append(f"SYSTEM: Replacing previous spectrogram channel with '{taken[-1]['channel_name']}'.")
+        # The held channels the new ones push out are not computed again.
+        evicted = {drop_key(desc) for desc in held[:len(held) + len(taken) - capacity]}
+        recomputes = [desc for desc in recomputes if drop_key(desc) not in evicted]
 
-    action = "replace" if (is_tacho and existing_tacho_block is not None) or (
-        not is_tacho and (existing_vib_block is not None or measurement_path is not None)
-    ) else "compute"
-    return SpectrogramDropDecision(action, vib_block, tacho_block, tuple(messages))
+    of_held: list[dict] = []
+    if tachos:
+        tacho = tachos[0]
+        if len(tachos) > 1:
+            messages.append(f"WARN: {kind_name} tracks a channel against one tacho; not added: "
+                            f"{_names(tachos[1:])}.")
+        if taken:
+            taken = [_tracked(desc, tacho, messages) or desc for desc in taken]
+        elif recomputes:
+            recomputes = [_tracked(desc, tacho, messages) or desc for desc in recomputes]
+        else:
+            # Nothing else in the drop: the channels held are computed again against it.
+            of_held = [desc for desc in (_tracked(build_channel_address(dict(held_desc)), tacho, messages)
+                                         for held_desc in held) if desc is not None]
+
+    computes = (*recomputes, *of_held, *taken)
+    return SpectrogramDropPlan(
+        computes=computes,
+        of_held=frozenset(drop_key(desc) for desc in (*recomputes, *of_held)),
+        messages=tuple(messages))
+
+
+def _tracked(desc: dict, tacho: Mapping, messages: list[str]) -> Optional[dict]:
+    """``desc`` tracked against the dropped ``tacho``; None, and the refusal
+    in ``messages``, when the tacho is of another file."""
+    name = tacho["channel_name"]
+    if tacho["file_path"] != desc["file_path"]:
+        messages.append(
+            f"ERROR: '{name}' comes from a different file than the channel already on this spectrogram. "
+            "Vibration and tacho must come from the same measurement.")
+        return None
+    if desc.get(TACHO_KEY):
+        messages.append(f"SYSTEM: Replacing previous tacho channel with '{name}'.")
+    return {**desc, TACHO_KEY: {"channel_name": name, "channel_index": int(tacho["channel_index"])}}
+
+
+def _names(descriptors) -> str:
+    return ", ".join(desc["channel_name"] for desc in descriptors)

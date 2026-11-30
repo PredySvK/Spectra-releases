@@ -14,13 +14,17 @@ in English.
 
 import os
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
+from core.project_model import NVHProject
 from io_modules.project_folder import ProjectFolderListing
 from io_modules.project_store import (
     CACHE_DIR_NAME, adopt_untitled_scan_caches, cache_folder, names_a_cache_subfolder,
     project_files_in, project_folder, scan_cache_folder, tab_cache_folder)
 from io_modules.tab_cache import resolve_tab_cache_path
+
+if TYPE_CHECKING:
+    from session.project import CacheAdopter
 
 _CHANGED_MEANWHILE = (
     "The project's result sets changed while they were being copied "
@@ -81,16 +85,24 @@ class ProjectFolderCopy:
     kept_workbooks: Tuple[str, ...] = ()
 
     @property
-    def result_set_count(self) -> int:
-        return len(self.relabels) if self.keep_result_sets else 0
-
-    @property
-    def destinations(self) -> List[str]:
-        return [destination for _source, destination in self.copies + self.workbook_copies]
+    def every_copy(self) -> List[Tuple[str, str]]:
+        """Every (source, destination) the copy job makes: the result sets, then the workbooks."""
+        return list(self.copies + self.workbook_copies)
 
 
 class ProjectFolderMixin:
     """Project folder copy planning and the one-folder-one-project rule, mixed into ProjectSession."""
+
+    # What this mixin reads from ProjectSession (and ResultSetsMixin), declared
+    # for the type checker.
+    _project: NVHProject
+    _path: Optional[str]
+    _cache_adopter: Optional["CacheAdopter"]
+    _result_set_commits: int
+
+    if TYPE_CHECKING:
+        @property
+        def _saved_path(self) -> str: ...
 
     # ---- first save of an Untitled project -------------------
 
@@ -109,10 +121,10 @@ class ProjectFolderMixin:
         """
         roots = list(self._project.data_roots)
         if self._cache_adopter is not None:
-            self._cache_adopter(self._path, roots)
+            self._cache_adopter(self._saved_path, roots)
             return
         try:
-            adopt_untitled_scan_caches(self._path, roots)
+            adopt_untitled_scan_caches(self._saved_path, roots)
         except OSError:
             pass
 
@@ -131,7 +143,7 @@ class ProjectFolderMixin:
         if not self._moves_folder(new_path):
             return ProjectFolderListingRequest(project_path=new_path)
         return ProjectFolderListingRequest(
-            project_path=new_path, moves_folder=True, source_path=self._path,
+            project_path=new_path, moves_folder=True, source_path=self._saved_path,
             result_set_files=tuple(rs.file for rs in self._project.result_sets),
             fingerprint=self._result_set_fingerprint())
 
@@ -198,8 +210,10 @@ class ProjectFolderMixin:
         # compute. Names are relative to `cache/tabs/`, so they
         # stay valid; kept whatever the user chose for result sets.
         old_tabs, new_tabs = tab_cache_folder(request.source_path), tab_cache_folder(new_path)
-        copies.extend((resolve_tab_cache_path(old_tabs, name), resolve_tab_cache_path(new_tabs, name))
-                      for name in listing.tab_cache_names)
+        for name in listing.tab_cache_names:
+            old_tab, new_tab = resolve_tab_cache_path(old_tabs, name), resolve_tab_cache_path(new_tabs, name)
+            if old_tab is not None and new_tab is not None:  # the listing only names valid ones
+                copies.append((old_tab, new_tab))
 
         workbook_copies, kept_workbooks = [], []
         new_folder = project_folder(new_path)

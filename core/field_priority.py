@@ -2,28 +2,18 @@
 # FILE: core/field_priority.py
 # =====================================================================
 """
-Edits of an ordered field selection -- the one set of helpers behind every
+Edits of an ordered key selection -- the one set of helpers behind every
 window of checkbox + Priority rows (Cursor Settings, Track cursor Settings,
 Legend Settings, Configure Filters -- all drawn by `gui.dialogs.priority_grid`).
 
-A selection is any frozen dataclass whose `fields` is the tuple of enabled
-keys, first Priority first (`CursorConfig`, `LegendConfig`). Priority is the
-key's position, so tick / move / set-order all just reshape the tuple; every
-helper returns the same type it was given (`dataclasses.replace`). The reorder
-rule itself works on a plain key tuple (`with_key_order`, `move_key`), so the
-Filter card's columns, which carry more than a key, reorder by it too. The
-Default column's rules (`with_default`, `ordered_defaults`) sit here as well.
+A selection is the tuple of enabled keys, first Priority first (the `fields`
+of `CursorConfig`, `LegendConfig`; a Filter card's column keys). Priority is the
+key's position, so tick / move / set-order all just reshape the tuple
+(`with_key`, `with_key_order`, `move_key`). The Default column's rules
+(`with_default`, `ordered_defaults`) sit here as well.
 """
 
-from dataclasses import replace
-from typing import Protocol, Tuple, TypeVar
-
-
-class FieldSelection(Protocol):
-    fields: Tuple[str, ...]
-
-
-S = TypeVar("S", bound=FieldSelection)
+from typing import Tuple
 
 
 def with_key(keys: Tuple[str, ...], key: str, on: bool) -> Tuple[str, ...]:
@@ -36,16 +26,9 @@ def with_key(keys: Tuple[str, ...], key: str, on: bool) -> Tuple[str, ...]:
     return keys
 
 
-def with_field(selection: S, key: str, on: bool) -> S:
-    """Tick (append at the end, last Priority) or untick `key`; a no-op if already so."""
-    fields = with_key(selection.fields, key, on)
-    return selection if fields == selection.fields else replace(selection, fields=fields)
-
-
 def with_key_order(keys: Tuple[str, ...], key: str, position: int) -> Tuple[str, ...]:
     """`keys` with `key` moved to 1-based `position`: it takes the slot, the keys from there on
-    shift one later, out-of-range numbers clamp to the ends. The one Priority rule -- the field
-    selections below and the Filter card's columns (`core.filter_card_config`) both go through it.
+    shift one later, out-of-range numbers clamp to the ends. The one Priority rule.
     `keys` unchanged when `key` is not in it."""
     if key not in keys:
         return keys
@@ -59,18 +42,6 @@ def move_key(keys: Tuple[str, ...], key: str, delta: int) -> Tuple[str, ...]:
     if key not in keys:
         return keys
     return with_key_order(keys, key, keys.index(key) + 1 + delta)
-
-
-def with_field_order(selection: S, key: str, position: int) -> S:
-    """Move enabled `key` to 1-based `position` (`with_key_order`); the same selection when nothing moves."""
-    fields = with_key_order(selection.fields, key, position)
-    return selection if fields == selection.fields else replace(selection, fields=fields)
-
-
-def move_field(selection: S, key: str, delta: int) -> S:
-    """Nudge `key` by `delta` places (the arrows); a nudge past either end returns the same selection."""
-    fields = move_key(selection.fields, key, delta)
-    return selection if fields == selection.fields else replace(selection, fields=fields)
 
 
 # -- the Default column (Configure Filters §1.56, Legend Settings plot §1.298) --

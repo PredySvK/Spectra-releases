@@ -23,18 +23,18 @@ view_models.import_template -- the import wizard's state and preview, without Qt
   Next or Save is off (`resolve_step_problem`). build_sample_preview: its
   preview of every sample, pure for a worker (`SamplePreview`: a tab per file
   and sheet, every channel, the skipped sheets and what the headings state).
-- Step 3 of TemplateWizard (#1033): a chip's own cuts -- `build_cut_offers` / `build_word_cut_offer` offer the cuts that
-  fit every sample, `TemplateWizard.set_chip_cuts` keeps them (the template's text sources carry them), the
-  preview splits the chips by them (`build_sample_preview(..., cuts)`).
-- Step 3 of TemplateWizard (#1031): `SamplePreview.chips` (`SampleChips`) are
-  every channel's texts split into chips and how each chip changes across the
-  samples (CHIP_*); `SampleRoles` are the roles the user gives the chips
-  (guessed first, `TemplateWizard.apply_chip_suggestion`). `resolve_channel_roles`
-  is what they make of one channel, `resolve_chip_marks` the chips with a role
-  in one text, `resolve_name_joins` which name chips keep the text between them.
-  A text whose chip count varies is counted from the start or from the end
-  (`resolve_chip_anchor`); `resolve_chip_kinds` / `resolve_role_ref` say which
-  roles take a chip of one channel's text, whichever end they count from.
+- RoleSlots (`TemplateWizard.slots`, #1031-#1033, #1040): all of step 3 -- the
+  roles the chips take (`SampleRoles`, guessed first from how each chip of
+  `SamplePreview.chips` changes across the samples, CHIP_*), the chips' own
+  cuts, the selected channel. The GUI names a chip as it is shown (`ShownChip`)
+  or by its place in a slot; RoleSlots counts it from the start or the end and
+  matches it in that channel's text. What step 3 draws is `resolve_view()`
+  (`RolesView`), `resolve_sheet_texts` and `resolve_text` (`TextView`); the field
+  and cut dialogs get `FieldAsk` (`FieldOffer`, `build_metadata_field`) and
+  `CutAsk` (`CutOffer`). Its listener is told ROLES_*.
+- ChannelPreview: the table of steps 3 and 4, one row per channel with what the
+  template makes of it (`RolesView.channel_preview`, `build_read_channel_preview`
+  for step 4: what the reader read, with the skipped sheets and misfit files).
 
 What does NOT belong here: Qt widgets and colours (gui/), reading the sample
 or writing the template file (io_modules/import_template).
@@ -52,26 +52,30 @@ from view_models.import_template._edit_summary import (
     build_template_edit_summary,
 )
 from view_models.import_template._ending import (
-    ACTION_OVERWRITE,
+    ACTION_APPLY,
     ACTION_SAVE,
     ACTION_SAVE_AS_NEW,
     ENDING_LIBRARY,
     ENDING_MISFIT,
     ENDING_PROJECT,
     SAVED_NEW,
-    SAVED_OVERWRITE,
+    SAVED_APPLIED,
     WizardEnding,
 )
-from view_models.import_template._chip_cuts import (
-    CutOffer,
-    SourceCuts,
-    apply_chip_cuts,
-    build_cut_offers,
-    build_word_cut_offer,
-    resolve_chip_values,
-    resolve_cut_label,
-    resolve_cut_pieces,
-    resolve_default_offer,
+from view_models.import_template._channel_preview import ChannelPreview, build_read_channel_preview
+from view_models.import_template._chip_cuts import CutOffer
+from view_models.import_template._role_slots import (
+    CHIP_ONE_VALUE,
+    ROLES_CHANGED,
+    ROLES_CUT,
+    ROLES_REFUSED,
+    ROLES_SELECTED,
+    CutAsk,
+    FieldAsk,
+    RoleSlots,
+    RolesView,
+    ShownChip,
+    TextView,
 )
 from view_models.import_template._sample_chips import (
     CHIP_BETWEEN_FILES,
@@ -80,19 +84,10 @@ from view_models.import_template._sample_chips import (
     CHIP_MISSING,
     CHIP_ROLE_KINDS,
     CHIP_SAME,
-    ChannelTexts,
-    ChipChange,
     FieldOffer,
     SampleChips,
     SampleRoles,
-    build_field_offer,
     build_metadata_field,
-    resolve_channel_roles,
-    resolve_chip_anchor,
-    resolve_chip_kinds,
-    resolve_chip_marks,
-    resolve_name_joins,
-    resolve_role_ref,
 )
 from view_models.import_template._sample_preview import (
     NOT_BY_SHEET_RULE,
@@ -107,10 +102,12 @@ from view_models.import_template._sample_preview import (
 from view_models.import_template._wizard import (
     QUESTION_AMPLITUDE,
     QUESTION_CHANNEL_TYPE,
+    QUESTION_SOURCE_FORMAT,
     QUESTION_DATA_KIND,
     QUESTION_ORIGIN,
     QUESTION_TIME,
     QUESTION_VALUES,
+    STALE_PREVIEW,
     STEP_CHECK,
     STEP_ROLES,
     STEP_SAMPLES,
@@ -127,35 +124,32 @@ from view_models.import_template._wizard import (
     resolve_name_suggestion,
 )
 __all__ = [
+    "STALE_PREVIEW",
+    "ChannelPreview",
+    "build_read_channel_preview",
     "CHIP_BETWEEN_FILES",
     "CHIP_BETWEEN_SHEETS",
     "CHIP_IN_COLUMNS",
     "CHIP_MISSING",
     "CHIP_ROLE_KINDS",
     "CHIP_SAME",
-    "ChannelTexts",
-    "ChipChange",
+    "CHIP_ONE_VALUE",
+    "ROLES_CHANGED",
+    "ROLES_CUT",
+    "ROLES_REFUSED",
+    "ROLES_SELECTED",
+    "CutAsk",
+    "CutOffer",
+    "FieldAsk",
+    "FieldOffer",
+    "RoleSlots",
+    "RolesView",
     "SampleChips",
     "SampleRoles",
-    "FieldOffer",
-    "build_field_offer",
+    "ShownChip",
+    "TextView",
     "build_metadata_field",
-    "resolve_channel_roles",
-    "CutOffer",
-    "SourceCuts",
-    "apply_chip_cuts",
-    "build_cut_offers",
-    "build_word_cut_offer",
-    "resolve_chip_values",
-    "resolve_cut_label",
-    "resolve_cut_pieces",
-    "resolve_default_offer",
-    "resolve_chip_anchor",
-    "resolve_chip_kinds",
-    "resolve_chip_marks",
-    "resolve_name_joins",
-    "resolve_role_ref",
-    "ACTION_OVERWRITE",
+    "ACTION_APPLY",
     "ACTION_SAVE",
     "ACTION_SAVE_AS_NEW",
     "ENDING_LIBRARY",
@@ -167,12 +161,13 @@ __all__ = [
     "NOT_BY_SHEET_RULE",
     "QUESTION_AMPLITUDE",
     "QUESTION_CHANNEL_TYPE",
+    "QUESTION_SOURCE_FORMAT",
     "QUESTION_DATA_KIND",
     "QUESTION_ORIGIN",
     "QUESTION_TIME",
     "QUESTION_VALUES",
     "SAVED_NEW",
-    "SAVED_OVERWRITE",
+    "SAVED_APPLIED",
     "STEP_CHECK",
     "STEP_ROLES",
     "STEP_SAMPLES",

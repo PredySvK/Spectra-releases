@@ -83,7 +83,6 @@ class _CacheLoadResult:
     cache remembers from the ingest that reached this folder through its root.
     """
     runs: Dict[str, MeasurementRunIndex] = field(default_factory=dict)
-    schema_master: dict = field(default_factory=dict)
     metadata_is_stale: bool = False
     parent_source: Optional[str] = None
     # Why the cache was not usable as a whole, when that is worth telling the user.
@@ -231,8 +230,8 @@ def _scan_folder(directory_path: str, cache_dir: Optional[str],
     stale_files = [path for path in discovered_files if path not in cached_runs]
 
     if cached_runs and not stale_files and not cached.metadata_is_stale:
-        return ([cached_runs[path] for path in discovered_files],
-                cached.schema_master, (), tuple(messages))
+        runs = [cached_runs[path] for path in discovered_files]
+        return runs, generate_baseline_schema_master(runs), (), tuple(messages)
 
     metadata_lookup = _build_excel_metadata_lookup(
         discovered_files, primary_source, parent_source, fallback_source, messages.append)
@@ -257,18 +256,17 @@ def _scan_folder(directory_path: str, cache_dir: Optional[str],
     indexed_runs = _index_scanned_runs(
         discovered_files, parsed_runs, cached_runs, metadata_lookup, cached.metadata_is_stale)
 
-    # Keep whatever the user customised in the metadata editor and add only
-    # fields that are newly discovered. Regenerating from scratch on every
-    # rescan would silently throw away their labels and visibility flags.
-    schema_master = dict(cached.schema_master or {})
-    for key, definition in generate_baseline_schema_master(indexed_runs).items():
-        schema_master.setdefault(key, definition)
+    # The folder's schema is always inferred from the values it holds now, so
+    # a warm rescan agrees with a cold one. What the user
+    # chose in the Metadata Editor lives in the project and is merged on top
+    # by the schema rule; the cache never stood in for it (#1081).
+    schema_master = generate_baseline_schema_master(indexed_runs)
 
     if cache_dir is not None:
         os.makedirs(cache_dir, exist_ok=True)
 
-    if not _write_workspace_cache(cache_path, indexed_runs, schema_master,
-                                  primary_source, fallback_source, parent_source, import_templates):
+    if not _write_workspace_cache(cache_path, indexed_runs, primary_source,
+                                  fallback_source, parent_source, import_templates):
         # The in-memory scan is still good and is returned as-is; only the
         # on-disk cache is stale. Saying so matters because the next start
         # will silently re-parse the whole folder -- a confusing slowdown
@@ -391,7 +389,7 @@ def _resolve_read_by(import_templates: Optional[Mapping[str, str]], file_path: s
 
 
 def _write_workspace_cache(cache_path: str, indexed_runs: List[MeasurementRunIndex],
-                           schema_master: dict, primary_source: Optional[str] = None,
+                           primary_source: Optional[str] = None,
                            fallback_source: Optional[str] = None,
                            parent_source: Optional[str] = None,
                            import_templates: Optional[Mapping[str, str]] = None) -> bool:
@@ -450,7 +448,6 @@ def _write_workspace_cache(cache_path: str, indexed_runs: List[MeasurementRunInd
 
         composite_package = {
             "_cache_format_version": WORKSPACE_CACHE_FORMAT_VERSION,
-            "_metadata_schema_master": schema_master,
             "_metadata_source_stamps": {
                 "primary": file_stamp(primary_source) if primary_source else None,
                 "fallback": file_stamp(fallback_source) if fallback_source else None,
@@ -525,7 +522,6 @@ def _read_workspace_cache(cache_path: str, active_files: List[str],
             # ChannelMetadata.from_dict()/MeasurementRunIndex. The next
             # _write_workspace_cache() call re-stamps the current version.
             return _cold_miss()
-        schema_master = composite_package.get("_metadata_schema_master", {})
         cached_parent_source = composite_package.get("_parent_metadata_source")
         cached_stamps = composite_package.get("_metadata_source_stamps") or {}
         cache_data = composite_package["_workspace_runs_data"]
@@ -593,7 +589,6 @@ def _read_workspace_cache(cache_path: str, active_files: List[str],
 
         return _CacheLoadResult(
             runs=loaded_runs,
-            schema_master=schema_master,
             metadata_is_stale=metadata_is_stale,
             parent_source=parent_source,
         )

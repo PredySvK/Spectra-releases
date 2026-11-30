@@ -21,7 +21,9 @@ from core.models import READING_WAVEFORM, resolve_channel_reading
 from core.workflow_graph import SaveSpec, Workflow
 from io_modules.data_accessor import DataAccessor
 from io_modules.measurement_files import file_stamp
-from io_modules.result_cache import ChannelBlocks, SourceResult, write_result_shard
+from io_modules.result_cache import (
+    ChannelBlocks, SourceResult, shard_channel_name, write_result_shard,
+)
 from selection.measurement_selection import resolve_run_channel_type, save_spec_allows_channel
 from session.data_pool import run_from_entry
 from signal_processing.workflow import (
@@ -375,12 +377,8 @@ def source_result_from(entry, results: List[tuple], stamp: Optional[dict]) -> So
         mtime_ns=stamp["mtime_ns"] if stamp else entry.mtime_ns,
         excel_metadata=dict(entry.excel_metadata),
         channels=[
-            ChannelBlocks(channel_name=_filed_channel_name(meta, clashing), blocks=blocks)
+            ChannelBlocks(channel_name=shard_channel_name(meta.name, meta.index, clashing),
+                          blocks=blocks)
             for meta, blocks in results if blocks
         ],
     )
-
-
-def _filed_channel_name(meta, clashing: Set[str]) -> str:
-    name = meta.name
-    return f"{name} #{meta.index}" if name in clashing else name

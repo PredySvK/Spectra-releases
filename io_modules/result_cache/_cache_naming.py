@@ -6,7 +6,7 @@ Turns a "Calculate & Save Data" selection into a readable result-set label
 and provides filename-safe sanitization for result cache files.
 """
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 _NOT_FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
 _WHITESPACE_RE = re.compile(r"\s+")

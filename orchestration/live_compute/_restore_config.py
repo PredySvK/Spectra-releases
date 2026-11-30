@@ -1,4 +1,4 @@
-"""The config a restored tab's base curve is computed with."""
+"""The config a restored tab's channels are computed with."""
 
 import dataclasses
 from typing import Any, Mapping, Optional

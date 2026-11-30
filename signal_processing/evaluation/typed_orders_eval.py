@@ -67,6 +67,14 @@ def extract_typed_orders(
     return order_rows_from_spectrogram(block, identity, orders, order_width)
 
 
+def spectrogram_window(block: NVHDataBlock) -> Tuple[str, int]:
+    """The window type and FFT size an rpm spectrogram was computed with."""
+    processing = block.processing
+    if processing is None or processing.fft_size is None:
+        raise ValueError("The spectrogram does not record the window and FFT size it was computed with.")
+    return processing.window_type, processing.fft_size
+
+
 def order_rows_from_spectrogram(
     block: NVHDataBlock,
     identity: CurveIdentity,
@@ -84,8 +92,7 @@ def order_rows_from_spectrogram(
     # NVHDataBlock.spectrogram stores (frequency, z); the moving-band
     # integrator wants one row per rpm step.
     p_canon_matrix = np.asarray(block.values, dtype=np.float64).T
-    fft_size = block.processing.fft_size
-    window_type = block.processing.window_type
+    window_type, fft_size = spectrogram_window(block)
 
     order_cuts = order_cut_from_spectrogram(
         p_canon_matrix, frequencies, rpm_axis, list(orders), float(order_width),

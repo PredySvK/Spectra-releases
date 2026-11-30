@@ -72,7 +72,7 @@ class SelectionDropHandler:
                 [channel.row for channel in channels], what=f"Selection '{name}'")
         else:
             self._workspace.route_channel_drop(
-                dock, descriptors, batch_label=f"Order tracking — Selection '{name}'")
+                dock, descriptors, what=f"Selection '{name}'")
 
     @staticmethod
     def _ask(name: str, count: int) -> bool:

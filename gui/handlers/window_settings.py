@@ -24,7 +24,7 @@ from typing import Callable, Optional
 from PySide6.QtWidgets import QMessageBox, QWidget
 
 from app_context import STARTUP_DIRECTORY_KEY
-from core.settings import SETTING_DEFINITIONS, TOOL_SWITCH_KEYS
+from core.settings import DIALOG_ONLY_KEYS, SETTING_DEFINITIONS, TOOL_SWITCH_KEYS
 from gui.dialogs.dialog_state import is_dialog_geometry_key
 from gui.workspace.workspace_layout import layout_settings_keys
 
@@ -94,7 +94,6 @@ class WindowSettingsHandler:
         self.log_panel = log_panel
         self.parent_widget = parent_widget
         self.explorer_panel = explorer_panel
-        self._parent = parent_widget
         self._applying_panels = False
         self._reactions = self.build_settings_reactions()
         # What this process draws with; a restart setting only needs a restart when it differs.
@@ -151,7 +150,8 @@ class WindowSettingsHandler:
             (frozenset(key for key in SETTING_DEFINITIONS if key.startswith(("global_unit_", "prefix_", "decimals_", "db_reference_"))),
              self._react_to_units),
             (frozenset({"highlight_other_opacity"}), lambda _changed: self.workspace.apply_highlight_opacity()),
-            (frozenset({"track_table_opacity"}), lambda _changed: self.workspace.apply_track_table_opacity()),
+            # The track table opacity is the one setting only its tool's dialog edits.
+            (DIALOG_ONLY_KEYS, lambda _changed: self.workspace.apply_track_table_opacity()),
             (TOOL_SWITCH_KEYS, lambda changed: self.workspace.apply_tool_switches(changed)),
             (_RESTART_KEYS, self._react_to_restart_settings),
         )

@@ -20,7 +20,7 @@ heading cell states before any template override.
 A template splits the texts around a channel (file name, folder, sheet, header rows) into chips (`build_text_chips`, own cuts
 `build_cut_spans`, the number in a chip `resolve_chip_number`) and its roles
 name the chips (`build_chip_roles` is what they make of one channel's texts,
-`resolve_chip_source_text` the text of a source for one channel); a sheet without the heading row is a `SkippedSheet`, not a misfit.
+`resolve_chip_source_text` the text of a source for one channel, `resolve_source_cell` the cell it is in); a sheet without the heading row is a `SkippedSheet`, not a misfit.
 
 What does not belong here: the template's shape (core/import_template), the
 wizard's state (view_models/import_template), or which project holds which
@@ -83,6 +83,7 @@ from io_modules.import_template._table import (
     resolve_linear_values,
     resolve_read_sheets,
     resolve_source_amplitude,
+    resolve_source_cell,
     resolve_source_text,
     resolve_x_factor,
     resolve_x_units,
@@ -97,8 +98,12 @@ from io_modules.import_template._text_chips import (
     build_chip_roles,
     resolve_axis_text,
     build_text_chips,
+    is_same_chip,
     resolve_chip_label,
     resolve_chip_number,
+    resolve_chip_position,
+    resolve_flipped_chip,
+    resolve_missing_text_problem,
     resolve_text_source_label,
 )
 from io_modules.import_template._text_table import TextFormat, resolve_text_format
@@ -147,8 +152,12 @@ __all__ = [
     "resolve_axis_text",
     "resolve_cell_text",
     "resolve_chip_source_text",
+    "is_same_chip",
     "resolve_chip_label",
     "resolve_chip_number",
+    "resolve_chip_position",
+    "resolve_flipped_chip",
+    "resolve_missing_text_problem",
     "resolve_text_source_label",
     "resolve_head_row_count",
     "resolve_header_column",
@@ -160,6 +169,7 @@ __all__ = [
     "resolve_library_folder",
     "resolve_read_sheets",
     "resolve_source_amplitude",
+    "resolve_source_cell",
     "resolve_source_text",
     "resolve_template_cache_key",
     "resolve_template_field_key",

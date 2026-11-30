@@ -40,7 +40,7 @@ or written; a project that still points at one sees it skipped.
 """
 import hashlib
 import json
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping
 
 from selection.parameter_sets import orders_equal
 

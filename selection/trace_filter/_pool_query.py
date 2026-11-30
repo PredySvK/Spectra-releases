@@ -15,7 +15,7 @@ Pure (no Qt), so the rule is testable without a FilterPanel.
 
 from __future__ import annotations
 
-from typing import AbstractSet, Dict, List, Mapping
+from typing import AbstractSet, Dict, Mapping, Tuple
 
 from core.project_model import FilterSelection
 from selection.source_facets import ColumnRule, channel_identity_sort_key
@@ -46,14 +46,14 @@ def resolve_pool_query(selection: FilterSelection, offering: OfferedFacets) -> C
         },
         ranges={key: bounds for key, bounds in selection.checked_ranges.items()
                 if bounds and key in offering.range_fields},
-        channel_identities=(sorted(checked_channels, key=channel_identity_sort_key)
+        channel_identities=(tuple(sorted(checked_channels, key=channel_identity_sort_key))
                             if narrows_channels else None),
     )
 
 
 def _narrowing(offered_by_key: Mapping[str, AbstractSet[str]],
                checked_by_key: Mapping[str, AbstractSet[str]],
-               selection: FilterSelection, offering: OfferedFacets) -> Dict[str, List[str]]:
+               selection: FilterSelection, offering: OfferedFacets) -> Dict[str, Tuple[str, ...]]:
     """The "is this a real narrowing" rule for a metadata or Identity column:
     every offered value (and "(Empty)", when offered) checked, or nothing
     checked, leaves the column out."""
@@ -65,5 +65,5 @@ def _narrowing(offered_by_key: Mapping[str, AbstractSet[str]],
         if not values and not keeps_empty:
             continue
         if values != set(offered) or keeps_empty != offers_empty:
-            selected[key] = sorted(values) + ([EMPTY_FACET_VALUE] if keeps_empty else [])
+            selected[key] = tuple(sorted(values)) + ((EMPTY_FACET_VALUE,) if keeps_empty else ())
     return selected

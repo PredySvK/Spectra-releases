@@ -11,6 +11,7 @@ number and a field whose number has other text around it are why the channel
 does not fit -- a misfit, never a guess.
 """
 
+import itertools
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -43,6 +44,14 @@ def resolve_text_source_label(source) -> str:
     return {SOURCE_SHEET: "the sheet name", SOURCE_FILE_NAME: "the file name", SOURCE_FOLDER: "the folder"}[source.source]
 
 
+def resolve_missing_text_problem(source) -> str:
+    """The problem of a channel without a text of a source (a header row above the top of its sheet), scan and wizard alike."""
+    if source.source == SOURCE_HEADER:
+        return (f"the sheet has no header {source.row_above} row{'s' if source.row_above > 1 else ''} "
+                f"above the heading row")
+    return f"the channel has no {resolve_text_source_label(source)}"
+
+
 def _stripped(text: str, start: int, end: int) -> Optional[Span]:
     while start < end and text[start].isspace():
         start += 1
@@ -55,7 +64,7 @@ def build_chip_spans(text: str, delimiters: str) -> Tuple[Span, ...]:
     """Where the chips of a text are: between the delimiters, stripped, blanks left out."""
     cuts = [match.span() for match in re.finditer(_delimiter_pattern(delimiters), text)] if delimiters else []
     bounds = [0] + [edge for span in cuts for edge in span] + [len(text)]
-    spans = (_stripped(text, start, end) for start, end in zip(bounds[::2], bounds[1::2]))
+    spans = (_stripped(text, start, end) for start, end in zip(bounds[::2], bounds[1::2], strict=True))
     return tuple(span for span in spans if span is not None)
 
 
@@ -92,7 +101,7 @@ def _cut_out_spans(text: str, cuts: Sequence[ChipCut]) -> Tuple[Tuple[Span, ...]
         if cut_out is not None:
             removed.append(cut_out)
     ordered = sorted(points)
-    spans = (_stripped(text, start, end) for start, end in zip(ordered, ordered[1:])
+    spans = (_stripped(text, start, end) for start, end in itertools.pairwise(ordered)
              if not any(first <= start and end <= last for first, last in removed))
     return tuple(span for span in spans if span is not None), tuple(removed), ""
 
@@ -109,6 +118,34 @@ def build_cut_spans(text: str, cuts: Sequence[ChipCut]) -> Tuple[Tuple[Span, ...
 def _resolve_position(position: int, count: int) -> Optional[int]:
     index = position if position >= 0 else count + position
     return index if 0 <= index < count else None
+
+
+def resolve_chip_position(ref: ChipRef, chip_count: int) -> Optional[int]:
+    """
+    The delimiter chip, counted from the start, that a ref takes in a text of
+    `chip_count` chips (the ref may count from the end); None when the text has
+    no such chip. With is_same_chip and resolve_flipped_chip the one place a
+    chip counted from the end is told apart.
+    """
+    return _resolve_position(ref.chip, chip_count)
+
+
+def is_same_chip(ref: ChipRef, other: ChipRef, chip_count: int) -> bool:
+    """Whether two refs take the same chip of a text of `chip_count` chips (one may count from the end)."""
+    if ref == other:
+        return True
+    if ref.source_key != other.source_key or ref.piece != other.piece:
+        return False
+    position = resolve_chip_position(ref, chip_count)
+    return position is not None and position == resolve_chip_position(other, chip_count)
+
+
+def resolve_flipped_chip(ref: ChipRef, chip_count: int) -> Optional[ChipRef]:
+    """The same chip of a text of `chip_count` chips counted from the other end; None when the text has no such chip."""
+    position = resolve_chip_position(ref, chip_count)
+    if position is None:
+        return None
+    return ChipRef(ref.source, ref.row_above, position - chip_count if ref.chip >= 0 else position, ref.piece)
 
 
 @dataclass(frozen=True)
@@ -144,9 +181,13 @@ class TextChips:
 
     def resolve_index(self, ref: ChipRef) -> Optional[int]:
         """Where the chip a ref takes is in `chips`, None when the text has no such chip."""
-        chip = _resolve_position(ref.chip, self.chip_count)
+        chip = resolve_chip_position(ref, self.chip_count)
         return next((number for number, found in enumerate(self.chips)
                      if found.chip == chip and found.piece == ref.piece), None)
+
+    def is_same_chip(self, ref: ChipRef, other: ChipRef) -> bool:
+        """Whether two refs take the same chip of this text (one may count from the end)."""
+        return is_same_chip(ref, other, self.chip_count)
 
 
 def build_text_chips(text: str, source: TextSource) -> TextChips:
@@ -272,8 +313,7 @@ def build_chip_roles(template: ImportTemplate, texts: Mapping[SourceKey, str]) -
         name = _resolve_chip_name(chips, template.channel_name)
         if template.axis is not None:
             text_chips, index = _chip_of(chips, template.axis)
-            if any(ref.source_key == template.axis.source_key and text_chips.resolve_index(ref) == index
-                   for ref in template.channel_name):
+            if any(text_chips.is_same_chip(ref, template.axis) for ref in template.channel_name):
                 raise _Misfit("the axis chip is also a part of the name, so the axis would be in the name twice")
             axis = resolve_axis_text(text_chips.chips[index].text)
             if not _AXIS_RE.match(axis):

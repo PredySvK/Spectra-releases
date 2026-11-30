@@ -8,32 +8,36 @@ save. Each step says why Next (or Save) is off (`resolve_step_problem`); the
 problems of the earlier steps still count. Until the chips of the texts are
 known the channel name is the whole header text (the heading cell, or the row
 above it for X/Y pairs); then the roles of step 3 (#1031) are guessed from how
-the chips change, and the user corrects them.
+the chips change, and the user corrects them -- all of step 3 is `slots`
+(RoleSlots), which the template is built from.
 """
 
 import dataclasses
-import fnmatch
 import os
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.import_template import (
     AMPLITUDE_FROM_HEADER, DATA_KIND_ORDER_CUT, DATA_KIND_SPECTRUM, DATA_KIND_TIME_SIGNAL,
     LAYOUT_SHARED_X, LAYOUT_SINGLE_CURVE, LAYOUT_XY_PAIRS, SOURCE_HEADER, ROLE_ORDER, ROLE_SAMPLE_RATE, SHEETS_ALL, ChipRef,
-    ChipCut, ChipCuts, ImportTemplate, MetadataField, TextSource,
+    ImportTemplate, TextSource,
+)
+from core.source_amplitude import SOURCE_AMPLITUDE_RMS
+from core.source_format import (
+    SOURCE_FORMAT_LINEAR, SOURCE_FORMAT_POWER, SOURCE_FORMAT_PSD, resolve_stated_source_format,
 )
 from core.units import get_compatible_options
 from io_modules.import_template import (
     HZ_PER_UNIT, RPM_PER_UNIT, SECONDS_PER_UNIT, SampleRead, TextFormat, Workbook, build_text_format,
-    read_builtin_templates, resolve_cell_text, resolve_chip_label, resolve_header_unit, resolve_heading_row, resolve_read_sheets,
-    resolve_template_name_fit, resolve_text_source_label,
+    read_builtin_templates, resolve_cell_text, resolve_header_unit, resolve_heading_row, resolve_read_sheets,
+    resolve_template_name_fit,
 )
 from io_modules.number_pairs import read_number_pairs
-from view_models.import_template._chip_cuts import SourceCuts, apply_chip_cuts
+from view_models.import_template._chip_cuts import apply_chip_cuts
+from view_models.import_template._role_slots import RoleContext, RoleSlots
 from view_models.import_template._duplicates import DuplicateGroup, build_template_keeping, resolve_kept_copies
 from view_models.import_template._sample_chips import (
-    CHIP_ROLE_KINDS, SampleChips, SampleRoles, resolve_chip_anchor, resolve_chip_texts, resolve_order_role,
-    resolve_role_suggestion,
+    CHIP_ROLE_KINDS, SampleRoles, resolve_chip_texts, resolve_order_role,
 )
 from view_models.import_template._sample_preview import SamplePreview
 
@@ -102,6 +106,7 @@ QUESTION_DATA_KIND = "data_kind"
 QUESTION_ORIGIN = "origin"
 QUESTION_VALUES = "values"
 QUESTION_AMPLITUDE = "amplitude"
+QUESTION_SOURCE_FORMAT = "source_format"
 QUESTION_CHANNEL_TYPE = "channel_type"
 QUESTION_TIME = "time"
 
@@ -111,7 +116,7 @@ TIME_FIXED_RATE = "fixed_rate"
 TIME_RATE_FROM_TEXT = "rate_from_text"
 TIME_SOURCES = (TIME_FROM_COLUMN, TIME_FIXED_RATE, TIME_RATE_FROM_TEXT)
 
-_STALE_PREVIEW = "The preview of the samples as they stand is still being read."
+STALE_PREVIEW = "The preview of the samples as they stand is still being read."
 
 
 @dataclass(frozen=True)
@@ -120,11 +125,14 @@ class SampleAnswers:
     What the user knows and the file cannot tell. `simulated` None and
     `amplitude` blank are unanswered: there is no default, a wrong one would
     change the numbers unnoticed. `amplitude` is one of FILE_AMPLITUDES.
+    `source_format` is what a spectrum holds (Source format); it is proposed
+    from the heading's unit, and a PSD is always RMS whatever `amplitude` says.
     """
 
     data_kind: str = DATA_KIND_ORDER_CUT
     simulated: Optional[bool] = None
     amplitude: str = ""
+    source_format: str = SOURCE_FORMAT_LINEAR
     values_in_db: bool = False
     db_reference: float = 0.0
     channel_type: str = ""
@@ -173,6 +181,23 @@ def resolve_name_suggestion(paths: Sequence[str]) -> Tuple[str, str]:
     return (prefix.strip(" _-") or stems[0]), f"{prefix}*{tail}{suffix}"
 
 
+_FORMAT_NAMES = {SOURCE_FORMAT_LINEAR: "Linear", SOURCE_FORMAT_POWER: "Power", SOURCE_FORMAT_PSD: "PSD"}
+
+
+def _guess_source_format(heading: tuple) -> Tuple[str, str]:
+    """
+    The Source format the units of a heading row state, with the cell that
+    states it: PSD before Power (a "g²/Hz" column beside a "g²" one is a
+    density's export), blank for a heading whose units state neither.
+    """
+    stated = [(resolve_stated_source_format(resolve_header_unit(cell)), resolve_cell_text(cell)) for cell in heading]
+    for source_format in (SOURCE_FORMAT_PSD, SOURCE_FORMAT_POWER):
+        cell = next((text for said, text in stated if said == source_format), None)
+        if cell is not None:
+            return source_format, cell
+    return "", ""
+
+
 def _guess_data_kind(x_cell) -> str:
     """The data kind an X heading cell's unit suggests (s: time signal, Hz: spectrum, a speed: order cut), blank for none."""
     unit = resolve_header_unit(x_cell).lower()
@@ -188,28 +213,29 @@ class TemplateWizard:
     The samples (`samples`, in order; every one has the first one's suffix),
     the step 1 `answers`, the step 2 `table` and the template they make
     (`template`). `revision` counts the changes of the samples, so a result
-    computed on them can tell it still holds.
+    computed on them can tell it still holds. Step 3 is `slots`.
     """
 
     def __init__(self, reads: Sequence[SampleRead], more: Iterable[str] = (),
                  template: Optional[ImportTemplate] = None):
         self.samples: Tuple[Workbook, ...] = ()
         self.revision = 0
-        self.refusals: Tuple[str, ...] = ()
+        self._refusals: Tuple[str, ...] = ()
+        # A sample its read again failed for: its path -> (the text format asked for, why it failed).
+        self._failed_rereads: Dict[str, Tuple[TextFormat, str]] = {}
         self.more_samples = tuple(more)
         self.answers = SampleAnswers()
         self.table = TableChoices()
         self.layout_guess = LAYOUT_SINGLE_CURVE
         self.data_kind_guess: Tuple[str, str] = ("", "")
+        self.source_format_guess: Tuple[str, str] = ("", "")
         self._layout_chosen = False
-        self.roles: Optional[SampleRoles] = None
-        self._roles_chosen = False
-        self.cuts: SourceCuts = ()
+        self.slots = RoleSlots(self._role_context)
         self._name: Optional[Tuple[str, str]] = None
         # What the template carries and no step asks: the channels the duplicate check left out, the speed channel.
         self.skipped_columns: Tuple[Tuple[str, int], ...] = ()
         self.speed_channel = ""
-        # The name of the template loaded for editing: Overwrite keeps it, Save as new leaves it.
+        # The name of the template loaded for editing: Apply keeps it, Save as new leaves it.
         self.original_name = template.name if template is not None else ""
         self.add_samples(reads)
         if template is not None:
@@ -258,8 +284,16 @@ class TemplateWizard:
             accepted.append(path)
         return tuple(accepted), tuple(refused)
 
+    @property
+    def refusals(self) -> Tuple[str, ...]:
+        """Why the last files added or removed were not, and every sample that cannot be read with the text format."""
+        return self._refusals + tuple(
+            f"{os.path.basename(sample.path)} cannot be read again with the new text format: {problem}. "
+            f"Close it where it is open and change the text format again, or remove it."
+            for sample, problem in self._resolve_unread_samples())
+
     def refuse(self, refusals: Sequence[str]) -> None:
-        self.refusals = tuple(refusals)
+        self._refusals = tuple(refusals)
 
     def add_samples(self, reads: Sequence[SampleRead]) -> None:
         """Adds the samples read; one that could not be read is a refusal. The first sample is guessed on."""
@@ -267,7 +301,7 @@ class TemplateWizard:
         known = {os.path.normcase(path) for path in self.sample_paths}
         added = [read.workbook for read in reads
                  if read.workbook is not None and os.path.normcase(read.path) not in known]
-        self.refusals = self.refusals + tuple(f"{os.path.basename(read.path)} cannot be read: {read.problem}"
+        self._refusals = self._refusals + tuple(f"{os.path.basename(read.path)} cannot be read: {read.problem}"
                                               for read in reads if read.workbook is None)
         if not added:
             return
@@ -281,11 +315,20 @@ class TemplateWizard:
         if len(self.samples) <= 1:
             return "The wizard needs a sample: add another file before removing this one."
         self.samples = tuple(sample for sample in self.samples if os.path.normcase(sample.path) != os.path.normcase(path))
+        self._failed_rereads.pop(os.path.normcase(path), None)
         self.revision += 1
         return ""
 
-    def replace_samples(self, reads: Sequence[SampleRead]) -> None:
-        """The samples read again with another text format; the choices are unchanged."""
+    def replace_samples(self, reads: Sequence[SampleRead], text_format: TextFormat) -> None:
+        """
+        The samples read again with another `text_format`; the choices are unchanged.
+        One that cannot be read keeps what it was read with and is not read with this format again.
+        """
+        for read in reads:
+            if read.workbook is None:
+                self._failed_rereads[os.path.normcase(read.path)] = (text_format, read.problem)
+            else:
+                self._failed_rereads.pop(os.path.normcase(read.path), None)
         by_path = {os.path.normcase(read.path): read.workbook for read in reads if read.workbook is not None}
         self.samples = tuple(by_path.get(os.path.normcase(sample.path), sample) for sample in self.samples)
         self.revision += 1
@@ -299,10 +342,24 @@ class TemplateWizard:
     def resolve_text_format_to_read(self) -> Optional[TextFormat]:
         """
         The text format to read the samples again with, None when every one was
-        read with what the template says (an override, else its own detected).
+        read with what the template says (an override, else its own detected)
+        or its read with it already failed: a failed read is not tried again
+        until the text format changes.
         """
         wanted = build_text_format(self.template)
-        return wanted if any(_is_reread_needed(sample, wanted) for sample in self.samples) else None
+        unread = {os.path.normcase(sample.path) for sample, _problem in self._resolve_unread_samples()}
+        return wanted if any(_is_reread_needed(sample, wanted) and os.path.normcase(sample.path) not in unread
+                             for sample in self.samples) else None
+
+    def _resolve_unread_samples(self) -> Tuple[Tuple[Workbook, str], ...]:
+        """Each sample that still has another text format because its read with the template's failed, and why."""
+        wanted = build_text_format(self.template)
+        unread = []
+        for sample in self.samples:
+            failed = self._failed_rereads.get(os.path.normcase(sample.path))
+            if failed is not None and failed[0] == wanted and _is_reread_needed(sample, wanted):
+                unread.append((sample, failed[1]))
+        return tuple(unread)
 
     def _guess(self) -> None:
         """The first guess on the first sample: heading row, column layout and data kind."""
@@ -321,6 +378,10 @@ class TemplateWizard:
             if kind:
                 self.data_kind_guess = (kind, text)
                 self.answers = dataclasses.replace(self.answers, data_kind=kind)
+            source_format, cell = _guess_source_format(rows[heading])
+            if source_format:
+                self.source_format_guess = (source_format, cell)
+                self.answers = dataclasses.replace(self.answers, source_format=source_format)
             return
 
     def _apply_template(self, template: ImportTemplate) -> None:
@@ -332,7 +393,7 @@ class TemplateWizard:
         self.answers = SampleAnswers(
             data_kind=template.data_kind, simulated=template.simulated,
             amplitude=template.fixed_source_amplitude or AMPLITUDE_FROM_HEADER,
-            values_in_db=template.values_in_db, db_reference=template.db_reference,
+            source_format=template.source_format, values_in_db=template.values_in_db, db_reference=template.db_reference,
             channel_type=template.channel_type,
             time_source=time_source if timed else TIME_FROM_COLUMN,
             sample_rate=0.0 if rate_from_text else float(template.sample_rate))
@@ -345,13 +406,12 @@ class TemplateWizard:
         self.layout_guess = template.layout
         self._layout_chosen = True
         ordered = template.data_kind == DATA_KIND_ORDER_CUT
-        self.roles = SampleRoles(
+        self.slots.load(SampleRoles(
             name=template.channel_name, axis=template.axis,
             order=template.order if isinstance(template.order, ChipRef) else None,
             fixed_order=float(template.order) if ordered and not isinstance(template.order, ChipRef) else 0.0,
-            sample_rate=template.sample_rate if rate_from_text else None, fields=template.metadata_fields)
-        self._roles_chosen = True
-        self.cuts = tuple((source.key, chip) for source in template.texts for chip in source.cut_chips)
+            sample_rate=template.sample_rate if rate_from_text else None, fields=template.metadata_fields),
+            tuple((source.key, chip) for source in template.texts for chip in source.cut_chips))
         self.skipped_columns, self.speed_channel = template.skipped_columns, template.speed_channel
         self._name = (template.name, template.file_pattern)
 
@@ -362,15 +422,33 @@ class TemplateWizard:
         self.answers = dataclasses.replace(self.answers, **fields)
 
     def resolve_questions(self) -> Set[str]:
-        """The questions that apply to the data kind; a time signal is a measurement, read in its own amplitude."""
+        """
+        The questions that apply to the data kind; a time signal is a
+        measurement, read in its own amplitude; only a spectrum is asked its
+        Source format.
+        """
         if self.answers.data_kind == DATA_KIND_TIME_SIGNAL:
             return {QUESTION_DATA_KIND, QUESTION_CHANNEL_TYPE, QUESTION_TIME}
-        return {QUESTION_DATA_KIND, QUESTION_ORIGIN, QUESTION_VALUES, QUESTION_AMPLITUDE, QUESTION_CHANNEL_TYPE}
+        questions = {QUESTION_DATA_KIND, QUESTION_ORIGIN, QUESTION_VALUES, QUESTION_AMPLITUDE, QUESTION_CHANNEL_TYPE}
+        if self.answers.data_kind == DATA_KIND_SPECTRUM:
+            questions.add(QUESTION_SOURCE_FORMAT)
+        return questions
+
+    @property
+    def source_format(self) -> str:
+        """The Source format the template gets: the answer for a spectrum, Linear for every other data kind."""
+        return self.answers.source_format if QUESTION_SOURCE_FORMAT in self.resolve_questions() else SOURCE_FORMAT_LINEAR
+
+    @property
+    def is_amplitude_fixed_rms(self) -> bool:
+        """Whether the amplitude needs no answer: a PSD is always RMS."""
+        return self.source_format == SOURCE_FORMAT_PSD
 
     def resolve_unanswered_questions(self) -> Set[str]:
         """The applying questions still without an answer; each one keeps Next off."""
         answers = self.answers
-        unanswered = {QUESTION_ORIGIN: answers.simulated is None, QUESTION_AMPLITUDE: not answers.amplitude,
+        unanswered = {QUESTION_ORIGIN: answers.simulated is None,
+                      QUESTION_AMPLITUDE: not answers.amplitude and not self.is_amplitude_fixed_rms,
                       QUESTION_TIME: answers.time_source == TIME_FIXED_RATE and answers.sample_rate <= 0}
         return {question for question in self.resolve_questions() if unanswered.get(question, False)}
 
@@ -382,14 +460,51 @@ class TemplateWizard:
         cells = ", ".join(f"'{cell}'" for cell in preview.bare_amplitude_headers[:3])
         return f"the amplitude header {cells} does not say RMS, Peak or Peak-to-Peak"
 
+    def resolve_fixed_amplitude_warning(self, preview: Optional[SamplePreview]) -> str:
+        """
+        Why a fixed amplitude answer may be wrong for these samples, blank when
+        no read amplitude header states another one: the fixed value wins
+        (import-template §1.222), so such a header is read as the answer, not as itself.
+        """
+        fixed = self.answers.amplitude
+        if (preview is None or fixed in ("", AMPLITUDE_FROM_HEADER) or self.is_amplitude_fixed_rms
+                or QUESTION_AMPLITUDE not in self.resolve_questions()):
+            return ""
+        others = [cell for cell, said in preview.stated_amplitude_headers if said != fixed]
+        if not others:
+            return ""
+        cells = ", ".join(f"'{cell}'" for cell in others[:3]) + (", ..." if len(others) > 3 else "")
+        headers, state, it = ("headers", "state", "them") if len(others) > 1 else ("header", "states", "it")
+        return (f"the amplitude {headers} {cells} {state} another amplitude than the one chosen, "
+                f"and the template reads {it} as the chosen one")
+
+    def resolve_source_format_warning(self, preview: Optional[SamplePreview]) -> str:
+        """
+        Why the Source format answer may be wrong for these samples, blank when
+        no amplitude unit of a heading states another one: the answer wins, as
+        a fixed amplitude does (import-template §1.318). A unit that states no squared
+        format ("g") says nothing either way.
+        """
+        if preview is None or QUESTION_SOURCE_FORMAT not in self.resolve_questions():
+            return ""
+        chosen = self.source_format
+        others = list(dict.fromkeys(
+            unit for units in preview.units for unit in units.amplitude_units
+            if resolve_stated_source_format(unit) not in ("", chosen)))
+        if not others:
+            return ""
+        listed = ", ".join(f"'{unit}' ({_FORMAT_NAMES[resolve_stated_source_format(unit)]})" for unit in others[:3])
+        units, state = ("units", "state") if len(others) > 1 else ("unit", "states")
+        return (f"the amplitude {units} {listed} of the headings {state} another format than "
+                f"{_FORMAT_NAMES[chosen]}, and the template reads the values as {_FORMAT_NAMES[chosen]}")
+
     # ---- step 2: the table --------------------------------------------------------------
 
     def choose_table(self, **fields) -> None:
         """Step 2's choices: any TableChoices fields, by name. A layout chosen here is kept when the heading moves."""
         if "layout" in fields:
             self._layout_chosen = True
-            self._roles_chosen = False
-            self.cuts = ()
+            self.slots.reset()
         self.table = dataclasses.replace(self.table, **fields)
 
     def resolve_anchor_problem(self, text: str) -> str:
@@ -414,8 +529,7 @@ class TemplateWizard:
         if not 0 <= row < len(rows):
             return f"Sheet '{sheet}' has no row {row + 1}."
         text = resolve_cell_text(rows[row][0]) if rows[row] else ""
-        self._roles_chosen = False      # other header rows: other chips
-        self.cuts = ()
+        self.slots.reset()      # other header rows: other chips
         if not self._layout_chosen:
             self.layout_guess = _guess_layout(rows[row])
         self.table = dataclasses.replace(
@@ -471,89 +585,13 @@ class TemplateWizard:
         return tuple(kind for kind in CHIP_ROLE_KINDS
                      if (kind != ROLE_ORDER or ordered) and (kind != ROLE_SAMPLE_RATE or self.is_rate_from_text))
 
-    def apply_chip_suggestion(self, chips: SampleChips) -> bool:
-        """
-        Guesses the roles from how these chips change, until the user gave a
-        role (the guess is redone when the heading row or layout changes).
-        Whether the roles changed.
-        """
-        if self._roles_chosen or not chips.channels:
-            return False
-        roles = resolve_role_suggestion(chips, self.answers.data_kind == DATA_KIND_ORDER_CUT, self.is_rate_from_text)
-        if self.roles is not None:
-            roles = dataclasses.replace(roles, fixed_order=self.roles.fixed_order)
-        changed, self.roles = roles != self.roles, roles
-        return changed
+    @property
+    def roles(self) -> Optional[SampleRoles]:
+        """Step 3's roles (`slots`); None until they are first guessed."""
+        return self.slots.roles
 
-    def set_chip_role(self, kind: str, ref: ChipRef, chips: SampleChips, channel: int = 0) -> None:
-        """
-        Gives the chip `ref` names in channel `channel`'s text a role (ROLE_NAME, ROLE_AXIS, ROLE_ORDER,
-        ROLE_SAMPLE_RATE), counted from the start or from the end (resolve_chip_anchor); its other roles stay.
-        """
-        anchored = resolve_chip_anchor(chips, kind, ref, channel)
-        self._chosen_roles(lambda roles: roles.with_role(kind, anchored, chips))
-
-    def count_chip_from_other_end(self, kind: str, ref: ChipRef, chips: SampleChips, channel: int = 0) -> None:
-        """The role `kind` takes its chip `ref` counted from the other end of its text (as in channel `channel`)."""
-        flipped = chips.resolve_flipped(ref, channel)
-        if flipped is not None:
-            self._chosen_roles(lambda roles: roles.with_ref_replaced(kind, ref, flipped))
-
-    def remove_chip_role(self, kind: str, ref: ChipRef) -> None:
-        """Takes this one role off the chip."""
-        self._chosen_roles(lambda roles: roles.without_role(kind, ref))
-
-    def set_field(self, field: MetadataField) -> str:
-        """
-        A metadata field from a chip (a field of the same name from the same chip is edited). Why it is
-        refused, blank when it is added: a field has one source only, and an order cut has its
-        order from the Order slot, not from a field "Order" (§1.234).
-        """
-        name = field.field.strip()
-        if not name:
-            return "Give the field a name."
-        if self.answers.data_kind == DATA_KIND_ORDER_CUT and name.casefold() == "order":
-            return "An order cut takes its order from the Order slot, not from a field 'Order'."
-        roles = self.roles if self.roles is not None else SampleRoles()
-        other = next((found for found in roles.fields if found.field.casefold() == name.casefold()
-                      and found.chip != field.chip), None)
-        if other is not None:
-            return (f"The field '{other.field}' already takes its value from {resolve_text_source_label(other.chip)}"
-                    f" ({resolve_chip_label(other.chip)}): a field has one source. Take that one off first.")
-        self._chosen_roles(lambda current: current.with_field(dataclasses.replace(field, field=name)))
-        return ""
-
-    def remove_field(self, name: str) -> None:
-        """Takes the metadata field of this name off its chip."""
-        self._chosen_roles(lambda roles: roles.without_field(name))
-
-    def move_name_chip(self, index: int, to: int) -> None:
-        """Moves name chip `index` to the place `to`: every channel's name changes, and the template keeps the order."""
-        self._chosen_roles(lambda roles: roles.with_name_moved(index, to))
-
-    def set_chip_cuts(self, key: Tuple[str, int], chip: int, cuts: Sequence[ChipCut],
-                      chips: Optional[SampleChips] = None) -> None:
-        """
-        The own cuts of delimiter chip `chip` of a text source (none: uncut). Its pieces are other chips, so
-        every role of the chip is taken off -- also one counting from the end, by the `chips` it was given
-        on; the other chips keep theirs.
-        """
-        others = tuple((found, own) for found, own in self.cuts if (found, own.chip) != (key, chip))
-        self.cuts = others + (((key, ChipCuts(chip, tuple(cuts))),) if cuts else ())
-        if self.roles is not None:
-            usual = chips.resolve_usual_chip_count(key) if chips is not None else 0
-            self.roles = self.roles.without_chip(key, chip, usual)
-
-    def resolve_chip_cuts(self, key: Tuple[str, int], chip: int) -> Tuple[ChipCut, ...]:
-        return next((own.cuts for found, own in self.cuts if found == key and own.chip == chip), ())
-
-    def fix_order(self, order: float) -> None:
-        """One order for every channel (0: none), used while no chip is the order."""
-        self._chosen_roles(lambda roles: dataclasses.replace(roles, fixed_order=max(0.0, order)))
-
-    def _chosen_roles(self, change) -> None:
-        self.roles = change(self.roles if self.roles is not None else SampleRoles())
-        self._roles_chosen = True
+    def _role_context(self) -> RoleContext:
+        return RoleContext(self.template, self.resolve_role_kinds(), self.is_single_sample)
 
     # ---- step 4: duplicates ------------------------------------------------------------------
 
@@ -596,7 +634,9 @@ class TemplateWizard:
         roles = self.roles
         if roles is not None:
             rate = roles.sample_rate if self.is_rate_from_text and roles.sample_rate is not None else draft.sample_rate
-            return dataclasses.replace(draft, texts=apply_chip_cuts(resolve_chip_texts(roles), self.cuts), channel_name=roles.name,
+            cuts = self.slots.cuts
+            texts = apply_chip_cuts(resolve_chip_texts(roles, [key for key, _own in cuts]), cuts)
+            return dataclasses.replace(draft, texts=texts, channel_name=roles.name,
                                        axis=roles.axis, order=resolve_order_role(roles, self.answers.data_kind),
                                        sample_rate=rate, metadata_fields=roles.fields)
         return dataclasses.replace(draft, texts=(TextSource(SOURCE_HEADER, row_above, delimiters=""),),
@@ -606,6 +646,8 @@ class TemplateWizard:
         answers, table = self.answers, self.table
         timed = answers.data_kind == DATA_KIND_TIME_SIGNAL
         explicit = "" if answers.amplitude in ("", AMPLITUDE_FROM_HEADER) or timed else answers.amplitude
+        if self.is_amplitude_fixed_rms:
+            explicit = SOURCE_AMPLITUDE_RMS
         name, file_pattern = self._name if self._name is not None else self.suggested_name
         return ImportTemplate(
             name=name, file_pattern=file_pattern,
@@ -618,7 +660,7 @@ class TemplateWizard:
             channel_name=(ChipRef(SOURCE_HEADER),), texts=(TextSource(SOURCE_HEADER, delimiters=""),), order=1.0,
             data_kind=answers.data_kind,
             simulated=False if timed else answers.simulated is not False,
-            source_amplitude=explicit, fixed_source_amplitude=explicit,
+            source_amplitude=explicit, fixed_source_amplitude=explicit, source_format=self.source_format,
             values_in_db=answers.values_in_db and not timed, db_reference=answers.db_reference if not timed else 0.0,
             channel_type=answers.channel_type, skipped_columns=self.skipped_columns, speed_channel=self.speed_channel,
             time_column=not timed or answers.time_source == TIME_FROM_COLUMN,
@@ -643,8 +685,12 @@ class TemplateWizard:
         problem = self._samples_problem(preview)
         if problem or step == STEP_SAMPLES:
             return problem
+        unread = self._resolve_unread_samples()
+        if unread:
+            return (f"{os.path.basename(unread[0][0].path)} cannot be read with the text format: change it, "
+                    f"or remove the sample on step 1.")
         if preview is None:
-            return _STALE_PREVIEW
+            return STALE_PREVIEW
         problem = self._table_problem(preview)
         if problem or step == STEP_TABLE:
             return problem
@@ -664,7 +710,7 @@ class TemplateWizard:
         if missing:
             return (f"Choose {' and '.join(missing)}: the file cannot tell, and a wrong choice would change "
                     f"the numbers unnoticed.")
-        if QUESTION_AMPLITUDE not in self.resolve_questions():
+        if QUESTION_AMPLITUDE not in self.resolve_questions() or self.is_amplitude_fixed_rms:
             return ""
         header = self.resolve_header_amplitude_problem(preview)
         if answers.amplitude == AMPLITUDE_FROM_HEADER and header:

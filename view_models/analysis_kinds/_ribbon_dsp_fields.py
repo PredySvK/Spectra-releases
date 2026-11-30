@@ -92,7 +92,8 @@ def _spectrum_fields() -> Tuple[RibbonDspField, ...]:
         _choice(choices, "decibel_scale", "spec1d_scale"),
         _choice(choices, "averaging_type", "spec1d_averaging"),
         # Saved as the control shows it, in percent; the DTO keeps the fraction (#956).
-        _number("exponential_parameter", "spec1d_exp_parameter", 100.0 * dto.exponential_parameter),
+        _number("exponential_parameter", "spec1d_exp_parameter",
+                choices.number_rule("exponential_parameter").resolve_shown(dto.exponential_parameter)),
         _flag("remove_dc", "spec1d_remove_dc", dto.remove_dc),
         # Not DSP config fields: they go to AppContext, but reset returns them too.
         _flag("new_curve_from_trace", "spec1d_new_curve_from_trace", False),

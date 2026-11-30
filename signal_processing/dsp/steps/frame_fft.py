@@ -15,7 +15,7 @@ same speed at a 24 MB peak because a batch fits the CPU cache.
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Iterator
+from typing import Callable, Iterator, cast
 
 import numpy as np
 import scipy.fft
@@ -51,7 +51,8 @@ def _power_of(frames_batch) -> np.ndarray:
     float32 noise, ~1e-7 of the strongest bin (#501). The power comes back in
     float64, so averaging and scaling downstream keep their precision.
     """
-    fft_vals = scipy.fft.rfft(np.asarray(frames_batch, dtype=np.float32), axis=1)
+    # scipy.fft is typed through its uarray dispatch; the result is an array.
+    fft_vals = cast(np.ndarray, scipy.fft.rfft(np.asarray(frames_batch, dtype=np.float32), axis=1))
     return np.square(np.abs(fft_vals), dtype=np.float64)
 
 

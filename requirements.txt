@@ -3,7 +3,8 @@
 # Hand-curated, NOT `pip freeze`: the working .venv is shared with unrelated
 # projects (a whole Django stack), so a freeze would be mostly noise. Every line
 # here is a package actually imported by core/, io_modules/, signal_processing/,
-# gui/ or the app shell -- verified with an ast import scan.
+# gui/ or the app shell -- checked by deptry from pytest
+# (tests/test_architecture.py::test_requirements_match_imports).
 #
 # Versions are pinned to what the project is developed and tested against.
 

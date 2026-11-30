@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from io_modules.import_template import resolve_library_file, write_library_template
-from view_models.import_template import resolve_library_save_problem
+from view_models.import_template import ENDING_PROJECT, WizardEnding, resolve_library_save_problem
 
 
 def pick_import_templates(parent, templates: Sequence) -> List:
@@ -183,11 +183,13 @@ def ask_library_change(parent, summary) -> Optional[bool]:
     return None
 
 
-def ask_save_to_library(parent, template, library_folder=None, builtin_names=None) -> str:
+def ask_save_to_library(parent, template, library_folder=None, builtin_names=None, taken_names=()) -> str:
     """
     Offers to save a template edited in the project also into the library:
     over the library's template of its name, or as a new one under a name the
-    user gives. Returns what was done for the log, blank when nothing was.
+    user gives, which the wizard's Save as new rule checks (none of the
+    project's `taken_names`). Returns what was done for the log, blank when
+    nothing was.
     """
     box = QMessageBox(parent)
     box.setWindowTitle("Import template")
@@ -208,7 +210,7 @@ def ask_save_to_library(parent, template, library_folder=None, builtin_names=Non
                                           text=f"{template.name} (new)")
     if not accepted:
         return ""
-    problem = resolve_library_save_problem(name, builtin_names)
+    problem = WizardEnding(ENDING_PROJECT, builtin_names, taken_names).resolve_new_name_problem(name, template.name)
     if problem:
         QMessageBox.warning(parent, "Import template", problem)
         return ""

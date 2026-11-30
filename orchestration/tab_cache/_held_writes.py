@@ -25,11 +25,11 @@ class HeldTabCacheWrites:
     folder yet, so the results wait here and go to disk on the first Save
    . Nothing reaches the disk before that.
 
-    Any curve of a tab can be held -- the base curve, a spectrogram, a
-    dropped channel -- under its `TabCacheCurve` ("this curve of this tab"),
-    the key its file name is stored under too: a newer result under the same
-    key (a Refresh) replaces the older one, so only the latest is ever
-    written. Closing a tab drops its curves.
+    Any channel of a tab can be held -- a graph's or a spectrogram's -- under
+    its `TabCacheCurve` ("this channel of this tab"), the key its file name is
+    stored under too: a newer result under the same key (a Refresh) replaces
+    the older one, so only the latest is ever written. Closing a tab drops its
+    channels.
     """
 
     def __init__(self):

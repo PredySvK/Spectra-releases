@@ -123,7 +123,7 @@ def build_legend_text(
     """
     The Curve name for one trace: '[file.unv] Channel_1 Order 2 [g]'.
 
-    The one legend rule for every curve -- base, overlay and every display
+    The one legend rule for every curve -- the first, one added later and every display
     rebuild -- so a curve's legend cannot change with how it got into the
     graph. Parts follow `config` in Priority order, joined by a space; File name
     and Unit go in [ ], every other part is its bare value; a part with no

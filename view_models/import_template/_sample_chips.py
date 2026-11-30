@@ -22,6 +22,7 @@ Pure: plain values in, plain values out. `build_sample_chips` runs on a
 worker with the preview; the rest is cheap enough for the GUI thread.
 """
 
+import itertools
 import re
 from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -31,7 +32,8 @@ from core.import_template import (
     ROLE_FIELDS, ROLE_NAME, ROLE_ORDER, ROLE_SAMPLE_RATE, ChipRef, ImportTemplate, MetadataField, TextSource,
 )
 from io_modules.import_template import (
-    ChipRoles, TextChips, build_chip_roles, build_text_chips, resolve_chip_number, resolve_text_source_label,
+    ChipRoles, TextChips, build_chip_roles, build_text_chips, is_same_chip, resolve_chip_number, resolve_chip_position,
+    resolve_flipped_chip, resolve_missing_text_problem,
 )
 
 SourceKey = Tuple[str, int]
@@ -148,26 +150,15 @@ class SampleChips:
 
     def resolve_position(self, ref: ChipRef, channel: int) -> Optional[int]:
         """The delimiter chip, counted from the start, that a ref takes in one channel's text; None when it has none."""
-        count = self.resolve_chip_count(ref.source_key, channel)
-        index = ref.chip if ref.chip >= 0 else count + ref.chip
-        return index if 0 <= index < count else None
+        return resolve_chip_position(ref, self.resolve_chip_count(ref.source_key, channel))
 
     def is_same_chip(self, ref: ChipRef, other: ChipRef, channel: int) -> bool:
         """Whether two refs take the same chip of one channel's text (one may count from the end)."""
-        if ref == other:
-            return True
-        if ref.source_key != other.source_key or ref.piece != other.piece:
-            return False
-        position = self.resolve_position(ref, channel)
-        return position is not None and position == self.resolve_position(other, channel)
+        return is_same_chip(ref, other, self.resolve_chip_count(ref.source_key, channel))
 
     def resolve_flipped(self, ref: ChipRef, channel: int) -> Optional[ChipRef]:
         """The same chip of one channel's text counted from the other end; None when the channel has no such chip."""
-        position = self.resolve_position(ref, channel)
-        if position is None:
-            return None
-        chip = position - self.resolve_chip_count(ref.source_key, channel) if ref.chip >= 0 else position
-        return ChipRef(ref.source, ref.row_above, chip, ref.piece)
+        return resolve_flipped_chip(ref, self.resolve_chip_count(ref.source_key, channel))
 
     def resolve_text_position(self, ref: ChipRef) -> Tuple[int, int, int]:
         """Where a chip is in the texts read top down: its source, then its chip (in the usual chip count) and piece."""
@@ -200,7 +191,7 @@ def _change_of(values: Sequence[Tuple[ChannelTexts, Optional[str]]]) -> str:
 
 def _chip_change(ref: ChipRef, channels: Sequence[ChannelTexts], split: Sequence[TextChips]) -> ChipChange:
     values = []
-    for channel, chips in zip(channels, split):
+    for channel, chips in zip(channels, split, strict=True):
         index = chips.resolve_index(ref)
         values.append((channel, chips.chips[index].text if index is not None else None))
     return ChipChange(ref, _change_of(values), tuple(dict.fromkeys(value for _, value in values if value is not None)))
@@ -213,7 +204,7 @@ def build_sample_chips(channels: Sequence[ChannelTexts], sources: Sequence[TextS
     for source in sources:
         texts = [channel.resolve_text(source.key) for channel in channels]
         split = [build_text_chips(text, source) if text is not None else _NO_CHIPS for text in texts]
-        found = tuple(chips.chip_count if text is not None else -1 for text, chips in zip(texts, split))
+        found = tuple(chips.chip_count if text is not None else -1 for text, chips in zip(texts, split, strict=True))
         counts.append((source.key, found))
         positions = sorted({(chip.chip, chip.piece) for chips in split for chip in chips.chips})
         changes.extend(_chip_change(_ref(source.key, chip, piece), channels, split) for chip, piece in positions)
@@ -295,10 +286,6 @@ class SampleRoles:
         found = {ROLE_AXIS: self.axis, ROLE_ORDER: self.order, ROLE_SAMPLE_RATE: self.sample_rate}[kind]
         return (found,) if found is not None else ()
 
-    def resolve_kinds(self, ref: ChipRef) -> Tuple[str, ...]:
-        """The roles a chip holds, in CHIP_ROLE_KINDS order."""
-        return tuple(kind for kind in CHIP_ROLE_KINDS if ref in self.resolve_refs(kind))
-
     def with_role(self, kind: str, ref: ChipRef, chips: SampleChips) -> "SampleRoles":
         """This chip in this role: a new name chip goes where it is in the texts, the axis, order and rate are replaced."""
         if kind == ROLE_FIELDS:
@@ -320,14 +307,13 @@ class SampleRoles:
             return replace(self, name=tuple(other for other in self.name if other != ref))
         return replace(self, **{kind: None}) if ref in self.resolve_refs(kind) else self
 
-    def without_chip(self, key: SourceKey, chip: int, usual_count: int = 0) -> "SampleRoles":
+    def without_chip(self, key: SourceKey, chip: int, chip_count: int) -> "SampleRoles":
         """
         Every role of every piece of delimiter chip `chip` (from the start) of a source taken off; a role
-        counting from the end takes it when it is that chip in the text's usual chip count.
+        counting from the end takes it when it is that chip in a text of `chip_count` chips (the one split).
         """
         def mine(ref: Optional[ChipRef]) -> bool:
-            return (ref is not None and ref.source_key == key
-                    and (ref.chip if ref.chip >= 0 else usual_count + ref.chip) == chip)
+            return ref is not None and ref.source_key == key and resolve_chip_position(ref, chip_count) == chip
 
         return replace(
             self, name=tuple(ref for ref in self.name if not mine(ref)),
@@ -359,10 +345,6 @@ class SampleRoles:
         name = list(self.name)
         name.insert(to, name.pop(index))
         return replace(self, name=tuple(name))
-
-    @property
-    def is_axis_in_name(self) -> bool:
-        return self.axis is not None and self.axis in self.name
 
 
 def _guessed_anchor(chips: SampleChips, start: ChipRef, end: ChipRef) -> ChipRef:
@@ -429,9 +411,20 @@ def resolve_channel_roles(template: ImportTemplate, chips: SampleChips, channel:
     for source in template.texts:
         text = chips.channels[channel].resolve_text(source.key) if 0 <= channel < len(chips.channels) else None
         if text is None:
-            return ChipRoles(problem=f"the channel has no {resolve_text_source_label(source)}")
+            return ChipRoles(problem=resolve_missing_text_problem(source))
         texts[source.key] = text
     return build_chip_roles(template, texts)
+
+
+def resolve_axis_in_name_count(chips: SampleChips, roles: SampleRoles) -> int:
+    """
+    How many channels take their axis chip as a part of the name too -- the reader's misfit "the axis would
+    be in the name twice", counted the reader's way: in each channel's own text, a chip may count from the end.
+    """
+    if roles.axis is None:
+        return 0
+    return sum(1 for channel in range(len(chips.channels))
+               if any(chips.is_same_chip(roles.axis, ref, channel) for ref in roles.name))
 
 
 def resolve_role_ref(chips: SampleChips, roles: SampleRoles, kind: str, channel: int,
@@ -445,21 +438,10 @@ def resolve_chip_kinds(chips: SampleChips, roles: SampleRoles, channel: int, ref
     return tuple(kind for kind in CHIP_ROLE_KINDS if resolve_role_ref(chips, roles, kind, channel, ref) is not None)
 
 
-def resolve_chip_marks(chips: SampleChips, roles: SampleRoles, channel: int,
-                       key: SourceKey) -> Tuple[Tuple[int, int, Tuple[str, ...]], ...]:
-    """(start, end, role kinds) of the chips with a role in one channel's text of a source."""
-    marks = []
-    for found in chips.resolve_chips(channel, key).chips:
-        kinds = resolve_chip_kinds(chips, roles, channel, _ref(key, found.chip, found.piece))
-        if kinds:
-            marks.append((found.start, found.end, kinds))
-    return tuple(marks)
-
-
 def resolve_name_joins(chips: SampleChips, roles: SampleRoles, channel: int) -> Tuple[bool, ...]:
     """For every name chip after the first, whether it directly follows the one before in its text (the text between stays)."""
     joins = []
-    for first, second in zip(roles.name, roles.name[1:]):
+    for first, second in itertools.pairwise(roles.name):
         joined = False
         if first.source_key == second.source_key:
             text_chips = chips.resolve_chips(channel, first.source_key)
@@ -469,9 +451,13 @@ def resolve_name_joins(chips: SampleChips, roles: SampleRoles, channel: int) -> 
     return tuple(joins)
 
 
-def resolve_chip_texts(roles: SampleRoles) -> Tuple[TextSource, ...]:
-    """The text sources the roles take chips from, in text order: the template lists only those."""
-    keys = {ref.source_key for kind in CHIP_ROLE_KINDS for ref in roles.resolve_refs(kind)}
+def resolve_chip_texts(roles: SampleRoles, cut: Sequence[SourceKey] = ()) -> Tuple[TextSource, ...]:
+    """
+    The text sources the roles take chips from and the `cut` ones (a chip of them has own cuts), in
+    text order: the template lists only those. A cut source without a role reads nothing, but an
+    edit of the template shows its cuts again (§1.317).
+    """
+    keys = {ref.source_key for kind in CHIP_ROLE_KINDS for ref in roles.resolve_refs(kind)} | set(cut)
     rank = {SOURCE_SHEET: 1, SOURCE_FILE_NAME: 2, SOURCE_FOLDER: 3}
     ordered = sorted(keys, key=lambda key: (rank.get(key[0], 0), -key[1]))
     return tuple(build_chip_source(source, row_above) for source, row_above in ordered)
@@ -509,7 +495,7 @@ def build_field_offer(chips: SampleChips, ref: ChipRef) -> FieldOffer:
     if not values:
         return FieldOffer(number_problem="the chip has no text")
     found = [resolve_chip_number(value) for value in values]
-    for value, number in zip(values, found):
+    for value, number in zip(values, found, strict=True):
         if number is None:
             return FieldOffer(values, number_problem=f"'{value}' has no number")
     around = {(before, after) for _, before, after in found}

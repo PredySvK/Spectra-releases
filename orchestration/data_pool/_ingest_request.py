@@ -100,6 +100,8 @@ TemplateEditor = Callable[[ImportTemplate, str, bool, Tuple[str, ...]], Optional
 TemplateEditConfirmer = Callable[[object], bool]
 # (misfits, whether each can be fixed in a project template) -> the misfit to fix, None for none.
 MisfitChooser = Callable[[Tuple[Misfit, ...], Tuple[bool, ...]], Optional[Misfit]]
+# (edited template, names taken in the project) -> offers it to the library too.
+LibraryOffer = Callable[[ImportTemplate, Tuple[str, ...]], None]
 
 
 @dataclass(frozen=True)
@@ -117,4 +119,4 @@ class IngestAskers:
     edit_template: Optional[TemplateEditor] = None
     confirm_edit: Optional[TemplateEditConfirmer] = None
     choose_misfit: Optional[MisfitChooser] = None
-    save_to_library: Optional[Callable[[ImportTemplate], None]] = None
+    save_to_library: Optional[LibraryOffer] = None

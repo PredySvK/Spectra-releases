@@ -18,77 +18,96 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from core.evaluation import EvaluationConfig
 from core.legend_config import LegendConfig
 from core.models import ChannelMetadata, MeasurementRunIndex
-from session.data_pool import DeadLink, ResolvedTrace, build_source_lookup, resolve_trace
+from session.data_pool import DeadLink, build_source_lookup, find_channel_by_name, resolve_trace
+from session.source_location import SourceLocation
 
 
 @dataclass
 class TraceSpec:
     """
-    One curve's identity + recipe -- enough for ``BaseCurveCompute.start`` (S4) to
-    recompute it, not enough to draw it. ``source_id`` is the resolver key
-    (S3: ``canonical_path(file_path)``), not a path to read directly --
-    same rule ``canonical_path`` itself carries.
+    One channel of a tab: its identity + recipe -- enough for a channel drop to
+    compute it again, not enough to draw it -- its Tab cache file and the pens
+    of its curves. ``source_id`` is the file's ``SourceEntry`` id, never a
+    path: a reopen finds the file through the project's ``SourceLocation``
+    wherever its data root now sits, so moving the whole project folder or a
+    Locate keeps the tab (S14-1).
     """
 
     source_id: str
     channel_name: str
     compute_spec: Optional[Dict[str, Any]] = None
-    is_base: bool = False
     # The curve's Tab cache file, relative to the project's `cache/tabs/`
     #. None -- also a project saved before the Tab cache --
     # means no file: a restore computes the curve from `compute_spec`.
     tab_cache_file: Optional[str] = None
+    # The pens of the channel's curves (`view_models.plot.build_pen_records`):
+    # a reopened tab draws each curve in its colour (#1062). None -- also a
+    # project saved before -- means the next free ones.
+    pens: Optional[List[Dict[str, Any]]] = None
+    # The tacho the user dropped onto a spectrogram's channel, by its name in
+    # the channel's own file: a reopen tracks the channel against it again
+    # (#1063). None -- also a project saved before -- means the file's own.
+    tacho_channel: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        data = {
+        data: Dict[str, Any] = {
             "source_id": self.source_id,
             "channel_name": self.channel_name,
             "compute_spec": self.compute_spec,
-            "is_base": self.is_base,
         }
         if self.tab_cache_file:
             data["tab_cache_file"] = self.tab_cache_file
+        if self.pens is not None:
+            data["pens"] = [dict(pen) for pen in self.pens]
+        if self.tacho_channel:
+            data["tacho_channel"] = self.tacho_channel
         return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TraceSpec":
+        pens = data.get("pens")
         return cls(
             source_id=str(data.get("source_id", "")),
             channel_name=str(data.get("channel_name", "")),
             compute_spec=data.get("compute_spec"),
-            is_base=bool(data.get("is_base", False)),
             tab_cache_file=(str(data["tab_cache_file"]) if data.get("tab_cache_file") else None),
+            pens=[dict(pen) for pen in pens if isinstance(pen, Mapping)] if isinstance(pens, list) else None,
+            tacho_channel=(str(data["tacho_channel"]) if data.get("tacho_channel") else None),
         )
+
+
+def _as_evaluation_config(value: Any) -> EvaluationConfig:
+    """A tab's evaluation config from a saved dict or a live one; anything else is the default."""
+    if isinstance(value, dict):
+        return EvaluationConfig.from_dict(value)
+    if isinstance(value, EvaluationConfig):
+        return value
+    return EvaluationConfig()
 
 
 @dataclass
 class TabSpec:
     """
-    One open dock's recipe. ``build_shell(spec)`` (S4) turns this into an
-    empty dock with the right title; ``BaseCurveCompute.start`` turns it into
-    a computed one, on the same background path a fresh drop already uses.
+    One open dock's recipe: a reopen turns it into an empty tab and drops its
+    channels on it, the way a tab is opened (#1062, #1063).
 
     ``analysis_kind`` matches the dock's own ``analysis_kind`` ("time" |
-    "spectrum" | "orders" | "overall_level" | "spectrogram"). A
-    ``SpectrogramDock`` has no traces -- ``traces`` holds just
-    its one vibration channel. No separate tacho ``TraceSpec``: S6 restores a
-    spectrogram through the same ``build_shell``+``BaseCurveCompute.start`` pair a
-    live open uses, and ``run_live_compute`` already auto-links a tacho onto a
-    freshly built dock (no tacho bound yet) the same way regardless
-    of whether the dock is new or restored -- recording which tacho channel
-    had been bound would only shadow that existing, already-deterministic
-    lookup.
+    "spectrum" | "orders" | "overall_level" | "spectrogram"). ``traces`` are
+    the tab's channels in legend order, a spectrogram's too (it holds them as
+    a list with its Analysis kind's limit). No separate tacho ``TraceSpec``:
+    a channel's tacho is found in its own file as the drop finds it; only one
+    the user dropped onto a spectrogram's channel is saved, with that channel
+    (``TraceSpec.tacho_channel``).
     """
 
     analysis_kind: str = "time"
-    # The base curve first, then every curve dragged onto the dock afterwards
-    # -- one identity for both, resolved the same way on reopen
-    #.
+    # The graph's channels in legend order, each resolved the same way on
+    # reopen; a spectrogram's too.
     traces: List[TraceSpec] = field(default_factory=list)
     # The dock's own id, handed back to the rebuilt dock on reopen so a custom
     # Local filter card's `owner_dock_id` still names it (ARCHITECTURE_DECISIONS
@@ -121,12 +140,12 @@ class TabSpec:
     # This graph's Legend Settings (plot §1.296): None -- no saved choice, a
     # spectrogram -- means the Default the app keeps for every new graph.
     legend_config: Optional[LegendConfig] = None
+    # The user said "Don't show again" to Auto Refresh's slow-recompute
+    # question on this graph (#1054); a new graph asks again.
+    auto_refresh_quiet: bool = False
 
     def __post_init__(self) -> None:
-        if isinstance(self.evaluation_config, dict):
-            self.evaluation_config = EvaluationConfig.from_dict(self.evaluation_config)
-        elif not isinstance(self.evaluation_config, EvaluationConfig):
-            self.evaluation_config = EvaluationConfig()
+        self.evaluation_config = _as_evaluation_config(self.evaluation_config)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -138,6 +157,7 @@ class TabSpec:
             "evaluation_config": self.evaluation_config.to_dict(),
             "custom_label": self.custom_label,
             "legend_config": self.legend_config.to_dict() if self.legend_config is not None else None,
+            "auto_refresh_quiet": self.auto_refresh_quiet,
         }
 
     @classmethod
@@ -148,34 +168,38 @@ class TabSpec:
             dock_id=str(data["dock_id"]) if data.get("dock_id") else None,
             filter_selections={k: dict(v) for k, v in data.get("filter_selections", {}).items()},
             loaded_result_set_ids=[str(rid) for rid in data.get("loaded_result_set_ids", [])],
-            # Normalised once, by __post_init__.
-            evaluation_config=data.get("evaluation_config"),
+            evaluation_config=_as_evaluation_config(data.get("evaluation_config")),
             custom_label=data.get("custom_label"),
             legend_config=(LegendConfig.from_dict(data["legend_config"])
                            if isinstance(data.get("legend_config"), Mapping) else None),
+            auto_refresh_quiet=data.get("auto_refresh_quiet") is True,
         )
 
 
 @dataclass(frozen=True)
-class RestoredOverlay:
-    """A saved overlay resolved to its live pool entries, with the recipe it
-    was saved with -- what its re-drop computes with -- and its Tab cache
-    file, which the re-drop reads first."""
+class RestoredChannel:
+    """A saved channel of a tab resolved to its live pool entries, with its
+    ``place`` in the legend (its index among the saved channels), the recipe
+    it was saved with -- what its drop computes with --, its Tab cache file,
+    which the drop reads first, its curves' pens and the tacho the
+    user dropped onto it (``tacho_meta``, None for the file's own)."""
 
     run_index: MeasurementRunIndex
     channel_meta: ChannelMetadata
+    place: int = 0
     compute_spec: Optional[Dict[str, Any]] = None
     tab_cache_file: Optional[str] = None
+    pens: Optional[Tuple[Dict[str, Any], ...]] = None
+    tacho_meta: Optional[ChannelMetadata] = None
 
 
 @dataclass(frozen=True)
 class RestoreTab:
-    """One parsed tab recipe and its current Data Pool resolution."""
+    """One parsed tab recipe and the saved channels the Data Pool still holds."""
 
     spec: TabSpec
-    resolved: Union[ResolvedTrace, DeadLink]
     evaluation_config: EvaluationConfig
-    overlays: Tuple[RestoredOverlay, ...] = ()
+    channels: Tuple[RestoredChannel, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -216,28 +240,45 @@ def _evaluation_config_for(raw: Mapping[str, Any], spec: TabSpec) -> Tuple[Evalu
     return cfg, None
 
 
-def _resolve_overlays(spec: TabSpec, source_lookup: Dict[str, Any], index: int,
-                      notices: List[str]) -> Tuple[RestoredOverlay, ...]:
-    resolved_overlays: List[RestoredOverlay] = []
-    for overlay in spec.traces[1:]:
-        resolved = resolve_trace(overlay.source_id, overlay.channel_name, source_lookup)
+def _resolve_channels(spec: TabSpec, source_lookup: Dict[str, Any], location: SourceLocation,
+                      index: int, notices: List[str]) -> Tuple[RestoredChannel, ...]:
+    """The saved channels of a tab the pool still holds; each one it does not
+    is left out with a notice (#1062). A saved tacho the file no longer holds
+    is dropped with a notice: the channel is tracked against the file's own."""
+    channels: List[RestoredChannel] = []
+    for place, trace in enumerate(spec.traces):
+        path = location.path_for_entry(trace.source_id) or ""
+        resolved = resolve_trace(path, trace.channel_name, source_lookup)
         if isinstance(resolved, DeadLink):
             notices.append(
-                f"Overlay '{overlay.channel_name}' of open-tab record at index {index} "
-                f"could not be restored ({resolved.reason})."
+                f"Channel '{trace.channel_name}' of open-tab record at index {index} "
+                f"could not be restored ({resolved.reason}); the tab opens without it."
             )
             continue
-        resolved_overlays.append(
-            RestoredOverlay(resolved.run_index, resolved.channel_meta, overlay.compute_spec,
-                            overlay.tab_cache_file))
-    return tuple(resolved_overlays)
+        tacho_meta = None
+        if trace.tacho_channel:
+            tacho_meta = find_channel_by_name(resolved.run_index, trace.tacho_channel)
+            if tacho_meta is None:
+                notices.append(
+                    f"Tacho '{trace.tacho_channel}' of channel '{trace.channel_name}' (open-tab record "
+                    f"at index {index}) was not found; the channel is tracked against its file's own tacho.")
+        channels.append(RestoredChannel(
+            resolved.run_index, resolved.channel_meta, place, trace.compute_spec, trace.tab_cache_file,
+            tuple(trace.pens) if trace.pens is not None else None, tacho_meta))
+    return tuple(channels)
 
 
-def build_restore_plan(raw_specs: Any, loaded_runs: List[Any]) -> RestorePlan:
+def build_restore_plan(raw_specs: Any, loaded_runs: List[Any], location: SourceLocation) -> RestorePlan:
     """Parse and resolve saved open-tab recipes without Qt or side effects.
 
-    Invalid records are skipped independently, while unresolved traces remain
-    as ``DeadLink`` entries so the GUI can show a recoverable placeholder.
+    A channel's file is its ``SourceEntry`` id, which ``location`` turns into
+    the file's path on this machine; an id the project does not know, or whose
+    root is not found, is a file not loaded.
+
+    Invalid records are skipped independently. A tab -- a spectrogram's too
+    (#1063) -- keeps the channels the pool still holds, each one it does not
+    left out with a notice; a tab left with no channel and no result set is
+    not opened (#1062).
     A ``dock_id`` an earlier record already claimed is cleared, so two
     rebuilt docks never share one id.
     """
@@ -252,13 +293,15 @@ def build_restore_plan(raw_specs: Any, loaded_runs: List[Any]) -> RestorePlan:
             continue
         try:
             spec = TabSpec.from_dict(raw)
-            if not spec.traces:
+            if not spec.traces and not spec.loaded_result_set_ids:
                 notices.append(f"Ignoring open-tab record at index {index} without a trace.")
                 continue
-            base = spec.traces[0]
-            resolved = resolve_trace(base.source_id, base.channel_name, source_lookup)
             evaluation_config, notice = _evaluation_config_for(raw, spec)
-            overlays = _resolve_overlays(spec, source_lookup, index, notices)
+            channels = _resolve_channels(spec, source_lookup, location, index, notices)
+            if not channels and not spec.loaded_result_set_ids:
+                notices.append(f"Open-tab record at index {index} not opened: "
+                               f"none of its channels could be restored.")
+                continue
         except (AttributeError, TypeError, ValueError, KeyError) as exc:
             notices.append(f"Ignoring corrupted open-tab record at index {index}: {exc}")
             continue
@@ -269,6 +312,6 @@ def build_restore_plan(raw_specs: Any, loaded_runs: List[Any]) -> RestorePlan:
                 spec = dataclasses.replace(spec, dock_id=None)
             else:
                 claimed_dock_ids.add(spec.dock_id)
-        tabs.append(RestoreTab(spec, resolved, evaluation_config, overlays))
+        tabs.append(RestoreTab(spec, evaluation_config, channels))
 
     return RestorePlan(tuple(tabs), tuple(notices))

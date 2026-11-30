@@ -5,7 +5,6 @@ from core.channel_drop import build_drop_descriptor
 from core.models import READING_IMPORTED_RESULT, READING_UNREADABLE, resolve_channel_reading
 from io_modules.data_accessor import DataAccessor
 from selection.companion_curves import CompanionCurve, resolve_companion_curves
-from session.project import ProjectSession
 
 
 def run_companion_curves(project_session, runs, plotted, channel_pairs):

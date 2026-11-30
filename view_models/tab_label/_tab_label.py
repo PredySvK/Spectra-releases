@@ -13,7 +13,6 @@ from core.units import strip_channel_name_prefix
 from view_models.analysis_kinds import resolve_analysis_kind
 
 MAX_TAB_LABEL_LENGTH: int = 25
-COMPUTE_FAILED_TOOLTIP: str = "Computation failed - change the settings and Refresh"
 
 
 @dataclass(frozen=True)
@@ -26,10 +25,9 @@ class TabSource:
 
 @dataclass(frozen=True)
 class TabLabel:
-    """Short display label, full tooltip and search-friendly full source text."""
+    """Short display label and full tooltip."""
     label: str
     tooltip: str
-    full_source_name: str = ""
 
 
 def build_tab_source(
@@ -83,22 +81,42 @@ def _deduplicate_sources(sources: Sequence[Union[TabSource, Mapping[str, Any]]])
     return deduped
 
 
+def _subject_of(deduped: Sequence[TabSource]) -> str:
+    """What ``deduped`` sources are, in a few words: "" for none, the channel
+    of one, else the common channel or the common file "×N", or "Compare ×N"."""
+    n = len(deduped)
+    if n == 0:
+        return ""
+    cleaned_channels = [strip_channel_name_prefix(s.channel_name) for s in deduped]
+    if n == 1:
+        return cleaned_channels[0]
+    files = [s.file_name for s in deduped if s.file_name]
+    if len(set(cleaned_channels)) == 1 and cleaned_channels[0]:
+        return f"{cleaned_channels[0]} ×{n}"
+    if len(files) == n and len(set(files)) == 1 and files[0]:
+        return f"{files[0]} ×{n}"
+    return f"Compare ×{n}"
+
+
+def resolve_tab_subject(sources: Sequence[Union[TabSource, Mapping[str, Any]]]) -> str:
+    """What a graph's ``sources`` are, unshortened -- the one rule both the Tab
+    label and the graph's title name their curves by (#1072): "" for none, the
+    channel of a single source, else the common channel or the common file with
+    "×N", or "Compare ×N"."""
+    return _subject_of(_deduplicate_sources(sources))
+
+
 def build_tab_label(
     analysis_kind: str,
     sources: Sequence[Union[TabSource, Mapping[str, Any]]] = (),
     *,
-    dead_link: Optional[Any] = None,
-    compute_failed: bool = False,
     custom_label: Optional[str] = None,
     max_label_length: int = MAX_TAB_LABEL_LENGTH,
 ) -> TabLabel:
     """
-    Builds the display label, tooltip and full source name for a workspace graph tab.
+    Builds the display label and tooltip for a workspace graph tab.
 
-    - Dead link: ⚠ Missing: <channel>, with the reason in the tooltip.
-    - Failed compute: ⚠ Failed: <automatic label>, said in the tooltip too.
     - Custom label: overrides the automatic label; tooltip retains source details.
-      On a Dead link or a failed compute it reads ⚠ <custom label>.
     - Single source: <icon> <channel> (no ×N).
     - Comparison (N > 1):
         - common channel -> <icon> <channel> ×N
@@ -107,23 +125,6 @@ def build_tab_label(
     - Label width is capped at max_label_length (~25 chars) with an ellipsis.
     """
     trimmed_custom = custom_label.strip() if custom_label else ""
-
-    # 1. Missing file / Dead link
-    if dead_link is not None:
-        raw_channel = getattr(dead_link, "channel_name", "") or str(dead_link)
-        clean_channel = strip_channel_name_prefix(raw_channel) if raw_channel else "Missing"
-        reason = getattr(dead_link, "reason", "")
-        reason_text = f" ({reason})" if reason else ""
-        full_source = f"Missing: {clean_channel}"
-        raw_label = f"⚠ {trimmed_custom}" if trimmed_custom else f"⚠ {full_source}"
-        tooltip = f"{full_source}{reason_text}"
-        if trimmed_custom:
-            tooltip = f"{trimmed_custom}\n{tooltip}"
-        return TabLabel(
-            label=_elide(raw_label, max_label_length),
-            tooltip=tooltip,
-            full_source_name=full_source,
-        )
 
     # Resolve analysis kind icon
     try:
@@ -134,19 +135,16 @@ def build_tab_label(
         icon = ""
         display_name = analysis_kind
 
-    if compute_failed:
-        prefix = "⚠ Failed: "
-    else:
-        prefix = f"{icon} " if icon else ""
+    prefix = f"{icon} " if icon else ""
 
-    # 2. Deduplicated sources
+    # 1. Deduplicated sources
     deduped = _deduplicate_sources(sources)
     n = len(deduped)
 
     # Build sources tooltip lines
     cleaned_channels = [strip_channel_name_prefix(s.channel_name) for s in deduped]
     source_lines: List[str] = []
-    for s, ch in zip(deduped, cleaned_channels):
+    for s, ch in zip(deduped, cleaned_channels, strict=True):
         if s.file_name and ch:
             source_lines.append(f"{s.file_name} [{ch}]")
         elif s.file_name:
@@ -155,44 +153,27 @@ def build_tab_label(
             source_lines.append(ch)
 
     sources_summary = "\n".join(source_lines)
-    full_source_text = ", ".join(source_lines) if source_lines else display_name
 
-    # 3. Custom label
+    # 2. Custom label
     if trimmed_custom:
         tooltip = f"{trimmed_custom}\n{sources_summary}" if sources_summary else trimmed_custom
         return TabLabel(
-            label=_elide(f"⚠ {trimmed_custom}" if compute_failed else trimmed_custom, max_label_length),
-            tooltip=f"{COMPUTE_FAILED_TOOLTIP}\n{tooltip}" if compute_failed else tooltip,
-            full_source_name=trimmed_custom,
+            label=_elide(trimmed_custom, max_label_length),
+            tooltip=tooltip,
         )
 
-    # 4. Automatic label
+    # 3. Automatic label
     if n == 0:
         raw_label = f"{prefix}{display_name}".strip()
         tooltip = display_name
-        full_source_text = raw_label
-    elif n == 1:
-        clean_ch = cleaned_channels[0]
-        raw_label = f"{prefix}{clean_ch}".strip()
-        tooltip = source_lines[0] if source_lines else clean_ch
-        full_source_text = tooltip
     else:
-        # Check common channel
-        has_common_channel = len(set(cleaned_channels)) == 1 and bool(cleaned_channels[0])
-        files = [s.file_name for s in deduped if s.file_name]
-        has_common_file = len(files) == n and len(set(files)) == 1 and bool(files[0])
-
-        if has_common_channel:
-            raw_label = f"{prefix}{cleaned_channels[0]} ×{n}".strip()
-        elif has_common_file:
-            raw_label = f"{prefix}{files[0]} ×{n}".strip()
+        raw_label = f"{prefix}{_subject_of(deduped)}".strip()
+        if n == 1:
+            tooltip = source_lines[0] if source_lines else cleaned_channels[0]
         else:
-            raw_label = f"{prefix}Compare ×{n}".strip()
-
-        tooltip = sources_summary
+            tooltip = sources_summary
 
     return TabLabel(
         label=_elide(raw_label, max_label_length),
-        tooltip=f"{COMPUTE_FAILED_TOOLTIP}\n{tooltip}" if compute_failed else tooltip,
-        full_source_name=full_source_text,
+        tooltip=tooltip,
     )

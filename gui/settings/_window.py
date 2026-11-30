@@ -56,9 +56,17 @@ _NUMBER_DECIMALS = 1
 _NUMBER_MAXIMUM = 1e9
 
 
-def _format_db_reference(value: float) -> str:
-    """``1e-06``, ``2e-05``, ``1``: short, and read back by float() unchanged."""
-    return f"{float(value):.12g}"
+def _format_db_reference(value: float, editor: QLineEdit) -> str:
+    """``1e-06``, ``2e-05``, ``1,5``: short, with the decimal point of the editor's
+    validator, so the shown text is one the editor accepts and reads back unchanged."""
+    return f"{float(value):.12g}".replace(".", editor.validator().locale().decimalPoint())
+
+
+def _parse_db_reference(editor: QLineEdit) -> float:
+    """The typed number read by the same locale its validator accepted it under
+    (a decimal comma under sk_SK, AS15); NaN when it is not a number."""
+    value, ok = editor.validator().locale().toDouble(editor.text())
+    return value if ok else math.nan
 
 
 def _build_highlighted_text(parts: tuple[tuple[str, bool], ...]) -> str:
@@ -399,14 +407,11 @@ class SettingsWindow(QDialog):
         if not editor.isModified():
             return
         editor.setModified(False)
-        try:
-            value = float(editor.text())
-        except ValueError:
-            value = math.nan
+        value = _parse_db_reference(editor)
         if math.isfinite(value) and value > 0:
             self._on_edited(key, value)
         else:
-            editor.setText(_format_db_reference(self._draft.value(key)))
+            editor.setText(_format_db_reference(self._draft.value(key), editor))
 
     def _ask_apply_changes(self) -> QMessageBox.StandardButton:
         box = QMessageBox(self)
@@ -440,7 +445,7 @@ class SettingsWindow(QDialog):
             elif isinstance(editor, (QSpinBox, QDoubleSpinBox)):
                 editor.setValue(self._draft.value(key))
             elif isinstance(editor, QLineEdit):
-                editor.setText(_format_db_reference(self._draft.value(key)))
+                editor.setText(_format_db_reference(self._draft.value(key), editor))
             else:
                 editor.setChecked(bool(self._draft.value(key)))
             editor.blockSignals(False)

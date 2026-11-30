@@ -12,7 +12,7 @@ When a spectrum is first drawn, the default band covers 10% to 35% of that spect
 
 ## What the value measures
 
-The value uses the graph's **base curve**: the spectrum that opened the graph. Other curves added for comparison do not contribute to the same readout. Band RMS is always an RMS value in the channel's [physical unit](topic:units/intro), such as g or Pa; it is not the spectrum's displayed Peak value.
+The value uses the graph's **first curve**: the topmost one in the legend. Other curves in the graph do not contribute to the same readout; when the first curve is removed, the readout measures the curve that is now first. Band RMS is always an RMS value in the channel's [physical unit](topic:units/intro), such as g or Pa; it is not the spectrum's displayed Peak value.
 
 The calculation integrates the spectrum's energy per bin. If an edge crosses a bin, that bin contributes in proportion to the fraction of its frequency width inside the band. Moving an edge within a bin therefore changes the value smoothly instead of switching the whole bin in or out. The square root of the summed energy is the Band RMS.
 
@@ -26,7 +26,7 @@ In *Settings* → *View*, **X axis unit** changes the horizontal display scale a
 
 ## Which curves support it
 
-The readout needs a 1D spectrum behind the base curve. A time-domain channel that you compute in **Spectrum 1D** has one. A precomputed imported result that is already an order curve, such as a MASTA result ([Supported formats](topic:import/formats)), is an [order cut](topic:order_tracking/orders) rather than a spectrum and has no Band RMS band. If a displayed spectrum lacks energy per bin, the readout says **Band RMS unavailable**.
+The readout needs a 1D spectrum behind the first curve. A time-domain channel that you compute in **Spectrum 1D** has one. A precomputed imported result that is already an order curve, such as a MASTA result ([Supported formats](topic:import/formats)), is an [order cut](topic:order_tracking/orders) rather than a spectrum and has no Band RMS band. If a displayed spectrum lacks energy per bin, the readout says **Band RMS unavailable**.
 
 ## What is saved
 

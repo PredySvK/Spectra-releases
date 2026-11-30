@@ -58,7 +58,6 @@ in English.
 from dataclasses import replace
 from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QGridLayout,
     QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout,

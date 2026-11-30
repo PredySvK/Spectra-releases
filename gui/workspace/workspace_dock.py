@@ -22,16 +22,15 @@ Two kinds of methods:
 
 The attributes are part of the contract as well, read directly rather than
 through ``getattr(..., default)`` -- a default would swallow a misspelt name
-just as ``hasattr`` did (#971, #972). ``dock_id``, ``analysis_kind`` and what
-the dock shows (``run_index``, ``channel_meta``, ``tacho_block``,
-``plot_widget``) and its ``evaluation_config`` are only declared: each subclass
+just as ``hasattr`` did (#971, #972). ``dock_id``, ``analysis_kind``, the
+``plot_widget`` and the ``evaluation_config`` are only declared: each subclass
 sets them while it is built, so one that forgets fails on the first read.
-``custom_tab_label``, ``dead_link`` and ``compute_failed`` have their empty
-value here -- no dock is born with a user-assigned label, a Dead link or a
-failed compute. The Tab label is built from them (#900).
+``custom_tab_label`` has its empty value here -- no dock is born with a
+user-assigned label. A dock holds no channel or tacho of its own: what it
+shows came by drop (#1071).
 
 What only one kind of dock has (``GraphDock.curves``, a ``SpectrogramDock``'s
-``vib_block``, ``spectrogram`` and ``canonical_block``) is not declared here:
+``spectrogram`` and ``canonical_block``) is not declared here:
 code that may hold either kind branches on ``isinstance`` and reads it directly.
 
 The signals are part of the contract too: Workspace connects all of them on
@@ -46,10 +45,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
-from core.data_block import NVHDataBlock
 from core.evaluation import EvaluationConfig
-from core.models import ChannelMetadata, MeasurementRunIndex
-from session.data_pool import DeadLink
 
 
 class WorkspaceDock(QWidget):
@@ -61,23 +57,15 @@ class WorkspaceDock(QWidget):
     # The dock's Analysis kind (view_models.analysis_kinds); set by each
     # subclass in __init__, and Workspace may re-assign it.
     analysis_kind: str
-    # Which channel the dock shows, and the tacho it holds; each None until
-    # known. Set by each subclass in __init__, re-assigned as channels land.
-    run_index: Optional[MeasurementRunIndex]
-    channel_meta: Optional[ChannelMetadata]
-    tacho_block: Optional[NVHDataBlock]
     # The plot the dock draws on; set by each subclass as it builds its UI.
     plot_widget: pg.PlotWidget
     # The dock's Evaluation configuration, saved with its tab; set by each subclass.
     evaluation_config: EvaluationConfig
     # The user-assigned Tab label, or None for the built one.
     custom_tab_label: Optional[str] = None
-    # Why this dock's saved recipe could not be brought back, or None. Lasts
-    # until the project is opened again; Save writes the recipe back whole.
-    dead_link: Optional[DeadLink] = None
-    # A restored dock whose file read but whose compute failed, until a later
-    # compute lands.
-    compute_failed: bool = False
+    # The user said "Don't show again" to Auto Refresh's slow-recompute
+    # question on this dock (#1054); saved with its tab.
+    auto_refresh_quiet: bool = False
 
     # A channel drag dropped on the dock: the list of channel descriptors
     # (ChannelDropTargetMixin), routed by Workspace.route_channel_drop.
@@ -93,26 +81,16 @@ class WorkspaceDock(QWidget):
     # The `T` shortcut for the app-level Track cursor switch, likewise owned by Workspace.
     sig_track_cursor_toggle_requested = Signal()
 
-    # Fired the first time this dock's model goes from empty to holding a
-    # base trace. Workspace uses it to re-run the Local filter's
-    # focus-change routing (FilterRoutingHandler.dock_focus_changed): that
-    # routing already runs once at build_shell/tab-focus time, but a fresh
-    # dock's model is still None then, so a Local filter's Channel facet
-    # comes back empty and never gets a chance to default itself onto this
-    # dock's own (still nonexistent) channel -- see gui/handlers/
-    # filter_routing.py._apply_mask_filter predicate, which then hides the base trace
-    # the moment it actually renders. Not emitted on later renders (unit
-    # change, refresh): those don't change which channels this dock offers.
-    sig_first_trace_rendered = Signal()
-
-    # Fired every time a trace is appended to an already-rendered dock (a
-    # second/third channel dropped in, an overlay curve; once per coalesced
-    # batch that added curves). A Local filter's Channel facet is built from this dock's own
-    # traces (filter_routing.refresh_filter_panel), and that only
-    # gets re-run on a dock-focus or profile-focus change -- so a channel
-    # added to the dock that already has focus left the panel showing the
-    # stale trace count until something else (Configure Filters' Apply,
-    # switching tabs and back) happened to re-trigger it.
+    # Fired every time this dock ends a change holding more curves than
+    # before: the first curve onto an empty dock, a second/third channel
+    # dropped in, an added curve (once per coalesced batch that added curves).
+    # A Local filter's Channel facet is built from this dock's own traces
+    # (filter_routing.refresh_filter_panel), and that only gets re-run on a
+    # dock-focus or profile-focus change -- a fresh dock is focused while its
+    # model is still None, and a channel added to the focused dock left the
+    # panel on the stale trace count. Workspace re-runs the focus routing on
+    # this signal. Not emitted on later renders (unit change, refresh): those
+    # don't change which channels this dock offers.
     sig_trace_added = Signal()
 
     # Fired every time this dock's drawn content or its Trace-filter mask
@@ -121,7 +99,7 @@ class WorkspaceDock(QWidget):
     # The Evaluation card is the one
     # listener -- one signal at this chokepoint instead of a recompute call
     # threaded through every action that can add/remove/hide a curve
-    # (channel drop, overlay, live compute, Result Pool load/unload).
+    # (channel drop, live compute, Result Pool load/unload).
     sig_content_or_mask_changed = Signal()
 
     # --- required -------------------------------------------------------

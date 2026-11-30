@@ -2,7 +2,6 @@
 
 import dataclasses
 import itertools
-import json
 import statistics
 import threading
 import time
@@ -174,7 +173,7 @@ def _expand_settings(plan: BenchmarkPlan) -> List[Dict[str, Any]]:
         combinations = []
         for values in itertools.product(*[swept[k] for k in keys]):
             combo = dict(plan.base)
-            combo.update(dict(zip(keys, values)))
+            combo.update(dict(zip(keys, values, strict=True)))
             if combo not in combinations:
                 combinations.append(combo)
         return combinations

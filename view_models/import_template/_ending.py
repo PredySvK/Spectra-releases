@@ -2,10 +2,11 @@
 How the import wizard ends: which actions it offers, why one cannot be used yet, the
 template it opens on, and how a finished one saved.
 
-Library: Save into the library. Misfit: Overwrite the template loaded (same name) or
-Save as new into the library. Project: apply the edit to the project's copy (same
-name). Overwrite and Apply write nothing: the caller replaces the project's copy
-after its summary. Writing a library file is the caller's, on the GUI thread (§1.137).
+Library: Save into the library. Misfit: Apply the edit to the project's copy (same
+name) or Save as new into the library. Project: Apply only. Apply writes nothing: the
+caller replaces the project's copy after its summary. Writing a library file is the
+caller's, on the GUI thread (§1.137). One name rule (`resolve_new_name_problem`) holds
+for every Save as new, the wizard's and the one offered after Apply.
 """
 
 import dataclasses
@@ -20,17 +21,17 @@ from view_models.import_template._wizard import TemplateWizard, resolve_library_
 ENDING_LIBRARY = "library"
 ENDING_MISFIT = "misfit"
 ENDING_PROJECT = "project"
-SAVED_OVERWRITE = "overwrite"
+SAVED_APPLIED = "applied"
 SAVED_NEW = "new"
 
 ACTION_SAVE = "save"
-ACTION_OVERWRITE = "overwrite"
+ACTION_APPLY = "apply"
 ACTION_SAVE_AS_NEW = "save_as_new"
 
 _ACTIONS = {
     ENDING_LIBRARY: (ACTION_SAVE,),
-    ENDING_MISFIT: (ACTION_OVERWRITE, ACTION_SAVE_AS_NEW),
-    ENDING_PROJECT: (ACTION_OVERWRITE,),
+    ENDING_MISFIT: (ACTION_APPLY, ACTION_SAVE_AS_NEW),
+    ENDING_PROJECT: (ACTION_APPLY,),
 }
 
 
@@ -73,23 +74,34 @@ class WizardEnding:
         """Why `action` cannot be used with the template as it stands, blank when it can."""
         if action not in self.resolve_actions():
             return f"This wizard does not offer '{action}'."
-        if action == ACTION_OVERWRITE:
-            return self._resolve_overwrite_problem(wizard, preview)
-        name = wizard.template.name.strip()
+        if action == ACTION_APPLY:
+            return self._resolve_apply_problem(wizard, preview)
+        name = wizard.template.name
         if action == ACTION_SAVE_AS_NEW:
-            taken = {other.strip().lower() for other in self.taken_names} | {wizard.original_name.strip().lower()}
-            if name and name.lower() in taken:
-                return f"A template '{name}' exists already; save the new one under another name."
-        return (resolve_library_save_problem(name, self.builtin_names)
-                or wizard.resolve_fit_problem(preview))
+            problem = self.resolve_new_name_problem(name, wizard.original_name)
+        else:
+            problem = resolve_library_save_problem(name, self.builtin_names)
+        return problem or wizard.resolve_fit_problem(preview)
+
+    def resolve_new_name_problem(self, name: str, original_name: str) -> str:
+        """
+        Why a template edited from `original_name` cannot be saved as new under
+        `name`, blank when it can: not blank, not a built-in's, not one of the
+        project's templates, not the original.
+        """
+        name = name.strip()
+        taken = {other.strip().lower() for other in self.taken_names} | {original_name.strip().lower()}
+        if name and name.lower() in taken:
+            return f"A template '{name}' exists already; save the new one under another name."
+        return resolve_library_save_problem(name, self.builtin_names)
 
     def resolve_saved_as(self, action: str) -> str:
-        """How a wizard that ended in `action` saved: `SAVED_OVERWRITE` wrote nowhere, `SAVED_NEW` is in the library."""
-        return SAVED_OVERWRITE if action == ACTION_OVERWRITE else SAVED_NEW
+        """How a wizard that ended in `action` saved: `SAVED_APPLIED` wrote nowhere, `SAVED_NEW` is in the library."""
+        return SAVED_APPLIED if action == ACTION_APPLY else SAVED_NEW
 
-    def _resolve_overwrite_problem(self, wizard: TemplateWizard, preview: SamplePreview) -> str:
+    def _resolve_apply_problem(self, wizard: TemplateWizard, preview: SamplePreview) -> str:
         if wizard.template.name.strip() != wizard.original_name.strip():
-            return (f"Overwrite keeps the name '{wizard.original_name}'; "
+            return (f"Apply keeps the name '{wizard.original_name}'; "
                     "under another name, save it as a new template.")
         return wizard.resolve_fit_problem(preview)
 

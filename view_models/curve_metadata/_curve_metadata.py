@@ -34,7 +34,7 @@ def build_curve_metadata(
     parameter_sets = tuple(parameter_sets_from_traces(identities))
 
     records: List[Dict[str, Any]] = []
-    for trace, identity in zip(traces, identities):
+    for trace, identity in zip(traces, identities, strict=True):
         record: Dict[str, Any] = {COLUMN_RESULT_SET: identity.result_set_label or RESULT_SET_LIVE}
         parameter_set = parameter_set_for_signature(identity.parameter_signature, parameter_sets)
         builtins = {

@@ -181,6 +181,13 @@ class FilterPanel(ProfileTabsMixin, QWidget):
     # open dock and the Data Pool narrowing at once.
     show_all_toggled = Signal(bool)
 
+    # pool_query() -- or whether it applies at all -- may have just changed:
+    # a rebuild (a new offering), a facet edit, or either panel-wide switch.
+    # The Data Pool tree listens for this to re-apply its visibility; the panel
+    # owns every input of pool_query(), so it is the one place that knows when,
+    # and no caller that rebuilds the panel has to remember the pool (#1075).
+    pool_query_changed = Signal()
+
     # A card was duplicated from its tab's context menu -- (source id, new id).
     # The panel side (a copy of the checked state) is already done by the time
     # this fires; gui.handlers.filter_routing listens for it to carry the other
@@ -265,6 +272,7 @@ class FilterPanel(ProfileTabsMixin, QWidget):
         self.facet_grid = FacetGrid(
             self._selection_store, lambda: (self._active_profile_id, self._current_dock_id))
         self.facet_grid.selection_changed.connect(self.selection_changed)
+        self.facet_grid.selection_changed.connect(self.pool_query_changed)
         self.btn_configure_filters = self.facet_grid.btn_configure
         outer.addWidget(self.facet_grid, stretch=1)
 
@@ -275,6 +283,7 @@ class FilterPanel(ProfileTabsMixin, QWidget):
             "filters work without any result set having been computed yet."
         )
         self.cb_filter_data_pool.toggled.connect(self.data_pool_filter_toggled.emit)
+        self.cb_filter_data_pool.toggled.connect(self.pool_query_changed)
 
         # A second, always-visible way to flip the active custom profile's
         # scope -- the tab bar's right-click "Make Global"/"Make Local" (T1)
@@ -323,6 +332,7 @@ class FilterPanel(ProfileTabsMixin, QWidget):
             )
         else:
             self.label_status.setText("")
+        self.pool_query_changed.emit()
 
     def pool_query(self) -> ColumnRule:
         return self.facet_grid.pool_query()

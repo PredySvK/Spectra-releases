@@ -3,8 +3,8 @@ Tab cache orchestration: which file a tab's newly landed Live
 result goes to, which file a restore reads, and the log lines for both.
 
 `TabCacheFiles` owns the Tab cache file name of every curve of an open tab,
-under one key per curve (`TabCacheCurve`: the tab plus its base curve or a
-dropped channel's channel key); the capture of the open tabs for a Save takes
+under one key per channel (`TabCacheCurve`: the tab plus the channel's
+channel key); the capture of the open tabs for a Save takes
 the names from it. It also decides and starts every write: with a project
 folder on a dock task, while Untitled it holds the write until the first Save,
 and it handles a failed write and a closed tab.
@@ -19,7 +19,7 @@ runs in `live_compute.run_live_compute`, the write is
 An Untitled project has no folder to write to: `TabCacheFiles` keeps
 its results (`HeldTabCacheWrites`, private to it) in memory under names from `io_modules.tab_cache.build_tab_cache_name` until the
 first Save, which writes those the saved tabs name
-(`session.tab_cache.build_referenced_tab_cache_names`, #731). Any curve of a tab can be held, not just the base.
+(`session.tab_cache.build_referenced_tab_cache_names`, #731). Any channel of a tab can be held.
 
 What does NOT belong here: the file format (io_modules.tab_cache), deciding
 which tabs are computed (gui/workspace), and the

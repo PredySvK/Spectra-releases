@@ -14,7 +14,10 @@ Architecture:
   gesture to the document; `resolve_wire_targets` only previews.
 - Properties: build_block_form, BlockForm, BlockFormField and the WIDGET_*
   kinds -- which rows a block's form shows; resolve_block_form_params reads
-  the form's entries back as params (#898). build_input_options, InputOptions
+  the form's entries back as params (#898), with the ribbon's reading and
+  limits (#1077); resolve_block_form_entries gives what the form shows after
+  one field changed (a new Tracking Mode starts at its step default).
+  build_input_options, InputOptions
   -- what the Input block's selection combo offers. BlockSettingsDraft,
   resolve_block_settings_draft -- unapplied block settings and whether they
   survive a canvas redraw.
@@ -26,7 +29,7 @@ What does NOT belong here: Qt widgets, `setText`/`setStyleSheet` calls
 
 from ._block_form import (
     WIDGET_CHECK, WIDGET_CHOICE, WIDGET_DECIMAL, WIDGET_INTEGER, WIDGET_TEXT,
-    BlockForm, BlockFormField, build_block_form, resolve_block_form_params,
+    BlockForm, BlockFormField, build_block_form, resolve_block_form_entries, resolve_block_form_params,
 )
 from ._block_settings_draft import BlockSettingsDraft, resolve_block_settings_draft
 from ._input_options import InputOptions, build_input_options
@@ -45,7 +48,7 @@ __all__ = [
     "BlockAdd", "BlockDelete", "BlockMove", "BlockSettingsApply", "InputChoice",
     "WireConnect", "WireDisconnect",
     "resolve_wire_targets",
-    "BlockForm", "BlockFormField", "build_block_form", "resolve_block_form_params",
+    "BlockForm", "BlockFormField", "build_block_form", "resolve_block_form_entries", "resolve_block_form_params",
     "WIDGET_CHECK", "WIDGET_CHOICE", "WIDGET_DECIMAL", "WIDGET_INTEGER", "WIDGET_TEXT",
     "InputOptions", "build_input_options",
     "BlockSettingsDraft", "resolve_block_settings_draft",

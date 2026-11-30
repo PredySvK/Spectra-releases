@@ -190,7 +190,7 @@ class AppContext(QObject):
         self.legend_default_config: LegendConfig = self._load_legend_default()
         # Default False = current behaviour: a dropped comparison curve is
         # computed with the ribbon's current SpectrumConfig. True = it instead
-        # inherits compute_spec off the dock's base trace, so a dropped curve
+        # inherits compute_spec off the dock's first curve, so a dropped curve
         # matches what is already on screen (session_persistence PLAN.md §4
         # R1). A working habit, not a graph property -- QSettings like other
         # ribbon toggles, never written to the project (see
@@ -345,8 +345,6 @@ class AppContext(QObject):
 
     def apply_integrate_effects(self, result: IntegrateResult) -> None:
         """Apply shell effects reported by a Data Pool integration."""
-        if result.unit_corrections:
-            self.log(f"PROJECT: Applied {result.unit_corrections} unit correction(s) from the project.")
         if result.metadata_synced:
             self.log(f"PROJECT: Synced metadata for {result.metadata_synced} source(s).")
         if result.is_new_folder:

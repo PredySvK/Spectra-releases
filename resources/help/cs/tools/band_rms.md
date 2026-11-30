@@ -12,7 +12,7 @@ Po prvním vykreslení spektra pokrývá výchozí pásmo 10 až 35 % jeho frekv
 
 ## Co hodnota měří
 
-Hodnota se počítá ze **základní křivky** grafu, tedy ze spektra, které graf otevřelo. Další křivky přidané pro porovnání do stejné hodnoty nevstupují. Band RMS je vždy efektivní hodnota ve [fyzikální jednotce](topic:units/intro) kanálu, například g nebo Pa; nejde o zobrazenou hodnotu Peak spektra.
+Hodnota se počítá z **první křivky** grafu, tedy z té, která je v legendě nahoře. Ostatní křivky grafu do stejné hodnoty nevstupují; když první křivku odeberete, měří se křivka, která je teď první. Band RMS je vždy efektivní hodnota ve [fyzikální jednotce](topic:units/intro) kanálu, například g nebo Pa; nejde o zobrazenou hodnotu Peak spektra.
 
 Výpočet integruje energii po binech spektra. Pokud okraj protíná bin, bin přispívá úměrně části své frekvenční šířky, která leží uvnitř pásma. Posun okraje uvnitř binu proto mění hodnotu plynule, místo aby se celý bin náhle započítal nebo vynechal. Odmocnina ze součtu energií je Band RMS.
 
@@ -26,7 +26,7 @@ V *Settings* → *View* přepíná **X axis unit** měřítko vodorovného zobra
 
 ## Které křivky funkci podporují
 
-Výpočet potřebuje 1D spektrum základní křivky. Časový signál, který spočítáte v **Spectrum 1D**, tuto podmínku splňuje. Předpočítaný importovaný výsledek, který už je křivkou řádu, například výsledek MASTA ([Podporované formáty](topic:import/formats)), je [řez řádem](topic:order_tracking/orders), nikoli spektrum, a pásmo Band RMS nemá. Pokud zobrazené spektrum nemá energii po binech binů, hodnota se zobrazí jako **Band RMS unavailable**.
+Výpočet potřebuje 1D spektrum první křivky. Časový signál, který spočítáte v **Spectrum 1D**, tuto podmínku splňuje. Předpočítaný importovaný výsledek, který už je křivkou řádu, například výsledek MASTA ([Podporované formáty](topic:import/formats)), je [řez řádem](topic:order_tracking/orders), nikoli spektrum, a pásmo Band RMS nemá. Pokud zobrazené spektrum nemá energii po binech binů, hodnota se zobrazí jako **Band RMS unavailable**.
 
 ## Co se ukládá
 

@@ -305,10 +305,11 @@ class HelpWindow(QWidget):
         self._set_tree_filter({r.topic_id for r in results})
 
     def _on_search_return_pressed(self) -> None:
-        for item in self.tree.findItems("*", Qt.MatchFlag.MatchWildcard | Qt.MatchFlag.MatchRecursive):
-            if not item.isHidden():
-                self.tree.setCurrentItem(item)
-                break
+        # The first search result, not the first visible tree node: the filter keeps
+        # non-matching ancestors visible for navigation and loses the result order.
+        results = build_help_search_results(self.search_box.text(), self._language)
+        if results:
+            self.open_topic(results[0].topic_id)
 
     def _set_tree_filter(self, matching_ids: set[str] | None) -> None:
         self.tree.blockSignals(True)

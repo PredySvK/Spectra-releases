@@ -29,8 +29,11 @@ from io_modules.import_template._db_reference import convert_db_to_linear, resol
 from core.source_amplitude import (
     SOURCE_AMPLITUDE_PEAK, SOURCE_AMPLITUDE_PEAK_TO_PEAK, SOURCE_AMPLITUDE_RMS,
 )
+from core.source_format import SOURCE_FORMAT_LINEAR, resolve_source_format_unit
 from core.units import determine_channel_type
-from io_modules.import_template._text_chips import ChipRoles, build_chip_roles, resolve_rate_hz
+from io_modules.import_template._text_chips import (
+    ChipRoles, build_chip_roles, resolve_missing_text_problem, resolve_rate_hz,
+)
 from io_modules.import_template._text_table import TextFormat, is_text_table, read_text_rows
 from io_modules.number_pairs import NumberPairs, read_number_pairs
 
@@ -72,10 +75,14 @@ class Workbook:
     A table file's sheets in file order, each its rows of cell values. A text
     file is one sheet named like the file; `text_format` is how it was parsed
     and `detected_text_format` what the file itself suggests (None for a workbook).
+    `file_sheet_names` are all the file's sheets, read or not: a template's sheet
+    rule picks from them, never from the read ones ("without the last N" would
+    leave out N more).
     """
 
     path: str
     sheets: Tuple[Tuple[str, Tuple[tuple, ...]], ...]
+    file_sheet_names: Tuple[str, ...]
     text_format: Optional[TextFormat] = None
     detected_text_format: Optional[TextFormat] = None
 
@@ -112,7 +119,7 @@ def read_workbook(path: str, sheets: Union[None, Sequence[str], Callable[[Sequen
         if callable(sheets):
             sheets = sheets([name])
         listed = sheets is None or not sheets or name in sheets
-        return Workbook(path, ((name, rows),) if listed else (), used, detected)
+        return Workbook(path, ((name, rows),) if listed else (), (name,), used, detected)
     import openpyxl
     book = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
@@ -126,7 +133,8 @@ def read_workbook(path: str, sheets: Union[None, Sequence[str], Callable[[Sequen
         else:
             read = [sheet for sheet in book.worksheets if sheet.title in set(sheets)]
         return Workbook(path, tuple(
-            (sheet.title, tuple(sheet.iter_rows(max_row=max_row, values_only=True))) for sheet in read))
+            (sheet.title, tuple(sheet.iter_rows(max_row=max_row, values_only=True))) for sheet in read),
+            tuple(sheet.title for sheet in book.worksheets))
     finally:
         book.close()
 
@@ -150,6 +158,7 @@ class TemplateChannel:
     sample_rate: float = 0.0
     problem: str = ""
     metadata: Tuple[Tuple[str, Any], ...] = ()
+    source_format: str = SOURCE_FORMAT_LINEAR
 
 
 @dataclass(frozen=True)
@@ -158,7 +167,6 @@ class SheetReading:
 
     sheet: str
     heading_row: int
-    header_top_row: int
     data_row: int
     channels: Tuple[TemplateChannel, ...]
 
@@ -192,9 +200,17 @@ class TemplateReading:
 
 
 def resolve_linear_values(channel: TemplateChannel) -> np.ndarray:
-    """The channel's amplitudes as the file's linear amplitude: values stated in dB are converted, others are as read."""
+    """
+    The channel's values on a linear (not dB) scale, in its Source format:
+    values stated in dB are converted, others are as read. A Power or PSD
+    value in dB is the same dB number as its amplitude's, so it is the
+    square of the amplitude the dB stand for.
+    """
     values = np.asarray(channel.pairs.pairs, dtype=np.float64).reshape(-1, 2)[:, 1]
-    return convert_db_to_linear(values, channel.db_reference) if channel.db_reference > 0 else values
+    if channel.db_reference <= 0:
+        return values
+    linear = convert_db_to_linear(values, channel.db_reference)
+    return linear if channel.source_format == SOURCE_FORMAT_LINEAR else np.square(linear)
 
 
 def resolve_head_row_count(template: ImportTemplate) -> int:
@@ -286,6 +302,22 @@ def resolve_header_column(layout: str, x_column: int, y_column: int) -> int:
     return x_column if layout == LAYOUT_XY_PAIRS else y_column
 
 
+def resolve_source_cell(source: Union[TextSource, ChipRef], heading_row: int, header_column: int,
+                        y_column: int) -> Optional[Tuple[int, int]]:
+    """
+    The (row, column) of the cell a channel's header source is in, from 0: the
+    heading row's is the amplitude column's heading cell, a row above it is in
+    the channel's header column (a pair's X column); None for the sheet name,
+    the file name or the folder. ValueError for a header row above the sheet.
+    """
+    if source.source != SOURCE_HEADER:
+        return None
+    row = heading_row - source.row_above
+    if row < 0:
+        raise ValueError(resolve_missing_text_problem(source))
+    return row, (y_column if source.row_above == 0 else header_column)
+
+
 def resolve_source_text(rows: Sequence[tuple], heading_row: int, column: int, source: Union[TextSource, ChipRef],
                         sheet: str, file_path: str) -> str:
     """The whole text of a source (its header row, the sheet name, the file name or the folder); ValueError for a header row above the sheet."""
@@ -295,11 +327,8 @@ def resolve_source_text(rows: Sequence[tuple], heading_row: int, column: int, so
         return os.path.splitext(os.path.basename(file_path))[0]
     if source.source == SOURCE_FOLDER:
         return os.path.basename(os.path.dirname(os.path.abspath(file_path)))
-    row = heading_row - source.row_above
-    if row < 0:
-        raise ValueError(f"header row {source.row_above} above the heading row does not exist")
-    cells = rows[row]
-    return resolve_cell_text(cells[column]) if column < len(cells) else ""
+    row, column = resolve_source_cell(source, heading_row, column, column)
+    return resolve_cell_text(_cell(rows[row], column))
 
 
 def resolve_source_amplitude(cell, bare: str) -> str:
@@ -323,13 +352,16 @@ def resolve_header_unit(cell) -> str:
 def resolve_chip_source_text(rows: Sequence[tuple], heading_row: int, column: int, y_column: int,
                               source: TextSource, sheet: str, file_path: str) -> str:
     """
-    The text of a source for one channel: the heading row is the
-    amplitude column's heading cell without its "(unit)", a row above it the
-    channel's header column; ValueError for a header row above the sheet.
+    The text of a source for one channel, from the cell `resolve_source_cell`
+    names: the heading cell without its trailing "(unit)", so the text is
+    always where that cell's text starts; ValueError for a header row above
+    the sheet.
     """
-    if source.source == SOURCE_HEADER and source.row_above == 0:
-        return _UNIT_RE.sub("", resolve_cell_text(_cell(rows[heading_row], y_column))).strip()
-    return resolve_source_text(rows, heading_row, column, source, sheet, file_path)
+    cell = resolve_source_cell(source, heading_row, column, y_column)
+    if cell is None:
+        return resolve_source_text(rows, heading_row, column, source, sheet, file_path)
+    text = resolve_cell_text(_cell(rows[cell[0]], cell[1]))
+    return _UNIT_RE.sub("", text).strip() if source.row_above == 0 else text
 
 
 def _resolve_chip_roles(template: ImportTemplate, rows, heading_row: int, column: int, y_column: int,
@@ -354,7 +386,8 @@ def _read_channel(index: int, sheet: str, rows, heading_row: int, data_row: int,
     timed = template.data_kind == DATA_KIND_TIME_SIGNAL
     has_x = x_column != NO_X_COLUMN
     x_unit = (template.x_unit or resolve_header_unit(_cell(heading, x_column))) if has_x else "s"
-    unit = template.amplitude_unit or resolve_header_unit(_cell(heading, y_column))
+    unit = resolve_source_format_unit(template.amplitude_unit or resolve_header_unit(_cell(heading, y_column)),
+                                      template.source_format)
     source_amplitude = (template.fixed_source_amplitude
                         or resolve_source_amplitude(_cell(heading, y_column), template.source_amplitude))
     problems: List[str] = []
@@ -409,7 +442,7 @@ def _read_channel(index: int, sheet: str, rows, heading_row: int, data_row: int,
         order=order, source_amplitude=source_amplitude, pairs=pairs, db_reference=db_reference,
         sample_rate=sample_rate,
         problem=problems[0] if problems else "",
-        metadata=chip_roles.metadata)
+        metadata=chip_roles.metadata, source_format=template.source_format)
 
 
 def _resolve_chip_sample_rate(template: ImportTemplate, chip_roles: ChipRoles) -> float:
@@ -427,16 +460,11 @@ def _resolve_channel_type(template: ImportTemplate, unit: str, name: str) -> str
     return template.channel_type or determine_channel_type(unit, name)
 
 
-def _header_top_row(template: ImportTemplate, heading_row: int) -> int:
-    reach = max((source.row_above for source in template.texts if source.source == SOURCE_HEADER), default=0)
-    return max(0, heading_row - reach)
-
-
 def build_template_reading(workbook: Workbook, template: ImportTemplate) -> TemplateReading:
     """Every channel the template reads in the workbook, or why the workbook does not fit it."""
     readings: List[SheetReading] = []
     channels: List[TemplateChannel] = []
-    sheets = resolve_read_sheets(workbook.sheet_names, template)
+    sheets = resolve_read_sheets(workbook.file_sheet_names, template)
     if not sheets:
         return TemplateReading(misfit="the workbook has no sheet")
     timed = template.data_kind == DATA_KIND_TIME_SIGNAL
@@ -462,8 +490,7 @@ def build_template_reading(workbook: Workbook, template: ImportTemplate) -> Temp
                           workbook.path)
             for number, pair in enumerate(columns))
         channels.extend(sheet_channels)
-        readings.append(SheetReading(sheet, heading_row, _header_top_row(template, heading_row),
-                                     data_row, sheet_channels))
+        readings.append(SheetReading(sheet, heading_row, data_row, sheet_channels))
     skipped = tuple(skipped_sheets)
     if not readings:
         return TemplateReading(misfit=f"no sheet has the heading row: {skipped[0].reason}", skipped_sheets=skipped)

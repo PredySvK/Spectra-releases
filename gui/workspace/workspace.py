@@ -8,11 +8,10 @@ class docstring; the tab strip's own behaviour
 (menu, rename, MRU, tab list) is `gui.workspace.tab_strip.TabStrip`.
 """
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QTabBar, QTabWidget, QWidget
 
-from core.jobs import job_step
 from gui.workspace.plot_title import set_plot_title
 from gui.workspace.graph_dock import GraphDock
 from gui.workspace.spectrogram_dock import SpectrogramDock
@@ -20,31 +19,34 @@ from gui.workspace.tab_strip import TabStrip
 from gui.workspace.workspace_dock import WorkspaceDock
 from gui.handlers.companion_curves import CompanionCurvesHandler
 from gui.handlers.dock_tab_label import resolve_dock_tab_label, update_dock_tab_label
-from gui.workspace.live_compute import DockBaseCurveTarget
 from io_modules.tab_cache import write_tab_cache_file
 from orchestration import tab_cache
 from orchestration.channel_drop import build_channel_descriptors, resolve_dropped_channels
-from orchestration.open_tabs import resolve_curve_refusal
-from orchestration.dock_tasks import PURPOSE_COMPUTE, PURPOSE_TAB_CACHE, DockTasks
+from orchestration.dock_tasks import PURPOSE_TAB_CACHE, DockTasks
 from core.evaluation import EvaluationConfig
 from core.legend_config import LegendConfig
-from core.units import strip_channel_name_prefix
 from gui.workspace.open_tabs import OpenTabs
-from io_modules.measurement_files import canonical_path
-from session.data_pool import DeadLink, ResolvedTrace
-from session.project import channel_label_for
-from orchestration import live_compute
-from orchestration.live_compute import ComputeOrigin
-from selection.tacho import tacho_missing
 from signal_processing.result_blocks import TrackingScratch
+from view_models.plot import MovedRuns, resolve_moved_run
 from view_models.tab_label import TabLabel, build_tab_label, build_tab_source
 from view_models.analysis_kinds import (
     ANALYSIS_MODE_PROJECT, ANALYSIS_ORDERS, ANALYSIS_OVERALL_LEVEL, ANALYSIS_SPECTROGRAM, ANALYSIS_SPECTRUM,
-    ANALYSIS_TIME, SKIP_CAPACITY, SKIP_IMPORTED, resolve_channel_analysis_kind, resolve_open_plan,
-    resolve_analysis_kind, resolve_analysis_mode, resolve_analysis_mode_of_kind,
+    SKIP_IMPORTED, resolve_open_plan,
+    resolve_analysis_kind, resolve_analysis_mode,
 )
 
 HOME_TAB_TITLE = "Home Workspace"
+
+def build_dock_tasks(job_runner, tab_widget) -> DockTasks:
+    """
+    The one `DockTasks` of the docks in `tab_widget`: a result is
+    wanted while its dock is still a tab there. A module-level function, like
+    `find_dock_by_id`, so the composition root can build it before Workspace
+    and hand the same one to `ResultContentHandler` -- a result-set read is a
+    task of its dock too (#1057).
+    """
+    return DockTasks(job_runner, is_open=lambda dock_id: find_dock_by_id(tab_widget, dock_id) is not None)
+
 
 def find_dock_by_id(tab_widget, dock_id: str):
     """
@@ -94,19 +96,12 @@ class Workspace:
         no-ops -- but neither may be bound twice.
 
     Open and refresh a dock
-        `open_analysis_tab`, `open_specific_channel_tab`,
-        `open_multi_channel_overlay_tab` open one; `open_channels_tab` picks
-        between the last two for a Data Pool selection; `show_home_tab` puts the
-        placeholder back when no tab is open. `refresh_active_tab`,
-        `refresh_last_n_curves` recompute the tab in front.
-        `build_shell` makes an empty dock and `base_curve_compute.start` starts
-        (or restarts) its computation -- the pair a restore drives directly.
-
-    Compute a Base curve
-        `base_curve_compute` (`live_compute.BaseCurveCompute`, ADR §1.273) owns
-        the whole life of a compute, its landing and its failure; this class
-        only holds the tabs. Each of its steps takes a `dock_id` rather than a
-        dock, and drops the result without a word when no open dock carries it.
+        `open_channels_tab` opens the tab a Data Pool selection gets, through
+        `open_channels_in_new_tab`: an empty dock that takes its channels by
+        channel drop, one channel or several.
+        `show_home_tab` puts the placeholder back when no tab is
+        open. `refresh_active_tab`, `refresh_last_n_curves` recompute the tab
+        in front: every channel the tab holds is dropped on it again.
 
     Ask about the docks
         `find_dock_by_id`, `open_dock_ids`, `route_channel_drop`.
@@ -136,26 +131,24 @@ class Workspace:
         QtJobRunner): it runs a read on the interactive lane and applies the
         result back on the GUI thread, dropping it if the dock was closed or a
         newer task with the same purpose for the same dock has since started. A
-        dock's own compute -- cache lookup, read and DSP -- is one such task
-        (`live_compute.run_live_compute`, ADR §1.167).
+        drop's compute -- cache lookup, read and DSP for each channel -- is one
+        such task (`live_compute.run_live_compute`, ADR §1.167).
 
     Callback ordering
-        A fresh open is `build_shell` then `base_curve_compute.start` -- the dock
-        exists, and is in the tab widget, before anything is computed for it,
-        because that is what lets a late result find it by id. A restore adds
-        the base curve first and re-drops the saved overlays only once it has
-        landed.
+        A fresh open puts the empty dock in the tab widget, then drops its
+        channels on it -- the dock exists before anything is computed for it,
+        because that is what lets a late result find it by id; its first
+        settled report decides whether it stays. A reopened tab goes the same
+        way, its saved channels dropped with their recipes (`OpenTabs`).
 
     Error modes
         These methods do not raise for a condition the user can cause: a
-        missing tacho, a dead link in a saved recipe, a read that fails, a
+        missing tacho, a saved channel the pool no longer holds, a read that fails, a
         ribbon action on the wrong kind of tab all log through
-        `app_context.log` and leave something to look at. What a failed
-        compute does to its tab depends on why the dock was computing
-        (`ComputeOrigin`) and is decided in one table,
-        `live_compute.plan_compute_failure`: a fresh open drops its own tab, a
-        restored one stays (a "Missing" placeholder when its file cannot be
-        read), a refresh keeps the plot it already had. A `TypeError` from a
+        `app_context.log` and leave something to look at. A freshly opened tab
+        nothing landed on -- the drop accepted nothing, or every channel it
+        accepted failed -- closes again with the reason in the log; a failed
+        recompute keeps the curve it had (#1058). A `TypeError` from a
         wrong call *is* raised: it is a programming mistake, not a data problem.
 
     Test seam
@@ -168,6 +161,9 @@ class Workspace:
                  placeholder_graph=None,
                  filter_panel=None,
                  job_runner,
+                 # The window's `build_dock_tasks`, shared with its
+                 # ResultContentHandler; a test without one gets its own.
+                 dock_tasks: Optional[DockTasks] = None,
                  result_content_handler=None,
                  # gui.handlers.filter_routing.FilterRoutingHandler
                  # (#234, ARCHITECTURE_DECISIONS §1.76), built by the
@@ -194,8 +190,8 @@ class Workspace:
         self.job_runner = job_runner
         # Every dock's background read goes through here: one
         # answer to "is this result still wanted?" for the whole workspace.
-        self.dock_tasks = DockTasks(
-            self.job_runner, is_open=lambda dock_id: self.find_dock_by_id(dock_id) is not None)
+        self.dock_tasks = dock_tasks if dock_tasks is not None else build_dock_tasks(
+            self.job_runner, self.tabs)
         # The Tab cache of every curve of every open tab: names, writes, and
         # what an Untitled project holds until its first Save.
         self.tab_cache_files = tab_cache.TabCacheFiles(
@@ -218,22 +214,6 @@ class Workspace:
         self.filter_routing = filter_routing
         # Save / restore of the tab set.
         self.open_tabs = OpenTabs(self)
-        # The whole life of every tab's Base curve compute.
-        self.base_curve_compute = live_compute.BaseCurveCompute(
-            find_target=self._find_base_curve_target,
-            run_task=lambda dock_id, fn, *args, **kwargs: self.dock_tasks.run(
-                dock_id, fn, *args, purpose=PURPOSE_COMPUTE, **kwargs),
-            ribbon_config=lambda kind: getattr(
-                self.app_context, resolve_analysis_mode_of_kind(kind).settings_name),
-            cache_finder=lambda: live_compute.resolve_cache_finder(
-                getattr(self.app_context, "project_session", None),
-                getattr(self.app_context, "use_result_cache_lookup", True)),
-            with_order_overall_level=lambda: bool(
-                getattr(self.app_context, "order_tracking_overall_level", False)),
-            project_path=self._project_path,
-            tab_cache_files=self.tab_cache_files,
-            tracking_scratch=self.tracking_scratch,
-            log=lambda text: self.app_context.log(text))
         # Bound after construction rather than by constructor: both are built
         # from this manager (EvaluationCard takes it, WorkspaceLayout takes
         # that panel), so neither can exist yet -- see bind_evaluation_card
@@ -249,6 +229,14 @@ class Workspace:
         ) if isinstance(self.tabs, QTabWidget) else None
 
         self.selection_drops = None
+        # Tabs being filled that have not settled yet, by dock id, and the
+        # result sets each reads once its drop settled (fill_new_tab).
+        self._opening: Dict[str, tuple] = {}
+        self.dock_tasks.watch_settled(self._settle_opening)
+        # Who hears every Refresh that starts and every dock that closes
+        # (watch_refreshes; Auto Refresh, #1054).
+        self._refresh_watchers: List[Callable[[str], None]] = []
+        self._close_watchers: List[Callable[[str], None]] = []
 
         # The placeholder is a GraphDock, so it accepts a channel drag like any
         # dock -- but it is no place to keep curves (capture_open_tabs_spec
@@ -387,10 +375,6 @@ class Workspace:
         bound to this instance's own tab widget."""
         return find_dock_by_id(self.tabs, dock_id)
 
-    def _find_base_curve_target(self, dock_id: str) -> Optional[DockBaseCurveTarget]:
-        dock = self.find_dock_by_id(dock_id)
-        return DockBaseCurveTarget(self, dock) if dock is not None else None
-
     def _open_docks(self) -> List[WorkspaceDock]:
         """Every dock open as a tab, in tab order -- the one walk every
         broadcast to the docks goes through (#899)."""
@@ -425,7 +409,7 @@ class Workspace:
         Returns the current tab only when it is the kind of analysis this ribbon
         button acts on, and logs a usable reason when it is not.
 
-        The refresh handlers used to accept any GraphDock carrying a run_index --
+        The refresh handlers used to accept any GraphDock holding a channel --
         which a spectrum tab and an order tab both do -- so pressing "Extract
         Order Cuts" while a spectrum was in front tried to run order tracking on
         it and failed further downstream on a missing tacho.
@@ -441,48 +425,38 @@ class Workspace:
             return None
 
         if not isinstance(widget, (GraphDock, SpectrogramDock)):
-            self.app_context.log(f"WARNING: This tab has no source channel to recompute.")
+            self.app_context.log("WARNING: This tab has no source channel to recompute.")
             return None
 
         return widget
 
-    def route_channel_drop(self, dock_instance, raw_descriptors, batch_label=None, *,
-                           mark_work_changed=True, from_refresh=False) -> bool:
+    def route_channel_drop(self, dock_instance, raw_descriptors, what=None) -> bool:
         """
         The one place that knows what `execute_channel_drop_processing` needs.
 
-        An accepted drop changes what capture_open_tabs_spec writes on the next
-        Save, so it marks the project dirty -- except a re-drop of curves the
-        graph already had (a restore or a refresh, `mark_work_changed=False`).
-        `from_refresh` says a Refresh re-drops them, so they obey the ribbon on
-        a dock holding result sets. A tab with a warning refuses
-        the drop, so its saved recipe stays whole.
+        A drop that brings the graph a channel it did not hold changes what
+        capture_open_tabs_spec writes on the next Save, so it marks the
+        project dirty; a recompute of a channel the graph holds -- Refresh,
+        Refresh Last N, Auto Refresh, a drop of it again -- does not, and
+        obeys the ribbon (#1058). `what` names what the drop draws, e.g.
+        "Selection 'X'", in its job label.
 
         Three of its arguments are collaborators this manager holds and the
         drop router does not (#242); binding them here means a fourth one is
         added in one place rather than at every site that routes a drop --
-        the dock's own drop signal, a restored dock's pending overlays, and
-        refresh_last_n_curves.
+        the dock's own drop signal, a reopened tab's channels, and a Refresh.
         """
-        refusal = resolve_curve_refusal(
-            dead_link=dock_instance.dead_link, compute_failed=dock_instance.compute_failed,
-            is_graph=isinstance(dock_instance, GraphDock))
-        if refusal is not None:
-            self.app_context.log(refusal)
-            return False
-
         from gui.workspace.channel_drop import execute_channel_drop_processing
         accepted = execute_channel_drop_processing(
             dock_instance=dock_instance,
             raw_descriptors=raw_descriptors,
             app_context=self.app_context,
             workspace=self,
-            batch_label=batch_label,
-            from_refresh=from_refresh,
+            what=what,
         )
-        if accepted and mark_work_changed:
+        if accepted.added:
             self._mark_project_dirty()
-        return accepted
+        return bool(accepted)
 
     def show_home_tab(self) -> None:
         """
@@ -505,13 +479,13 @@ class Workspace:
         Opens the tab a set of channels gets from the Data Pool -- a double
         click on its rows or a drop on the Home Workspace.
 
-        `channels` holds `(run_index, channel_meta, label)` rows. One channel
-        opens the active Analysis mode's own tab; several open one comparison
-        tab of that mode's Analysis kind holding what the channels opened one
-        by one would -- except the Spectrogram, which opens the first channel
-        and logs the rest. Imported results alone open in the Analysis kind that shows
-        them; mixed with other channels they never switch the active mode --
-        outside their own mode they are skipped (#509). `resolve_open_plan` decides.
+        `channels` holds `(run_index, channel_meta, label)` rows. They open
+        one tab of the active Analysis mode's Analysis kind, whether one
+        channel or several (`open_channels_in_new_tab`) -- the Spectrogram
+        holds one channel, and its drop takes the first and logs the rest. Imported
+        results alone open in the Analysis kind that shows them; mixed with
+        other channels they never switch the active mode -- outside their own
+        mode they are skipped (#509). `resolve_open_plan` decides.
         """
         if not channels:
             return
@@ -521,46 +495,131 @@ class Workspace:
         if imported:
             self.app_context.log(f"WARN: {len(imported)} imported result channel(s) skipped; they open only "
                                  f"in the mode that shows them (Order Tracking, Spectrum or Overall Level).")
-        over_capacity = [row[2] for row, reason in plan.skipped if reason == SKIP_CAPACITY]
-        if over_capacity:
-            kind = resolve_analysis_kind(plan.analysis_kind)
-            self.app_context.log(f"WARN: {kind.display_name} holds {kind.max_channels} channel(s); "
-                                 f"not opened: {', '.join(over_capacity)}.")
-        if plan.is_comparison:
-            self.open_multi_channel_overlay_tab(plan.rows, what=what, analysis_kind=plan.analysis_kind)
-        else:
-            run_index, channel_meta, _ = plan.rows[0]
-            self.open_specific_channel_tab(run_index, channel_meta)
+        if not plan.rows:
+            return
+        self.open_channels_in_new_tab(plan.rows, what=what, analysis_kind=plan.analysis_kind)
 
-    def open_multi_channel_overlay_tab(self, rows: list, what=None, *, analysis_kind: str) -> None:
+    def open_channels_in_new_tab(self, rows: list, what=None, *, analysis_kind: str) -> None:
         """
-        One comparison tab: an empty dock of `analysis_kind` that takes `rows`
-        through the channel drop, so it holds what the same channels opened
-        one by one would. `what` names the drawn set in the job label, e.g.
-        "Selection 'X'" (#469). A tab nothing could be loaded into closes
-        again with the reason in the log.
+        One tab of `analysis_kind` on `rows`, one channel or several: an empty
+        dock that takes them through the channel drop, so a tab opened on one
+        channel is a tab opened on five with fewer curves.
+        `what` names the drawn set in the job label, e.g. "Selection 'X'"
+        (#469). A tab the drop accepts nothing into, or that settles without a
+        curve -- every channel it accepted failed in the background -- closes
+        again with the reason in the log. A Spectrogram is one too (#1063):
+        its drop takes as many channels as it holds and logs the rest.
+        """
+        dock = self.open_empty_graph_tab(analysis_kind, [
+            build_tab_source(r[0].file_name if r[0] else "", r[1].name) for r in rows])
+        self.fill_new_tab(dock, build_channel_descriptors(rows), what=what)
+
+    def open_empty_graph_tab(
+        self, analysis_kind: str, sources, *, dock_id: Optional[str] = None,
+        evaluation_config: Optional[EvaluationConfig] = None, custom_tab_label: Optional[str] = None,
+        legend_config: Optional[LegendConfig] = None, auto_refresh_quiet: bool = False,
+    ) -> Union[GraphDock, SpectrogramDock]:
+        """
+        The first half of every way into an analysis tab, an open and a reopen
+        alike, a spectrogram's too (#1063): an empty
+        dock of `analysis_kind` in front, labelled by the `sources`
+        (`build_tab_source`) it is about to take, under the active filter. A
+        reopen hands back what the tab was saved with: its `dock_id` (taken
+        unless an open dock holds it, ADR §1.94), Evaluation, custom label,
+        Legend Settings and Auto Refresh choice. `fill_new_tab` is the second half.
         """
         self._drop_home_tab()
-        dock = GraphDock(app_context=self.app_context)
-        dock.analysis_kind = analysis_kind
+        if analysis_kind == ANALYSIS_SPECTROGRAM:
+            dock = SpectrogramDock(app_context=self.app_context)
+        else:
+            dock = GraphDock(app_context=self.app_context)
+            dock.analysis_kind = analysis_kind
+        self._apply_saved_settings(dock, dock_id=dock_id, evaluation_config=evaluation_config,
+                                   custom_tab_label=custom_tab_label, legend_config=legend_config,
+                                   auto_refresh_quiet=auto_refresh_quiet)
         self._connect_dock_signals(dock)
-        # T4: same reasoning as build_shell -- a Global filter's selection
-        # already exists project-wide, so this fresh dock should not have to
-        # wait for a tab switch to pick it up.
+        # T4: a freshly opened dock starts under whatever filter is already
+        # active -- most visibly a Global one, whose selection is already
+        # populated project-wide and does not depend on this dock's own (still
+        # empty) traces the way a Local one would. Without this the dock
+        # ignored the filter until the user switched tabs away and back.
         if self.filter_routing is not None:
             self.filter_routing.apply_active_filter_to_dock(dock)
-        self._add_dock_tab(dock, build_tab_label(analysis_kind, [
-            build_tab_source(r[0].file_name if r[0] else "", r[1].name)
-            for r in rows
-        ]))
+        tab_label = build_tab_label(analysis_kind, list(sources))
+        if custom_tab_label:
+            tab_label = resolve_dock_tab_label(dock)
+        self._add_dock_tab(dock, tab_label)
         set_plot_title(dock.plot_widget, "⏳ Loading...")
+        return dock
 
-        kind = resolve_analysis_kind(analysis_kind)
-        label = f"{'Load' if analysis_kind == ANALYSIS_TIME else kind.display_name} — {what or f'{len(rows)} channels'}"
-        if not self.route_channel_drop(dock, build_channel_descriptors(rows), batch_label=label):
-            self.app_context.log(f"WARN: No channel could be loaded into the {kind.display_name} comparison tab; "
-                                 f"tab closed.")
-            self.close_dock(dock, mark_work_changed=False)
+    def _apply_saved_settings(self, dock, *, dock_id, evaluation_config, custom_tab_label,
+                              legend_config, auto_refresh_quiet) -> None:
+        """What a new dock takes over from the tab it reopens (none for a fresh
+        open): its id -- unless an open dock holds it --, Evaluation,
+        custom label, Auto Refresh choice and a graph's Legend Settings."""
+        if dock_id and self.find_dock_by_id(dock_id) is None:
+            dock.dock_id = dock_id
+        if evaluation_config is not None:
+            dock.evaluation_config = evaluation_config
+        dock.custom_tab_label = custom_tab_label
+        dock.auto_refresh_quiet = auto_refresh_quiet
+        if legend_config is not None and isinstance(dock, GraphDock):
+            dock.curves.set_legend_config(legend_config)    # else the Default it started with
+
+    def fill_new_tab(self, dock: Union[GraphDock, SpectrogramDock], descriptors: list, what=None, *,
+                     result_set_ids=()) -> None:
+        """
+        The second half (`open_empty_graph_tab`): `descriptors` go onto the
+        new tab by channel drop, then -- once the drop has settled, so the
+        channels stand first in the legend -- the result sets
+        `result_set_ids` are read onto it (#1062). A tab that ends up holding
+        no curve -- the drop accepted nothing, or every channel failed in the
+        background, and no result set brought one -- closes again with the
+        reason in the log. `what` names the drawn set in the job label, e.g.
+        "Selection 'X'" (#469).
+        """
+        # Before the drop: in a test whose background hop is synchronous the
+        # dock settles inside it.
+        self._opening[dock.dock_id] = tuple(result_set_ids)
+        if not descriptors or not self.route_channel_drop(dock, descriptors, what=what):
+            if dock.dock_id in self._opening:
+                self._finish_filling(dock)
+
+    def _close_unopened(self, dock) -> None:
+        """Closes a tab whose open brought it no curve, with the reason in the log."""
+        kind = resolve_analysis_kind(dock.analysis_kind)
+        self.app_context.log(f"WARN: No channel could be loaded into the {kind.display_name} tab; tab closed.")
+        self.close_dock(dock, mark_work_changed=False)
+
+    def _settle_opening(self, settled) -> None:
+        """A tab being filled has settled: the next step of `_finish_filling`."""
+        if settled.dock_id not in self._opening:
+            return
+        dock = self.find_dock_by_id(settled.dock_id)
+        if isinstance(dock, (GraphDock, SpectrogramDock)):
+            self._finish_filling(dock)
+        else:
+            del self._opening[settled.dock_id]
+
+    def _finish_filling(self, dock: Union[GraphDock, SpectrogramDock]) -> None:
+        """The drop of a tab being filled has settled, or accepted nothing:
+        the result sets it waits for are read now, and once nothing is left
+        the tab stays if anything landed on it -- an empty tab would say
+        "Loading" forever, so it closes instead. A spectrogram reads no result set."""
+        result_set_ids = self._opening.pop(dock.dock_id, ())
+        if result_set_ids and isinstance(dock, GraphDock):
+            self._opening[dock.dock_id] = ()    # read now: nothing left to read
+            if self.result_content_handler is not None:
+                self.result_content_handler.load_into_dock(dock, list(result_set_ids))
+            if dock.dock_id not in self._opening or dock.curves.pending_result_set_ids:
+                return    # settled inside already, or its read settles the tab again
+            del self._opening[dock.dock_id]
+        if self.open_tabs.forget_restored(dock) and self.filter_routing is not None:
+            # The rounds drawn while it landed decided nothing:
+            # this one does, against everything the tab holds now.
+            self.filter_routing.refresh_and_apply_for_focused_dock()
+        if _held_channels(dock).is_empty:
+            self._close_unopened(dock)
 
     def _open_dropped_on_home_tab(self, raw_descriptors: list) -> None:
         context = self.app_context
@@ -590,18 +649,18 @@ class Workspace:
         dock_instance.sig_selection_dropped.connect(
             lambda name, d=dock_instance: self.draw_selection(name, d)
         )
-        dock_instance.sig_first_trace_rendered.connect(
-            lambda d=dock_instance: self._reapply_filter_for_dock(d)
-        )
         dock_instance.sig_trace_added.connect(
             lambda d=dock_instance: self._reapply_filter_for_dock(d)
         )
-        dock_instance.sig_content_or_mask_changed.connect(
-            lambda d=dock_instance: self.companion_curves.handle_curves_added(d)
-        )
-        dock_instance.sig_content_or_mask_changed.connect(
-                lambda d=dock_instance: self._notify_evaluation_card(d)
+        # Order-curve partners are looked up among a graph's curves; a
+        # spectrogram holds none, so its content changes stop at Evaluation.
+        if isinstance(dock_instance, GraphDock):
+            dock_instance.sig_content_or_mask_changed.connect(
+                lambda d=dock_instance: self.companion_curves.handle_curves_added(d)
             )
+        dock_instance.sig_content_or_mask_changed.connect(
+            lambda d=dock_instance: self._notify_evaluation_card(d)
+        )
 
     def _notify_evaluation_card(self, dock) -> None:
         """
@@ -611,7 +670,7 @@ class Workspace:
 
         None-guarded the same way `_mark_project_dirty` guards
         `project_session` -- the routing tests build this manager without an
-        Evaluation card at all, and they render/overlay docks without caring
+        Evaluation card at all, and they render curves on docks without caring
         about it.
         """
         panel = self.evaluation_card
@@ -620,25 +679,24 @@ class Workspace:
 
     def _reapply_filter_for_dock(self, dock) -> None:
         """
-        Consumer of both GraphDock.sig_first_trace_rendered and
-        GraphDock.sig_trace_added: a Local filter's Channel facet is built
-        from the focused dock's own traces
-        (FilterRoutingHandler.refresh_filter_panel), which build_shell/tab-focus
+        Consumer of GraphDock.sig_trace_added: a Local filter's Channel facet
+        is built from the focused dock's own traces
+        (FilterRoutingHandler.refresh_filter_panel), which tab open/tab-focus
         already routes through apply_active_filter_to_dock once -- but that
-        one pass misses two later moments the trace list itself changes:
+        one pass misses every later moment the trace list grows:
 
         - a freshly opened dock's model is still None at build/focus time
           (the background read/DSP hasn't landed yet), so the facet came back
           empty and populate_facets' "default to everything on offer"
-          heuristic (BUGS.md K1) had nothing to default to, leaving the base
+          heuristic (BUGS.md K1) had nothing to default to, leaving the first
           curve rendered hidden ("Filter hid 1 of 1 curves") the instant real
-          data arrived (sig_first_trace_rendered);
+          data arrived;
         - a second/third channel dropped onto a dock that already has focus
           (add_curve) changes what the Channel facet should
           offer, but nothing was re-running the focus routing for it -- the
           panel stayed stuck on the old trace count until an unrelated
           refresh (Configure Filters' Apply, a tab switch) happened to catch
-          it up (sig_trace_added).
+          it up.
 
         Re-running the same focus routing now that the trace list has moved
         on gives the heuristic (or an existing selection) a real, current
@@ -653,186 +711,71 @@ class Workspace:
             return
         self.filter_routing.dock_focus_changed(dock)
 
-    def build_shell(
-        self,
-        analysis_kind: str,
-        resolved: Union[ResolvedTrace, DeadLink],
-        evaluation_config: Optional[EvaluationConfig] = None,
-        dock_id: Optional[str] = None,
-        custom_tab_label: Optional[str] = None,
-        legend_config: Optional[LegendConfig] = None,
-    ):
-        """
-        Creates the tab + dock for `analysis_kind` and stamps run_index/
-        channel_meta onto it when `resolved` is live -- but never starts a
-        background read (that is base_curve_compute.start's job, called right after
-        by every caller below). Split out so a fresh double-click and a
-        future restore (S6) go through the exact same branch: a double-click
-        already has a live (run_index, channel_meta) pair and wraps it in a
-        ResolvedTrace inline; restore hands whatever tab_spec_resolver.
-        resolve_trace returned it, dead links included
-        (the session persistence plan S3/S4/S6).
-
-        `analysis_kind` is TabSpec's vocabulary ("time" | "spectrum" |
-        "orders" | "overall_level" | "spectrogram") and the same value
-        ends up on `dock.analysis_kind`; a SpectrogramDock sets its own
-        "spectrogram" in its constructor.
-
-        A DeadLink produces an empty, titled dock and a log line, never a
-        crash -- the file or channel a saved recipe pointed at may be gone
-        by the time the project reopens. Callers must not call
-        base_curve_compute.start on the result in that case; there is nothing to
-        compute it from.
-
-        `dock_id` is the id a restored dock was saved with: the
-        dock takes it back, so a custom Local filter card owned by it still
-        finds it. An id some open dock already holds is ignored and the dock
-        keeps its fresh one -- two docks never share an id.
-        """
-        self._drop_home_tab()
-
-        if analysis_kind == ANALYSIS_SPECTROGRAM:
-            dock = SpectrogramDock(app_context=self.app_context)
-        else:
-            dock = GraphDock(app_context=self.app_context)
-            dock.analysis_kind = analysis_kind
-        if dock_id and self.find_dock_by_id(dock_id) is None:
-            dock.dock_id = dock_id
-        if evaluation_config is not None:
-            dock.evaluation_config = evaluation_config
-        dock.custom_tab_label = custom_tab_label
-        if legend_config is not None and isinstance(dock, GraphDock):
-            dock.curves.set_legend_config(legend_config)    # else the Default it started with
-        self._connect_dock_signals(dock)
-        # T4: a freshly opened dock starts under whatever filter is already
-        # active -- most visibly a Global one, whose selection is already
-        # populated project-wide and does not depend on this dock's own
-        # (still empty) traces the way a Local one would. Without this the
-        # dock ignored the filter until the user switched tabs away and back.
-        if self.filter_routing is not None:
-            self.filter_routing.apply_active_filter_to_dock(dock)
-
-        if isinstance(resolved, DeadLink):
-            # Kept on the dock (not just logged) so a save made while the file
-            # is still missing does not drop this recipe from open_tabs --
-            # capture_open_tabs_spec reads it back when dock.run_index is None
-            # (S5/PLAN.md S6 "Zastaraný súbor"). The file may simply be on an
-            # unmounted drive this session; without this, restoring once would
-            # be the last time it is ever tried again.
-            dock.dead_link = resolved
-            self._add_dock_tab(dock, resolve_dock_tab_label(dock))
-            self.app_context.log(
-                f"WARNING: could not restore '{resolved.channel_name}' ({resolved.reason})."
-            )
-            return dock
-
-        dock.run_index = resolved.run_index
-        dock.channel_meta = resolved.channel_meta
-        self._add_dock_tab(dock, resolve_dock_tab_label(dock))
-        return dock
-
     def _add_dock_tab(self, dock, tab_label: TabLabel) -> None:
         """Puts `dock` up as the current tab, under the label built for it."""
         tab_idx = self.tabs.addTab(dock, tab_label.label)
         self.tabs.setTabToolTip(tab_idx, tab_label.tooltip)
         self.tabs.setCurrentIndex(tab_idx)
 
-    def open_analysis_tab(self, analysis_kind: str, run_index, channel_meta) -> None:
-        """
-        Opens a tab of `analysis_kind` on the channel and starts its compute.
-        A kind that cannot go without a tacho is refused here rather than in
-        an empty dock: there is nothing useful to show in one.
-        """
-        if not self._refuse_missing_tacho(analysis_kind, run_index):
-            self._open_tab(analysis_kind, run_index, channel_meta)
+    def watch_refreshes(self, *, started: Callable[[str], None], closed: Callable[[str], None]) -> None:
+        """`started(dock_id)` hears every Refresh that starts (the ribbon's, Refresh
+        Last N, Auto Refresh's), `closed(dock_id)` every dock that closes (#1054)."""
+        self._refresh_watchers.append(started)
+        self._close_watchers.append(closed)
 
-    def _open_tab(self, analysis_kind: str, run_index, channel_meta) -> None:
-        dock = self.build_shell(analysis_kind, ResolvedTrace(run_index, channel_meta))
-        # A newly opened tab is a recipe the project does not have yet --
-        # unlike a View change (a checked filter value), losing it silently
-        # on close is exactly what the user opens a tab to avoid (session_persistence
-        # follow-up, 2026-09-04: PLAN.md's S5 "no dirty tracking" call reversed here).
-        self._mark_project_dirty()
-        self.base_curve_compute.start(dock.dock_id, origin=ComputeOrigin.FRESH_OPEN)
+    def set_auto_refresh_quiet(self, dock_id: str) -> None:
+        """The user said "Don't show again" to Auto Refresh's question on this
+        dock; saved with its tab (#1054)."""
+        dock = self.find_dock_by_id(dock_id)
+        if isinstance(dock, WorkspaceDock) and not dock.auto_refresh_quiet:
+            dock.auto_refresh_quiet = True
+            self._mark_view_changed()
 
-    def refresh_active_tab(self, analysis_kind: str) -> None:
-        """Recomputes the tab in front, which has to be of `analysis_kind`."""
+    def _note_refresh_started(self, dock_id: str) -> None:
+        for watcher in self._refresh_watchers:
+            watcher(dock_id)
+
+    def refresh_active_tab(self, analysis_kind: str, *, quiet: bool = False) -> Optional[str]:
+        """Recomputes the tab in front, which has to be of `analysis_kind`; the
+        id of the dock whose Refresh started, None when none did. `quiet` (Auto
+        Refresh, #1054) logs nothing when the tab has no channel to recompute --
+        it would on every parameter change."""
         dock = self._require_active_dock(analysis_kind, resolve_analysis_kind(analysis_kind).refresh_action)
         if dock is None:
-            return
-        if dock.run_index is None:
-            self._refresh_user_channels(dock)
-            return
-        if self._refuse_missing_tacho(analysis_kind, dock.run_index, tacho_bound=dock.tacho_block is not None):
-            return
+            return None
+        return dock.dock_id if self._refresh_user_channels(dock, quiet=quiet) else None
 
-        # The landing of the recompute resets the
-        # graph to just the base curve -- the overlays on screen at that moment
-        # are captured and re-dropped (BUGS.md I1, #285, GraphCurves.begin_refresh).
-        # A spectrogram holds no overlays.
-        if isinstance(dock, GraphDock):
-            dock.curves.begin_refresh()
-        self.base_curve_compute.start(dock.dock_id, origin=ComputeOrigin.REFRESH)
-
-    def _refresh_user_channels(self, dock) -> None:
+    def _refresh_user_channels(self, dock, *, last: Optional[int] = None, quiet: bool = False) -> bool:
         """
-        Refresh of a tab with no run of its own -- one opened on several
-        channels at once (§1.288, #926): every channel the user dropped or opened it on
-        is taken off the graph and dropped again, so it obeys the ribbon like
-        any Refresh. A curve only a result set holds is only read
-        again; an Adopted curve stays as its set's until the channel lands
+        Refresh of a tab, a spectrogram's too (#1063): the channels the user
+        dropped or opened it on are dropped again -- every one of them, or the
+        `last` most recently added (Refresh Last N, #1070). The graph holds
+        them, so each is a recompute: it obeys the ribbon, its curves stay
+        until the newer ones replace them in their places and pens, and a
+        failed one keeps its curve (#1058); a spectrogram's channel keeps the
+        tacho the user dropped onto it. A curve only a result set holds is not
+        recomputed; an Adopted curve stays as its set's until the channel lands
         (§1.241). A channel whose file has no tacho is refused by the drop, one
         file at a time, and its siblings still go.
         """
-        if not isinstance(dock, GraphDock):
-            self.app_context.log("WARNING: This tab has no source channel to recompute.")
-            return
-        descriptors = dock.curves.user_channel_drop_descriptors()
+        descriptors = _held_channels(dock).user_channel_drop_descriptors()
         if not descriptors:
-            self.app_context.log("WARNING: This tab shows only result sets; there is no channel to recompute.")
-            return
-        if dock.curves.remove_user_channels():
-            dock.clear_plot()
-        self.route_channel_drop(dock, descriptors, mark_work_changed=False, from_refresh=True)
-
-    def _refuse_missing_tacho(self, analysis_kind: str, run_index, *, tacho_bound: bool = False) -> bool:
-        """True, with the kind's one refusal logged, when `analysis_kind` needs
-        a tacho the channel's run does not have (ADR §1.62 point 7 and 19,
-        issue #124: only rpm tracking needs one for an Overall Level)."""
-        kind = resolve_analysis_kind(analysis_kind)
-        if not kind.tacho_missing_message:
+            if not quiet:
+                self.app_context.log("WARNING: This tab shows only result sets; there is no channel to recompute.")
             return False
-        tracking_mode = "rpm"
-        if kind.tacho_only_in_rpm_mode:
-            settings_name = resolve_analysis_mode_of_kind(analysis_kind).settings_name
-            tracking_mode = getattr(self.app_context, settings_name).tracking_mode
-        if not tacho_missing(run_index, tacho_bound=tacho_bound, tracking_mode=tracking_mode):
-            return False
-        self.app_context.log(kind.tacho_missing_message.format(file_name=run_index.file_name))
-        return True
+        if last is not None and last >= 1:
+            descriptors = descriptors[-last:]
+        self._note_refresh_started(dock.dock_id)
+        return self.route_channel_drop(dock, descriptors)
 
     def refresh_last_n_curves(self, n: int) -> None:
         """
-        Ribbon "Refresh Last N" (S8, the session persistence plan): recomputes
-        only the N most recently added curves on the active spectrum/order dock
-        with the ribbon's current config, leaving every other curve exactly as
-        it is. A plain Refresh already recomputes everything (see
-        RefreshSplitButton's docstring); this exists for "I dropped one more
-        comparison channel, only recompute that one" without disturbing curves
-        already tuned by an earlier partial refresh.
-
-        The base curve is always the *oldest* curve on a dock (it is drawn
-        before anything can be dropped onto it), so "last N" only ever reaches
-        it once N covers every curve on the dock -- at that point this is
-        exactly a plain Refresh, and delegates there rather than duplicating
-        it. Below that, only overlay curves are touched, which needs no new
-        per-curve removal: the target overlays are dropped through `dock.
-        curves.remove_overlays` (cheap -- no disk I/O, the surviving curves'
-        arrays are already in memory, and GraphCurves redraws what remains),
-        and the removed curves are re-added through `execute_channel_drop_
-        processing`, the exact entry point a real drag uses, so they get a
-        real recompute under the current ribbon config rather than a re-plot
-        of stale data.
+        Ribbon "Refresh Last N" (S8, the session persistence plan): the Refresh
+        of the N channels added last to the active spectrum/order/Overall Level
+        tab, with the ribbon's current config, every other curve left exactly
+        as it is -- "I dropped one more comparison channel, only recompute that
+        one". It is `_refresh_user_channels` of those channels, the one way a
+        Refresh goes (#1070); N covering every channel is a plain Refresh.
         """
         widget = self.tabs.currentWidget()
         analysis_kind = widget.analysis_kind if isinstance(widget, WorkspaceDock) else None
@@ -844,26 +787,8 @@ class Workspace:
             return
 
         dock = self._require_active_dock(analysis_kind, f"Refresh Last {n}")
-        if dock is None or dock.curves.model is None:
-            return
-
-        base_channel = None
-        if dock.run_index is not None and dock.channel_meta is not None:
-            base_channel = (str(dock.run_index.file_path), int(dock.channel_meta.index))
-        targets = live_compute.plan_last_n_refresh(dock.curves.overlay_drop_descriptors(), n, base_channel)
-        if targets is None:
-            self.refresh_active_tab(analysis_kind)
-            return
-
-        target_keys = {(t["file_path"], t["channel_index"]) for t in targets}
-
-        def _is_target(trace):
-            meta = trace.meta_ref or {}
-            return (str(meta.get("file_path", "")), int(meta.get("channel_index", 0))) in target_keys
-
-        dock.curves.remove_overlays(_is_target)
-
-        self.route_channel_drop(dock, list(targets), mark_work_changed=False, from_refresh=True)
+        if dock is not None:
+            self._refresh_user_channels(dock, last=n)
 
     def _project_path(self):
         """The project file's path; None while the project is Untitled."""
@@ -873,19 +798,31 @@ class Workspace:
         """`self.tabs` -> one `TabSpec` dict per live analytical dock (see `OpenTabs.capture`)."""
         return self.open_tabs.capture()
 
+    def apply_moved_runs(self, moved: MovedRuns) -> None:
+        """
+        Files of the project that moved -- Locate, a rename the index pass
+        followed (`IntegrateResult.moved_runs`): every open graph's curves of
+        such a file name the run where it sits now, and so do their Tab cache
+        files, so a Refresh recomputes them from it and a Save keeps them
+        (S63-1). A tacho a tab held of the old path is let go and read again
+        by the next Refresh. Nothing is recomputed.
+        """
+        if not moved:
+            return
+        for dock in self._open_docks():
+            if isinstance(dock, GraphDock):
+                dock.curves.apply_moved_runs(moved)
+            elif isinstance(dock, SpectrogramDock):
+                dock.spectrogram.apply_moved_runs(moved)
+            else:
+                continue
+            dock.held_tachos = {path: tacho for path, tacho in dock.held_tachos.items()
+                                if resolve_moved_run(path, moved) is None}
+        self.tab_cache_files.apply_moved_runs(moved)
+
     def restore_open_tabs(self) -> None:
         """Rebuilds every dock the project's `open_tabs` recorded (see `OpenTabs.restore`)."""
         self.open_tabs.restore()
-
-    def open_specific_channel_tab(self, run_index, channel_meta):
-        # An Imported result is only read: it never needs the tacho its kind's
-        # compute would.
-        shown_by = resolve_channel_analysis_kind(channel_meta)
-        if shown_by is not None:
-            self._open_tab(shown_by, run_index, channel_meta)
-            return
-        analysis_mode = resolve_analysis_mode(getattr(self.app_context, "current_analysis_mode", ANALYSIS_MODE_PROJECT))
-        self.open_analysis_tab(analysis_mode.analysis_kind, run_index, channel_meta)
 
     def toggle_band_rms_cursors(self, enabled: bool) -> None:
         """Band RMS is one app-level flag for every spectrum; a graph that holds
@@ -1070,11 +1007,12 @@ class Workspace:
             return
 
         self.tabs.removeTab(index)
+        self.open_tabs.forget_restored(dock)
 
         if mark_work_changed and isinstance(dock, (GraphDock, SpectrogramDock)):
             # Closing a tab changes what capture_open_tabs_spec would write on
             # the next Save just as much as opening one does -- see
-            # _open_tab.
+            # route_channel_drop.
             self._mark_project_dirty()
 
         if isinstance(dock, GraphDock):
@@ -1091,8 +1029,10 @@ class Workspace:
         # flight; their results have nowhere to land.
         if isinstance(dock, WorkspaceDock):
             tag = dock.dock_id
+            self._opening.pop(tag, None)
             self.dock_tasks.cancel(tag)
-            self.base_curve_compute.forget(tag)
+            for watcher in self._close_watchers:
+                watcher(tag)
             self.tab_cache_files.close_tab(tag)
 
         dock.setParent(None)
@@ -1105,3 +1045,9 @@ class Workspace:
 
         if self.workspace_layout is not None:
             self.workspace_layout.save_state()
+
+
+def _held_channels(dock: Union[GraphDock, SpectrogramDock]):
+    """What `dock` holds as the user's channels -- a graph's curves or a
+    spectrogram's channels, read alike (#1063)."""
+    return dock.curves if isinstance(dock, GraphDock) else dock.spectrogram

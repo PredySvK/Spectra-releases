@@ -42,9 +42,10 @@ in English.
 """
 
 import time
+from functools import partial
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import QObject, QThread, QThreadPool, Signal
+from PySide6.QtCore import QObject, QThread, QThreadPool, QTimer, Signal
 
 from core.jobs import JobRecord, JobState
 from orchestration.jobs import JobLifecycle
@@ -127,7 +128,7 @@ class QtJobRunner(QObject):
                max_parallel: Optional[int] = None, quiet: bool = False,
                cancel_token_keyword: Optional[str] = None,
                progress_keyword: Optional[str] = None,
-               step_sizes: Optional[List[int]] = None,
+               step_sizes: Optional[List[int]] = None, delay_ms: int = 0,
                on_step=None, on_error=None, on_done=None) -> int:
         """
         Queues a job and returns its id.
@@ -150,6 +151,9 @@ class QtJobRunner(QObject):
         see JobRunner.submit.
 
         `slot_key` makes this job supersede the live job holding that key.
+
+        `delay_ms` keeps the job QUEUED that long before its first step is
+        dispatched; superseded meanwhile, it ends without running anything.
         """
         if steps is None:
             steps = [(label, fn, args, kwargs or {})]
@@ -173,19 +177,34 @@ class QtJobRunner(QObject):
         self._order.append(job_id)
         self._trim_history()
 
-        record.started_at = time.monotonic()
         self.job_added.emit(job_id)
 
         # An empty job is finished the moment it is submitted -- "nothing
         # matched the selection" is a real outcome, and the caller should get
         # its on_done rather than a job sitting at 0/0 forever.
         if not steps:
+            record.started_at = time.monotonic()
             self._finish(job, JobState.DONE)
             return job_id
 
-        record.state = JobState.RUNNING
-        self._dispatch(job)
+        if delay_ms > 0:
+            QTimer.singleShot(delay_ms, self, partial(self._start_waiting, job_id))
+        else:
+            self._start(job)
         return job_id
+
+    def _start(self, job: _Job) -> None:
+        job.record.started_at = time.monotonic()
+        job.record.state = JobState.RUNNING
+        self._dispatch(job)
+
+    def _start_waiting(self, job_id: int) -> None:
+        """The pause of a delayed job is over; one superseded or cancelled meanwhile has finished already."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        self._start(job)
+        self.job_changed.emit(job_id)
 
     def _dispatch(self, job: _Job) -> None:
         """Fills the job's parallel slots from its remaining steps."""

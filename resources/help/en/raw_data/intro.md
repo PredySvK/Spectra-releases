@@ -31,7 +31,7 @@ A tacho opens like any other channel and shows the speed in the unit recorded in
 | Look for | Why it matters |
 |---|---|
 | flat tops at the same level | the sensor or recorder clipped; the spectrum gains false harmonics |
-| a level far from the expected one | wrong channel unit -- correct it with **Fix Unit** ([Units](topic:units/intro)) |
+| a level far from the expected one | wrong unit in the file -- see [Units](topic:units/intro) |
 | a slow drift or a large offset | DC; the analyses remove the mean (**Remove DC Offset**), the time graph does not |
 | spikes or drop-outs | single bad samples spread over every frequency of the block they fall in ([FFT size](topic:shared/fft_size)) |
 | a noisy or broken tacho | order tracking and every speed axis depend on it ([Tracking](topic:shared/tracking)) |

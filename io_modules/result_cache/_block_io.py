@@ -115,7 +115,7 @@ def write_channel_group(group, channel_name: str, blocks: List[NVHDataBlock],
     """
     Writes one channel's blocks into an already-created HDF5 group.
 
-    `compression` is None, "gzip" or "lzf" -- a per-project setting, not a
+    `compression` is None, "gzip" or "lzf" -- an application setting, not a
     property of the format: h5py decompresses transparently, so a file written
     either way reads back identically and the reader never asks.
     """
@@ -226,7 +226,7 @@ def block_from_stored(stored: StoredBlock, kind: str) -> NVHDataBlock:
     axes = tuple(
         Axis(values=axis.values, unit=axis.unit,
              quantity=axis.quantity or quantity.split("|")[0], label=axis.label)
-        for axis, quantity in zip(stored.axes, spec.axis_quantities)
+        for axis, quantity in zip(stored.axes, spec.axis_quantities, strict=True)
     )
     return NVHDataBlock.from_stored(
         name=stored.name, kind=kind, axes=axes, values=stored.values,

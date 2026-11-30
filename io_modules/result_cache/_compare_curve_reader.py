@@ -23,6 +23,7 @@ from core.block_kinds import KIND_ORDER_CUT, KIND_SPECTRUM, PARAM_ORDER
 from core.channel_types import CHANNEL_TYPE_GENERAL_DYNAMIC
 from selection.source_facets import order_matches
 from io_modules.result_cache._block_io import block_from_stored
+from io_modules.result_cache._cache_lookup import _channel_index_matches
 from io_modules.result_cache._cache_reader import ResultCacheReader
 
 # One item per checked result set that had at least one matching channel:
@@ -34,7 +35,11 @@ from io_modules.result_cache._cache_reader import ResultCacheReader
 #                             # dock membership per set (result_content)
 #       "file_path": str,     # already resolved and verified to exist by the caller
 #       "channel_matches": {source_id: [label, ...]},
-#       "sources": {source_id: {"relpath": str, "channel_types": {label: str}}},
+#       "sources": {source_id: {"relpath": str, "channel_types": {label: str},
+#                               # optional; where each label is filed in the
+#                               # shard -- the label itself when absent
+#                               "shard_channels": {label: {"names": [str, ...],
+#                                                          "channel_index": int | None}}}},
 #     }
 ReadPlanItem = Dict[str, Any]
 
@@ -93,20 +98,27 @@ def read_result_curves(
                     present = channel_names_by_source.get(source_id, set())
                     file_display_name = os.path.basename(source["relpath"])
 
+                    shard_channels = source.get("shard_channels", {})
+                    claimed = set()
+
                     for label in wanted_labels:
-                        if label not in present:
-                            continue
+                        filed = shard_channels.get(label, {"names": [label], "channel_index": None})
                         try:
-                            blocks = reader.read_blocks(source_id, label)
+                            found = _read_filed_channel(reader, source_id, present, filed)
                         except KeyError:
                             # The manifest lists this channel but its shard or
                             # group is gone (a deleted or damaged .h5 file).
                             # Skip, do not crash Apply.
+                            claimed.update(name for name in filed["names"] if name in present)
                             warnings.append(
                                 f"Apply skipped '{file_display_name}' · {label} -- "
                                 "unreadable in this result-cache file."
                             )
                             continue
+                        if found is None:
+                            continue
+                        shard_name, blocks = found
+                        claimed.add(shard_name)
 
                         channel_type = source["channel_types"].get(label, CHANNEL_TYPE_GENERAL_DYNAMIC)
                         meta = {"file_name": file_display_name, "channel_type": channel_type}
@@ -145,8 +157,8 @@ def read_result_curves(
                             # the GUI side (result_content) can build the
                             # "OAL ..." legend and RMS/Peak rescaling the same way
                             # a live compute or a channel drop does
-                            # (build_overall_level_model / _overall_level_overlay_
-                            # trace) instead of the generic "[file] channel" legend
+                            # (build_overall_level_model / build_added_level_curve_trace)
+                            # instead of the generic "[file] channel" legend
                             # every other loaded curve gets (ADR §1.62 point 13,
                             # #128) -- already covered by the line above.
 
@@ -179,7 +191,35 @@ def read_result_curves(
                                 "channel_index": full_block.source.channel_index,
                             })
                         matched_channel_count += 1
+
+                    unclaimed = sorted(present - claimed)
+                    if unclaimed:
+                        # Curves the set holds that no channel of the project
+                        # leads to -- say so rather than drop them unseen (#1085).
+                        warnings.append(
+                            f"WARNING: Load Result Sets left {len(unclaimed)} stored channel(s) of "
+                            f"'{file_display_name}' in '{ref_label}' unread -- no channel of the "
+                            f"project matches them: {', '.join(unclaimed)}."
+                        )
         except OSError as error:
             warnings.append(f"Apply skipped '{ref_label}' -- its result-cache file could not be read: {error}")
 
     return curves, matched_channel_count, warnings
+
+
+def _read_filed_channel(reader, source_id: str, present: set, filed: dict):
+    """
+    (shard name, blocks) of the first of `filed["names"]` the shard holds, or
+    None. Every name after the first is a fallback -- the bare name a twin of a
+    same-named pair gets when a batch ran over it alone -- and counts only if
+    its blocks carry the channel index the plan asked for, so one twin's curves
+    are never handed to the other (#1085).
+    """
+    names = filed["names"]
+    for position, name in enumerate(names):
+        if name not in present:
+            continue
+        blocks = reader.read_blocks(source_id, name)
+        if position == 0 or _channel_index_matches(blocks, filed.get("channel_index")):
+            return name, blocks
+    return None

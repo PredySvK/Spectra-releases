@@ -75,7 +75,7 @@ def plan_misfit_fix(session, misfits: Tuple[Misfit, ...], askers: IngestAskers) 
     if not name:
         return None
     return plan_template_edit(session, name, chosen.path, askers, misfit_paths=[
-        misfit.path for misfit, template in zip(misfits, names) if template == name])
+        misfit.path for misfit, template in zip(misfits, names, strict=True) if template == name])
 
 
 def _fixable_in(session, misfit: Misfit) -> str:

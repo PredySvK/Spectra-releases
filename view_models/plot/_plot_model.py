@@ -29,11 +29,11 @@ from view_models.analysis_kinds import ANALYSIS_TIME
 class Pen:
     """Line appearance for a trace, Qt-free.
 
-    A carousel curve holds its carousel ``slot`` and an empty ``color``: its
+    A graph's curve holds its carousel ``slot`` and an empty ``color``: its
     colour and line style depend on the graph's rendering mode, which can
     change after the curve was built, and are resolved when drawing
-    (``resolve_curve_look``, ADR §1.163). A curve with no slot (the base
-    curve) is drawn in ``color``, solid.
+    (``resolve_curve_look``, ADR §1.163). A pen with no slot is drawn in
+    ``color``, solid.
     """
 
     color: str = "#ffcc00"
@@ -73,15 +73,14 @@ class Trace:
     file_name: str = ""
     channel_name: str = ""  # prefix-stripped sensor name
     axis: str = "primary"  # "primary" | "secondary"
-    is_base: bool = False
     pen: Pen = field(default_factory=Pen)
     # Id of the h5 result set this curve was read from, or "" for a curve with
-    # no result-set origin -- a dropped channel, a live compute, a base curve
+    # no result-set origin -- a dropped channel, a live compute, a curve
     # off a measurement. The Result Pool panel unchecks a set by dropping every
     # trace only it holds (gui.handlers.result_content.
     # unload_result_sets_from_dock); a "" curve is never touched that way.
     # Typed field rather than a meta_ref key: meta_ref flows into drop
-    # descriptors and overlay persistence, this must not (ARCHITECTURE_DECISIONS
+    # descriptors and a saved tab's channels, this must not (ARCHITECTURE_DECISIONS
     # §1.31).
     result_set_id: str = ""
     # An Adopted curve (CONTEXT.md): the result set holds it, and the channel is
@@ -113,9 +112,10 @@ class Trace:
 
     @property
     def is_dropped_channel(self) -> bool:
-        """Whether this is an overlay whose channel the user dropped, an Adopted
-        curve too: what Refresh recomputes and a Save writes (§1.241)."""
-        return not self.is_base and not self.is_set_only
+        """Whether this is the curve of a channel the user dropped or opened the
+        graph on, an Adopted curve too: what Refresh recomputes and a Save
+        writes (§1.241). Only a result set's own curve is not."""
+        return not self.is_set_only
 
 
 @dataclass
@@ -170,7 +170,7 @@ class PlotModel:
 class SpectrogramModel:
     """The state of a spectrogram dock.
 
-    A spectrogram is one ``ImageItem`` plus a LUT -- no curves, no overlays, no
+    A spectrogram is one ``ImageItem`` plus a LUT -- no curves, no
     legend -- so it gets its own model rather than being forced into
     ``PlotModel.traces``.
     Axis letters follow CONTEXT.md "Spectrogram axes": ``x`` is the bottom

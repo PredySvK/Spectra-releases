@@ -37,7 +37,6 @@ from view_models.analysis_kinds import (
 from core.benchmark import benchmark_step
 from core.evaluation import EvaluationConfig
 from core.data_block import NVHDataBlock
-from core.models import MeasurementRunIndex, ChannelMetadata
 from gui.workspace.plot_title import set_plot_title
 from gui.workspace.band_rms_cursors import BandRmsCursorsMixin
 from gui.workspace.cursor import CursorMixin
@@ -105,7 +104,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         # result lands on the dock that asked for it even if the user has since
         # switched tabs -- which on a large file is several seconds of opportunity.
         # Random rather than counted: a restored dock takes back the id it was
-        # saved with (Workspace.build_shell, ADR §1.94), and a fresh one must
+        # saved with (Workspace.open_empty_graph_tab, ADR §1.94), and a fresh one must
         # never collide with that.
         self.dock_id: str = f"graph-{uuid.uuid4().hex}"
 
@@ -117,29 +116,24 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         # bottom axis label.
         self.analysis_kind: str = ANALYSIS_TIME
 
-        # Which source channel this dock is showing. Set by Workspace
-        # right after construction (build_shell),
-        # not passed to __init__, since a dock is also built before any channel
-        # is chosen (see the startup placeholder). tacho_block is only ever
-        # populated for an "orders" dock.
-        self.run_index: Optional[MeasurementRunIndex] = None
-        self.channel_meta: Optional[ChannelMetadata] = None
-        self.tacho_block: Optional[NVHDataBlock] = None
+        # The tachos the channel drops of this dock already read, by file
+        # (`NVHDataBlock.source.file_path`): a Refresh of a channel of such a
+        # file reads no tacho again (#1061).
+        self.held_tachos: Dict[str, NVHDataBlock] = {}
 
         # Which curves this dock holds (CONTEXT.md "Graph curves", #272): the
         # PlotModel, the Trace filter mask and the visibility
-        # decision through it, the overlay count, the loaded result sets and
+        # decision through it, the pen slots, the loaded result sets and
         # the applied mask key and the Band RMS band. Every change ends in
         # _on_curves_changed, the only thing here that draws.
-        self.curves = GraphCurves(on_change=self._on_curves_changed,
-                                  base_curve_color=GRAPH_TOKENS.base_curve)
+        self.curves = GraphCurves(on_change=self._on_curves_changed)
         self.pending_drops = PendingDrops()
         self.companion_curves = CompanionCurvesState()
         # The dock's Evaluation configuration:
         # evaluation algorithm name, parameters, and whether to respect the trace filter.
         # Persisted into TabSpec. Single values are recomputed on demand, not stored.
         self.evaluation_config: EvaluationConfig = EvaluationConfig()
-        # The right-hand Y axis for an incompatible-unit overlay. Owns its own
+        # The right-hand Y axis for an incompatible-unit curve. Owns its own
         # ViewBox, range sync and legend entries -- see gui.workspace.secondary_axis.
         # Assigned in init_ui once plot_widget exists.
         self.secondary_axis: Optional[SecondaryAxis] = None
@@ -306,6 +300,23 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         """
         return self.curves.visible_traces()
 
+    def shown_traces(self) -> List[Trace]:
+        """
+        `visible_traces()` less the curves a click on their legend sample hid
+        (pyqtgraph's own toggle, #1098) -- what the Cursor Box, Highlight and
+        Track cursor read, so none of them finds a curve the user cannot see.
+        The toggle lives on the drawn item only: the next redraw shows the
+        curve again, and Evaluation keeps reading `visible_traces()`.
+        """
+        hidden = {id(trace) for trace, item, _pen in self._highlight_items if not item.isVisible()}
+        return [trace for trace in self.visible_traces() if id(trace) not in hidden]
+
+    def _follow_legend_toggle(self) -> None:
+        """A legend sample click hid or showed its curve: the Cursor Box and the
+        Track cursor drop it or take it back now, not at the next redraw."""
+        self.refresh_cursor_box()
+        self.refresh_track_cursor()
+
     def all_traces(self) -> List[Trace]:
         """
         Same visibility decision as `visible_traces()` (X-domain fit,
@@ -319,13 +330,16 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
 
     def _on_curves_changed(self, change: CurvesChange) -> None:
         """The one place a change to self.curves reaches the screen, and the one
-        place the dock's three signals are emitted -- each once, after the
+        place the dock's two signals are emitted -- each once, after the
         drawing is settled. A connected slot can call set_trace_filter
         synchronously, which redraws the whole model; emitting before the draw
         finished let that redraw land and then drew the same curve a second
         time (every fresh curve twice in the legend)."""
         if isinstance(change, CurvesCleared):
             self._draw_cleared()
+            # The curves Evaluation showed rows for are gone (Result Pool
+            # unloading a graph's only result set, S01-1).
+            self.sig_content_or_mask_changed.emit()
             return
         if isinstance(change, BandRmsBandMoved):
             self._show_band_rms_readout()
@@ -333,18 +347,16 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         if isinstance(change, CurvesReplaced):
             with benchmark_step("draw"):
                 self._draw_all(change.first_curve)
-            first_curve, trace_added = change.first_curve, change.curves_added
+            trace_added = change.curves_added
         elif isinstance(change, CurveAppended):
             with benchmark_step("draw"):
                 self._draw_appended(change.trace, change.outcome)
-            first_curve, trace_added = False, True
+            trace_added = True
         else:
             raise TypeError(f"unhandled curves change: {change!r}")
         # May trigger a synchronous re-render of this same model (see the
         # signal's docstring) -- self.curves already holds the model, so that
         # nested draw sees the real trace list, not None.
-        if first_curve:
-            self.sig_first_trace_rendered.emit()
         if trace_added:
             self.sig_trace_added.emit()
         # Evaluation's "Respect Trace filter" off (issue #136) must see a curve
@@ -356,7 +368,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         Draw curves.model onto the canvas -- the one place curves, axes, title,
         locked X range and the secondary axis are put on screen.
 
-        plot_blocks and add_curve hand blocks to self.curves, which builds the model.
+        add_curve hands blocks to self.curves, which builds the model.
         """
         model = self.curves.model
         visible = self.curves.visible
@@ -375,38 +387,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         # is checked against this same result rather than re-deriving a subset.
         visible_traces = visible.draw
 
-        # Never silently show nothing -- the title is the cheapest
-        # spot to say why. resolve_visible_traces decided *which* reason; the
-        # wording stays here because it needs view.title and the domain name.
-        title = view.title
-        reason = visible.hidden_reason
-        if reason is HiddenReason.MASK:
-            n = visible.total
-            title = f"{view.title} — Filter hid {n} of {n} curves"
-        elif reason is HiddenReason.X_DOMAIN:
-            n = visible.total
-            title = (
-                f"{view.title} — {n} of {n} curves can't be "
-                f"shown against the {model.x_domain or 'current'} axis"
-            )
-        elif reason is HiddenReason.FORMAT:
-            hidden = visible.format_dropped
-            plural = "s" if hidden != 1 else ""
-            title = (
-                f"{view.title} — {hidden} curve{plural} hidden: "
-                f"Linear average shows only the Linear format"
-            )
-        elif reason is HiddenReason.THIRD_AXIS:
-            dropped = visible.third_axis_dropped
-            plural = "s" if dropped != 1 else ""
-            title = (
-                f"{view.title} — {dropped} curve{plural} hidden: "
-                f"a third Y-axis unit isn't supported"
-            )
-        if not self._legend_shown:
-            # Worded against the limit, not the count: appends don't retitle.
-            title = f"{title} — legend hidden above {self._LEGEND_CURVE_LIMIT} curves"
-        set_plot_title(self.plot_widget, title)
+        self._show_title()
         self._x_axis = self._resolve_x_axis()
         self.plot_widget.getAxis('bottom').set_quantity(model.x_domain)
         self.plot_widget.getAxis('left').set_quantity(view.y_quantity)
@@ -446,18 +427,18 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
                 name=trace.label if self._legend_shown else None, pen=pen,
                 autoDownsample=False, clipToView=False, connect='finite',
             )
-            self.remember_highlight_item(trace, item, pen)
-            return
-
-        self.secondary_axis.ensure(
-            format_display_unit(trace.unit), quantity=resolve_ordinate_quantity(trace)
-        )
-        item = self.secondary_axis.add(
-            trace, pen, in_legend=self._legend_shown, x=x,
-            x_rule=self.x_screen_rule(), y_rule=self.y_screen_rule(),
-        )
+        else:
+            self.secondary_axis.ensure(
+                format_display_unit(trace.unit), quantity=resolve_ordinate_quantity(trace)
+            )
+            item = self.secondary_axis.add(
+                trace, pen, in_legend=self._legend_shown, x=x,
+                x_rule=self.x_screen_rule(), y_rule=self.y_screen_rule(),
+            )
         if item is not None:
             self.remember_highlight_item(trace, item, pen)
+            # Only a legend sample click shows or hides a drawn item (#1098).
+            item.visibleChanged.connect(self._follow_legend_toggle)
 
     def _curve_pen(self, trace: Trace) -> Any:
         """The Qt pen ``trace`` is drawn with in the dock's rendering mode."""
@@ -536,10 +517,50 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         self.plot_widget.enableAutoRange()
         self._draw_all(is_first_trace=False)
 
+    def _show_title(self) -> None:
+        """Put the graph's title up: the one the curves give (view.title) and,
+        when something is hidden, why -- after a full draw and after an append,
+        whose new curve can change what the title names (#1072)."""
+        model = self.curves.model
+        visible = self.curves.visible
+        view = model.view
+        # Never silently show nothing -- the title is the cheapest
+        # spot to say why. resolve_visible_traces decided *which* reason; the
+        # wording stays here because it needs view.title and the domain name.
+        title = view.title
+        reason = visible.hidden_reason
+        if reason is HiddenReason.MASK:
+            n = visible.total
+            title = f"{view.title} — Filter hid {n} of {n} curves"
+        elif reason is HiddenReason.X_DOMAIN:
+            n = visible.total
+            title = (
+                f"{view.title} — {n} of {n} curves can't be "
+                f"shown against the {model.x_domain or 'current'} axis"
+            )
+        elif reason is HiddenReason.FORMAT:
+            hidden = visible.format_dropped
+            plural = "s" if hidden != 1 else ""
+            title = (
+                f"{view.title} — {hidden} curve{plural} hidden: "
+                f"{'; '.join(visible.format_reasons)}"
+            )
+        elif reason is HiddenReason.THIRD_AXIS:
+            dropped = visible.third_axis_dropped
+            plural = "s" if dropped != 1 else ""
+            title = (
+                f"{view.title} — {dropped} curve{plural} hidden: "
+                f"a third Y-axis unit isn't supported"
+            )
+        if not self._legend_shown:
+            # Worded against the limit, not the count, so it holds as curves are appended.
+            title = f"{title} — legend hidden above {self._LEGEND_CURVE_LIMIT} curves"
+        set_plot_title(self.plot_widget, title)
+
     def _draw_appended(self, trace: Trace, outcome: AcceptOutcome) -> None:
         """
         Draw the one curve self.curves just appended, without redrawing the
-        rest -- order cuts and an overlay drop both add curves one at a time in
+        rest -- order cuts and a channel drop both add curves one at a time in
         a loop, and a full draw per curve would be O(N^2).
 
         The curve is held either way (a hidden curve stays in the recipe,
@@ -549,6 +570,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         self.curves and is drawn in full.
         """
         if outcome is AcceptOutcome.HIDDEN_MASK:
+            self._show_title()
             return
         # Crossing the legend limit redraws in full, so the legend goes
         # away whole instead of stopping half-filled; so does a large curve
@@ -561,6 +583,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
             return
 
         self._draw_trace(trace)
+        self._show_title()
         # Curves arrive one at a time in a loop; the Track cursor reads every
         # drawn curve, so it is refreshed once after the loop, not per curve.
         self._track_cursor_refresh.start()
@@ -568,22 +591,10 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         if self._geometry_initialized:
             self.apply_viewport_clipping()
 
-    def plot_blocks(self, blocks: List[NVHDataBlock]):
-        """
-        Plots 1D NVHDataBlocks as this dock's new base. Which model they
-        become is decided by self.curves (GraphCurves.show_blocks) on
-        block.kind, not by which Qt signal delivered them: a workflow engine
-        (§1.6) hands over blocks with no calling context at all.
-        """
-        self._clear_cursor()
-        self._adopt_kind_of(blocks[0])
-        self.curves.show_blocks(blocks, self._display_settings())
-
     def _adopt_kind_of(self, block: Optional[Any]) -> None:
-        """The one rule both ways onto an empty dock follow (#454): a spectrum
-        block makes it a spectrum dock, set before drawing so the signals and
-        _display_settings() already see it. The first block decides, as in
-        GraphCurves.show_blocks."""
+        """A spectrum block onto an empty dock makes it a spectrum dock (#454),
+        set before drawing so the signals and _display_settings() already see
+        it: the first curve's block decides."""
         if getattr(block, "kind", None) == KIND_SPECTRUM:
             self.analysis_kind = ANALYSIS_SPECTRUM
 
@@ -619,12 +630,11 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         compute_spec: Optional[Dict[str, Any]] = None,
         x_quantity: str = "",
         result_set_id: str = "",
-        title: Optional[str] = None,
     ) -> Trace:
         """Adds one curve to this dock via self.curves.add_curve (#276).
 
-        Determines base vs overlay automatically: when empty, sets up the base curve,
-        axes, and grid; when not empty, appends an overlay curve. A loop adding
+        When empty, the curve puts up the graph's axes and grid; when not
+        empty, it is appended. A loop adding
         many curves wraps itself in self.curves.coalesce_changes(), so the batch draws and
         sweeps viewport clipping once.
         """
@@ -641,7 +651,6 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
             result_set_id=result_set_id,
             block=block,
             settings=self._display_settings(),
-            title=title,
         )
 
     def _display_settings(self) -> DisplaySettings:

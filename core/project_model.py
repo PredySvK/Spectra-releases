@@ -124,9 +124,9 @@ class SourceEntry:
     """
     One measurement file, as the project sees it.
 
-    `unit_overrides` and `setup_label` are the reason this class exists. Both
-    are user decisions about a file that must never be written back into the file
-    itself -- the raw measurement is evidence and stays untouched. Keeping them
+    `setup_label` is the reason this class exists. It is a
+    user decision about a file that must never be written back into the file
+    itself -- the raw measurement is evidence and stays untouched. Keeping it
     here means they travel with the project, survive a restart, and can be
     handed to a colleague.
 
@@ -144,8 +144,8 @@ class SourceEntry:
     # Whether this measurement is currently in the Data Pool -- the working
     # set the user has lined up, as opposed to everything the project has ever
     # indexed. Removing a file from the pool clears this rather than deleting
-    # the entry, because the entry is where its unit corrections and
-    # test setup live and every result set refers to it by id. Defaults to
+    # the entry, because the entry is where its metadata and test setup
+    # live and every result set refers to it by id. Defaults to
     # True so a project written before the pool existed opens with everything
     # it indexed, which is what it used to show.
     in_pool: bool = True
@@ -156,10 +156,6 @@ class SourceEntry:
     # would be lost the moment the window closed. Blank means the file has not
     # been assigned to one and shows under the default setup.
     setup_label: str = ""
-
-    # channel label -> corrected unit, for channels whose file-declared unit
-    # is wrong (a tacho recorded as volts, an accelerometer as dimensionless).
-    unit_overrides: Dict[str, str] = field(default_factory=dict)
 
     # What the amplitude in an Imported result file means ("rms" | "peak",
     # core.source_amplitude), as the user answered when the file was added to
@@ -210,7 +206,6 @@ class SourceEntry:
             "mtime_ns": self.mtime_ns,
             "in_pool": self.in_pool,
             "setup_label": self.setup_label,
-            "unit_overrides": dict(self.unit_overrides),
             "source_amplitude": self.source_amplitude,
             "import_template": self.import_template,
             "excel_metadata": dict(self.excel_metadata),
@@ -229,7 +224,6 @@ class SourceEntry:
             mtime_ns=int(data.get("mtime_ns", 0)),
             in_pool=bool(data.get("in_pool", True)),
             setup_label=data.get("setup_label", ""),
-            unit_overrides=dict(data.get("unit_overrides") or {}),
             source_amplitude=data.get("source_amplitude", ""),
             import_template=data.get("import_template", ""),
             excel_metadata=dict(data.get("excel_metadata") or {}),
@@ -549,7 +543,6 @@ class NVHProject:
                 entry.root_id = keep.id
                 kept_by_relpath[_compare_path(entry.relpath)] = entry
                 continue
-            survivor.unit_overrides.update(entry.unit_overrides)
             survivor.source_amplitude = entry.source_amplitude or survivor.source_amplitude
             survivor.import_template = entry.import_template or survivor.import_template
             survivor.setup_label = entry.setup_label or survivor.setup_label

@@ -94,6 +94,8 @@ def resolve_chain_readiness(
         ))
     for block_id in save_ids:
         save = chain.block(block_id).save
+        if save is None:  # save_block_ids gives only blocks that save
+            continue
         if not save.all_channels and not save.channel_identities:
             issues.append(ReadinessIssue(
                 ISSUE_NO_SAVE_CHANNELS,

@@ -8,7 +8,7 @@ read back, moved and named.
 - Writing: `create_draft` opens a `ResultSetDraft`, the frozen description a
   worker writes into; `write_result_shard` writes one measurement's
   `SourceResult` (its `ChannelBlocks`), `write_draft_manifest` finishes the
-  set. An overwrite is staged beside the set it replaces: `swap_in_draft`
+  set; `shard_channel_name` is the name a channel is filed under. An overwrite is staged beside the set it replaces: `swap_in_draft`
   puts it in place, `undo_swap_in` takes it back after a failed commit,
   `finish_swap_in` tidies up after a good one, and `discard_draft` throws a
   draft away. ProjectSession (session/result_sets.py) decides the order.
@@ -73,6 +73,7 @@ from ._cache_writer import (
     ResultSetDraft,
     SourceResult,
     manifest_entry_for,
+    shard_channel_name,
     write_result_shard,
 )
 from ._compare_curve_reader import read_result_curves
@@ -110,6 +111,7 @@ __all__ = [
     "result_params_from_block",
     "sanitize_for_filename",
     "sanitize_result_set_label",
+    "shard_channel_name",
     "swap_in_draft",
     "undo_swap_in",
     "write_cache_index",

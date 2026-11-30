@@ -5,12 +5,13 @@ legend formatting and palette configuration.
 Architecture:
 - View-model floor (Floor 3): How should a plot/spectrogram/curve be shown, without Qt?
 - Graph curves: GraphCurves owns which curves one graph holds and is the one way
-  a graph is built: it picks the plot model from a block's kind (show_blocks),
-  adds curves (add_curve), owns the result-set lifecycle (request_result_sets,
+  a graph is built: it adds curves (add_curve), the first one's plot model picked
+  from its block's kind, owns the result-set lifecycle (request_result_sets,
   land_result_set, abandon_result_sets, unload_result_sets), rebuilds them
   (rebuild_units, rebuild_domain, rebuild_*_display) and reports every change
   (CurvesReplaced, CurveAppended, CurvesCleared, BandRmsBandMoved) to the dock that draws them.
-  PendingRestore / NOTHING_PENDING: what a graph gets back once its next base curve lands.
+  A reopened tab's channel lands at its saved place with its saved pens
+  (GraphCurves.placing; build_pen_records / resolve_saved_pens).
 - Display settings: DisplaySettings is the one value a graph or a spectrogram is
   built and rebuilt in (unit prefs, spectrum format / amplitude / dB, colour scale,
   order & Overall Level amplitude); resolve_display_settings reads it from the ribbon
@@ -20,13 +21,21 @@ Architecture:
   the snapshot a dock draws. Mask, HiddenReason and AcceptOutcome describe
   what GraphCurves decided is visible.
 - Graph spectrogram: GraphSpectrogram owns the spectrogram one graph holds --
-  GraphCurves' counterpart for a 2D map: it builds the model from a block
-  (show_block), rebuilds it in other display settings (rebuild_display) and
-  hands every new model to the dock that draws it (#301).
+  GraphCurves' counterpart for a 2D map: it holds its channels as a list with the
+  Analysis kind's limit (SpectrogramChannel; land_channel), builds the model from a
+  block (show_block), rebuilds it in other display settings (rebuild_display) and
+  hands every new model to the dock that draws it (#301, #1063). It reads its
+  channels as GraphCurves does (user_channel_keys, user_channel_drop_descriptors,
+  channel_records -> ChannelRecord), so a Save and a Refresh are one code for both.
+- Moved files: a file of the project that moved (Locate, a rename the index pass
+  followed) re-points the curves of both at the pool's run of where it sits now
+  (GraphCurves.apply_moved_runs, GraphSpectrogram.apply_moved_runs, MovedRuns);
+  resolve_moved_run says which run a path moved to (S63-1).
 - Band RMS: resolve_band_rms_span says where the band stands on a spectrum,
   build_band_rms_readout what the text beside it says; the dock only draws them.
 - Questions the GUI asks about curves it holds: overall_level_band_differs_from_dock,
-  traces_kept_after_unload, build_trace_descriptor.
+  traces_kept_after_unload, build_trace_descriptor; build_curve_tab_source gives one
+  curve as the TabSource both the Tab label and the graph's title count (#1072).
 - Drawn spectrogram: build_drawn_spectrogram turns a SpectrogramModel and the global
   X axis unit into the DrawnSpectrogram -- ascending axes in the displayed unit, the
   matrix in the same order, image extents, axis labels and the colour (Z) unit. The
@@ -87,16 +96,23 @@ from ._graph_curves import (
     CurvesCleared,
     CurvesReplaced,
     GraphCurves,
-    NOTHING_PENDING,
-    PendingRestore,
+    build_pen_records,
     build_trace_descriptor,
+    resolve_saved_pens,
 )
 from ._drawn_spectrogram import (
     DrawnSpectrogram,
     build_drawn_spectrogram,
 )
+from ._channel_record import (
+    ChannelRecord,
+)
+from ._graph_title import (
+    build_curve_tab_source,
+)
 from ._graph_spectrogram import (
     GraphSpectrogram,
+    SpectrogramChannel,
 )
 from ._image_extent import (
     resolve_image_axis_extent,
@@ -106,6 +122,10 @@ from ._legend_settings import (
     format_display_unit,
     legend_reads_curve_metadata,
     format_curve_metadata_value,
+)
+from ._moved_run import (
+    MovedRuns,
+    resolve_moved_run,
 )
 from ._plot_model import (
     Annotation,
@@ -137,14 +157,21 @@ __all__ = [
     "CurvesCleared",
     "CurvesReplaced",
     "GraphCurves",
-    "NOTHING_PENDING",
-    "PendingRestore",
+    "build_curve_tab_source",
+    "build_pen_records",
+    "resolve_saved_pens",
     "build_trace_descriptor",
     # Order-curve identity -- (file, channel index, order), one composition
     "resolve_curve_channel_key",
     "resolve_order_curve_identity",
-    # Graph spectrogram -- the one owner of a graph's spectrogram
+    # Graph spectrogram -- the one owner of a graph's spectrogram and its channels
     "GraphSpectrogram",
+    "SpectrogramChannel",
+    # One channel a graph holds, as a Save writes it -- curves and spectrogram alike
+    "ChannelRecord",
+    # A file that moved -- the run its curves name from now on
+    "MovedRuns",
+    "resolve_moved_run",
     # Band RMS -- where the band stands and what its readout says
     "BandRmsSpan",
     "build_band_rms_readout",

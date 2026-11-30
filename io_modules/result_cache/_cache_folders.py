@@ -50,7 +50,7 @@ def rename_with_retry(source: str, destination: str,
     Swaps a freshly written result cache in, retrying while a reader holds it.
 
     Overwriting a result set is not the only thing that touches its files: a
-    cache lookup for a dropped channel or a bulk overlay opens the same
+    cache lookup for a dropped channel or a bulk drop opens the same
     shard on a background worker (io_modules.result_cache._cache_lookup). On
     Windows a rename over something another handle has open fails outright,
     so a lookup that happens to overlap would throw away a batch that took

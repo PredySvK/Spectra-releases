@@ -13,6 +13,7 @@ The wizard has four steps, named in the line at the top, and goes forward only w
 - **Add files…** adds more samples. Several samples show what changes between files, and the wizard offers the other files of the same suffix in the folder. A sample of another suffix is refused with the reason.
 - **Data kind** says what the curves are: order cut, spectrum, Overall Level, order residual or time signal. The wizard guesses it and names the cell it guessed from.
 - **Origin**, **Values** and **Amplitude in the file** are what the file cannot tell, so they start unanswered (red star) and **Next** stays off until you answer them. A wrong answer would change the numbers without any sign. Values *in dB* ask for the reference level; *From the header* is offered only when the amplitude header says Peak, RMS or Peak-to-Peak.
+- **Format in the file** (spectrum only): *Linear (g)*, *Power (g²)* or *PSD (g²/Hz)*, proposed from the unit in the heading. A PSD stays a PSD in the graph and its amplitude is always RMS. A red line warns when your answer contradicts the heading; your answer still wins.
 - **Channel type**: *Automatic* follows the unit.
 - A time signal also asks where the time comes from (a first column, a fixed sample rate, or a text picked in step 3).
 
@@ -46,6 +47,6 @@ Every text around a curve (header cells, the sheet, file and folder name) is spl
 - **Template name** and **File name pattern** (which files the template reads, e.g. `*.xlsx`). A name of a built-in template is refused.
 - The table lists every channel the template reads, with its order, units and number of points.
 - **Advanced** holds an optional check for duplicate curves (the same channel and order with equal values after conversion to RMS), with a choice to keep one of them. It runs on the first sample only.
-- **Save** writes the template into your library and adds the files with it. A built-in template can only be saved under a new name (**Save as**). When the wizard was opened on a template of the project, the button is **Apply to project**, or **Overwrite** / **Save as new**.
+- **Save** writes the template into your library and adds the files with it. A built-in template can only be saved under a new name (**Save as**). When the wizard was opened on a template of the project, the button is **Apply to project**, from the report of files that do not fit also **Save as new**. A new name must not be one that a template of the project already has.
 
 See also: [Importing data](topic:import/intro), [Supported formats](topic:import/formats).

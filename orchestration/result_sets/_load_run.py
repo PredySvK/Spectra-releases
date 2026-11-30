@@ -9,14 +9,14 @@ from core.jobs import JobState, job_step
 from io_modules.result_cache import read_result_curves
 from view_models.trace_filter import resolve_stored_curves_already_held
 
-from orchestration.jobs import JobRunner
+from orchestration.dock_tasks import PURPOSE_RESULT_SETS, DockTasks
 from orchestration.result_sets._load_plan import ResultSetLoadPlan
 
 
 def run_result_set_load(
     plan: ResultSetLoadPlan,
     session: Any,
-    job_runner: JobRunner,
+    dock_tasks: DockTasks,
     *,
     dock_id: str,
     find_curves: Callable[[str], Any],
@@ -34,8 +34,11 @@ def run_result_set_load(
 
     The sets count as pending from the moment the job is submitted
     (``request_result_sets``) until they land, fail or are cancelled (ADR
-    §1.104). One job, one step per set, no slot_key, so a second load queues
-    behind the first instead of superseding it (§1.31). Steps that report out
+    §1.104). One job, one step per set, run as a dock task of the dock
+    (``PURPOSE_RESULT_SETS``): the dock is not settled until the job has
+    landed, a failed read makes its settled report a failed one, closing the
+    dock stops the job, and a second load queues behind the first instead of
+    superseding it (§1.31, #1057). Steps that report out
     of order (``max_parallel`` > 1) are buffered and landed in plan order, so
     pens and legend order follow the plan (#375). A failed read abandons its
     set; a job that ends any other way than DONE abandons every set still
@@ -128,9 +131,9 @@ def run_result_set_load(
             f"{totals['channels']} channel match(es).{already_shown}"
         )
 
-    return job_runner.submit(
-        f"Load Result Sets - {len(read_plan)} set(s)",
+    return dock_tasks.run_job(
+        dock_id, f"Load Result Sets - {len(read_plan)} set(s)",
         [job_step(item["ref_label"], read_result_curves, [item], None) for item in read_plan],
-        lane="batch",
+        purpose=PURPOSE_RESULT_SETS, lane="batch",
         on_step=_on_step, on_error=_on_error, on_done=_on_done,
     )

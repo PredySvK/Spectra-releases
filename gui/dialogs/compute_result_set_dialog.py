@@ -57,9 +57,15 @@ INPUT_SELECTIONS = "selections"
 NO_SELECTIONS_HINT = "No Selections \u2014 create one in the Selections tab"
 
 
-def _count_text(measurements: int, channels: int) -> str:
-    return (f"{measurements} measurement{'s' if measurements != 1 else ''}, "
+def _count_text(measurements: int, channels: int, without_channels: int = 0) -> str:
+    # Without the dropped count "40 measurements, 0 channels" looks like a bug
+    # rather than a channel filter that matched nothing (#1105).
+    text = (f"{measurements} measurement{'s' if measurements != 1 else ''}, "
             f"{channels} channel{'s' if channels != 1 else ''}")
+    if without_channels:
+        text += (f"; {without_channels} measurement{'s' if without_channels != 1 else ''}"
+                 " without a selected channel")
+    return text
 
 
 class ComputeResultSetDialog(QDialog):
@@ -146,7 +152,7 @@ class ComputeResultSetDialog(QDialog):
         remembered = set(self._remembered_selections())
         for scope in self._selection_scopes:
             item = QListWidgetItem(
-                f"{scope.name}  ({_count_text(scope.measurement_count, scope.channel_count)})")
+                f"{scope.name}  ({_count_text(scope.measurement_count, scope.channel_count, scope.dropped_without_channels)})")
             item.setData(Qt.ItemDataRole.UserRole, scope.name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(
@@ -245,13 +251,15 @@ class ComputeResultSetDialog(QDialog):
         self.combo_type.setEnabled(not uses_selections)
         self.list_selections.setEnabled(uses_selections)
         scope = self._data_pool_scope()
-        self.lbl_count.setText(_count_text(scope.measurement_count, scope.channel_count))
+        self.lbl_count.setText(_count_text(scope.measurement_count, scope.channel_count,
+                                           scope.dropped_without_channels))
         checked = set(self._checked_selections())
         ticked = [scope for scope in self._selection_scopes if scope.name in checked]
         self.lbl_selections_count.setText(
             f"{len(ticked)} result set{'s' if len(ticked) != 1 else ''}: " + _count_text(
                 sum(scope.measurement_count for scope in ticked),
-                sum(scope.channel_count for scope in ticked)))
+                sum(scope.channel_count for scope in ticked),
+                sum(scope.dropped_without_channels for scope in ticked)))
         # One name for several result sets would only end in "_2", "_3".
         self.edit_name.setEnabled(not uses_selections or len(self._checked_selections()) <= 1)
         self._update_compute_button_state()

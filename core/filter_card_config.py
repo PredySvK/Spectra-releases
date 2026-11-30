@@ -28,7 +28,6 @@ from typing import Any, Dict, Optional, Set, Tuple
 import logging
 import uuid
 
-from core.field_priority import move_key, with_key_order
 
 logger = logging.getLogger(__name__)
 
@@ -331,44 +330,6 @@ def renumbered(columns) -> Tuple[FilterColumnConfig, ...]:
     )
 
 
-def _with_column_sequence(card: FilterCardConfig, keys: Tuple[str, ...]) -> FilterCardConfig:
-    """`card` with its columns in the order of `keys`, renumbered dense."""
-    by_key = {column.key: column for column in card.columns}
-    return replace(card, columns=renumbered(by_key[key] for key in keys))
-
-
-def _ordered_keys(card: FilterCardConfig) -> Tuple[str, ...]:
-    return tuple(column.key for column in card.ordered_columns)
-
-
-def with_column_order(card: FilterCardConfig, key: str, requested_order: int) -> FilterCardConfig:
-    """
-    Move the column `key` to position `requested_order` (1-based), typing a new
-    number straight into the field.
-
-    Collision is defined (§1.32 / ticket #40): the edited column takes the
-    requested slot and every column at or after it shifts down, then the whole
-    card is renumbered dense. Out-of-range numbers clamp to the ends. The rule is
-    `core.field_priority.with_key_order`, the same one every checkbox + Priority
-    window uses (#1025).
-    """
-    card.column(key)  # KeyError naming the miss
-    return _with_column_sequence(card, with_key_order(_ordered_keys(card), key, requested_order))
-
-
-def move_column(card: FilterCardConfig, key: str, delta: int) -> FilterCardConfig:
-    """
-    Nudge the column `key` `delta` places (the up/down arrows: +1 / -1). A nudge
-    past either end is a no-op that returns the same card. Just
-    `core.field_priority.move_key` over the columns' current order, so typing a
-    number and the arrows stay one rule.
-    """
-    card.column(key)  # KeyError naming the miss
-    keys = _ordered_keys(card)
-    moved = move_key(keys, key, delta)
-    return card if moved == keys else _with_column_sequence(card, moved)
-
-
 def add_column(card: FilterCardConfig, column: FilterColumnConfig) -> FilterCardConfig:
     """
     Append a newly checked column at the end with the highest number, so it
@@ -378,12 +339,6 @@ def add_column(card: FilterCardConfig, column: FilterColumnConfig) -> FilterCard
         raise ValueError(f"Filter card already has a column '{column.key}'.")
     highest = max((existing.order for existing in card.columns), default=0)
     return replace(card, columns=card.columns + (replace(column, order=highest + 1),))
-
-
-def remove_column(card: FilterCardConfig, key: str) -> FilterCardConfig:
-    """Drop the column `key` (unchecked in the dialog) and renumber dense."""
-    remaining = [column for column in card.ordered_columns if column.key != key]
-    return replace(card, columns=renumbered(remaining))
 
 
 def with_column_count(card: FilterCardConfig, column_count: int) -> FilterCardConfig:
@@ -396,7 +351,7 @@ def with_column_widget(card: FilterCardConfig, key: str, widget: str) -> FilterC
     per-column widget picker (ticket #49). `FilterColumnConfig.__post_init__`
     rejects a widget name that is not in `WIDGETS`.
     """
-    card.column(key)  # KeyError naming the miss, same as with_column_order
+    card.column(key)  # KeyError naming the miss
     return replace(card, columns=tuple(
         replace(column, widget=widget) if column.key == key else column
         for column in card.columns
@@ -454,17 +409,3 @@ def duplicate(card: FilterCardConfig, new_id: Optional[str] = None) -> FilterCar
     "duplicate this card" in the dialog (§1.32 / ticket #40).
     """
     return replace(card, id=str(new_id) if new_id else _new_id())
-
-
-def with_column_default(card: FilterCardConfig, key: str, default: bool) -> FilterCardConfig:
-    """
-    Flip the column `key`'s `default` flag -- the "Default" checkbox in Configure
-    Filters, which pins a column onto every fresh graph's card (§1.32 / ticket
-    #44). `card.column` raises KeyError naming the miss, same as the other
-    per-column helpers.
-    """
-    card.column(key)
-    return replace(card, columns=tuple(
-        replace(column, default=bool(default)) if column.key == key else column
-        for column in card.columns
-    ))
