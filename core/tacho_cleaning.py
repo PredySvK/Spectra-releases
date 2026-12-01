@@ -68,9 +68,8 @@ TACHO_CLEANING_PARAMS = tuple(f.name for f in fields(TachoCleaning))
 
 
 def _cleans_tacho(params: Mapping[str, Any]) -> bool:
-    # A config without a tracking mode (Order Tracking) is rpm-tracked; spelled
-    # as core.dsp_configs spells a tracking mode.
-    return str(params.get("tracking_mode", "rpm")).strip().lower() == "rpm"
+    # A config without a tracking mode (Order Tracking) is rpm-tracked.
+    return params.get("tracking_mode", "rpm") == "rpm"
 
 
 def _resolve_flag(value: Any) -> bool:

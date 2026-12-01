@@ -205,7 +205,7 @@ def _curve_trace(*, x: np.ndarray, y: np.ndarray, source_label: str,
     )
 
 
-def build_time_model(
+def build_single_curve_model(
     *,
     x: np.ndarray,
     y: np.ndarray,
@@ -216,8 +216,10 @@ def build_time_model(
     block: Optional[Any] = None,
     db_squared: Optional[bool] = None,
 ) -> PlotModel:
-    """One curve with no band RMS cursors -- a time record, or (with
-    ``db_squared`` set) a spectrum shown in dB."""
+    """The model of a graph with one curve, on the first carousel pen and with
+    no band RMS cursors: the frame a time record keeps, and a spectrum and an
+    order cut start from before putting up their own X axis and analysis kind
+    (``db_squared`` set shows the curve in dB)."""
     trace = build_trace_in_display_settings(
         replace(_curve_trace(x=x, y=y, source_label=sensor_name, source_meta=source_meta, block=block),
                 pen=replace(_FIRST_PEN)),
@@ -245,7 +247,7 @@ def build_spectrum_model(block, settings: DisplaySettings = DisplaySettings()) -
     values = resolve_curve_values(block, settings, block.values, block.value_unit)
 
     axis = block.primary_axis
-    model = build_time_model(
+    model = build_single_curve_model(
         x=axis.values,
         y=values.values,
         sensor_name=block.name,
@@ -297,7 +299,7 @@ def build_order_cut_model(
     x_quantity = x_quantity or block.primary_axis.quantity
     values = resolve_curve_values(block, settings, block.values if y is None else y,
                                   incoming_unit or block.value_unit)
-    model = build_time_model(
+    model = build_single_curve_model(
         x=x, y=values.values, sensor_name=source_label or block.name, y_unit=values.unit,
         source_meta=source_meta or block.display_meta(), prefs=settings.prefs, block=block,
     )
@@ -428,7 +430,7 @@ def _overall_level_first_curve(block, settings: DisplaySettings, **_curve) -> Pl
 
 def _time_first_curve(block, settings: DisplaySettings, *, x, y, source_label, incoming_unit,
                source_meta, compute_spec, x_quantity) -> PlotModel:
-    model = build_time_model(
+    model = build_single_curve_model(
         x=x, y=y, sensor_name=source_label, y_unit=incoming_unit, source_meta=source_meta,
         prefs=settings.prefs, block=block,
     )

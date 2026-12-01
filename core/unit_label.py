@@ -11,8 +11,8 @@ reads one back (#892). Nobody else matches "^2", " RMS" or "/Hz" suffixes.
 A unit counts as squared only when this program wrote it in parentheses
 ("(Pa)^2") or when a whole known unit stands before "^2" / "²" ("Pa^2", "g²"),
 as a file may spell it. "m/s²" and "mm/s²" are known units (acceleration), not
-a squared "m/s". Any other text -- "dB", "N^2" -- is a plain unit and is left
-exactly as it came.
+a squared "m/s"; nor is "1/s²" a squared "1/s". Any other text -- "dB",
+"N^2" -- is a plain unit and is left exactly as it came.
 """
 
 from dataclasses import dataclass
@@ -50,8 +50,14 @@ _UNIT_SPELLINGS = {
     'bar': 'bar',
     'mbar': 'mbar',
     'rpm': 'rpm',
+    'r/min': 'rpm',
+    'rev/min': 'rpm',
+    'u/min': 'rpm',  # German "Umdrehungen pro Minute" -- Pint would read U as enzyme_unit
     'hz': 'Hz',
     'hertz': 'Hz',
+    # A shaft speed in 1/s is revolutions per second, i.e. what Hz means for a
+    # speed here -- not rad/s, which is how Pint would read a bare 1/s (#1112).
+    '1/s': 'Hz',
     'rad/s': 'rad/s',
     'm/s2': 'm/s2',
     'm/s²': 'm/s2',
@@ -67,6 +73,9 @@ _UNIT_SPELLINGS = {
 }
 
 _SQUARE_MARKS = ("^2", "²")
+# Known units that a file never squares: "1/s²" is an angular acceleration, not
+# a squared shaft speed. Only this program's own "(1/s)^2" reads as squared.
+_NEVER_SQUARED_UNITS = frozenset({"1/s"})
 _PSD_SUFFIX = "/Hz"
 _AMPLITUDE_MODES = ("RMS", "PEAK")
 
@@ -89,7 +98,7 @@ def _peel_square(text: str):
         inner = text[: -len(mark)].strip()
         if inner.startswith("(") and inner.endswith(")"):
             return inner[1:-1].strip()
-        if _is_known_unit(inner):
+        if _is_known_unit(inner) and inner.lower() not in _NEVER_SQUARED_UNITS:
             return inner
     return None
 

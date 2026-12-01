@@ -240,7 +240,7 @@ def compose_vibration_signal(t: np.ndarray, phase_rad: np.ndarray, components: l
             # leaving the whole channel at zero while the summary reported
             # success -- and this code path builds the reference etalon. Reject
             # it, the same way the DSP layer rejects an unknown mode string
-            # (audit 02, S11/11.5; F7-A / normalize_dsp_choice).
+            # (audit 02, S11/11.5; F7-A / resolve_dsp_choice).
             raise ValueError(f"unknown component type {ctype!r}")
 
         # Linear amplitude envelope across the record (warm-up drift).

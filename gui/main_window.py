@@ -351,6 +351,8 @@ class MainWindowFrame(QWidget):
             batch_runs=self.workflow_run_bridge,
         )
 
+        self.data_pool.set_schema_changed_listener(
+            self.project_document.refresh_filters_after_schema_change)
         project_tab.btn_select_dir.clicked.connect(self.project_document.select_data_directory)
         project_tab.btn_edit_meta.clicked.connect(self.project_document.open_metadata_editor)
         project_tab.btn_import_templates.clicked.connect(self.project_document.open_import_template_library)

@@ -14,6 +14,7 @@ from typing import Optional, Tuple
 import numpy as np
 
 from core.axis_projections import XAxisDisplay
+from core.unit_label import build_unit_label
 from core.units import UnitPreferences, check_units_compatibility, convert_numeric_array
 from signal_processing.dsp.levels import compute_band_rms, compute_density_band_rms
 from view_models.display_prefix import resolve_number_format
@@ -97,6 +98,6 @@ def build_band_rms_readout(trace: Trace, start: float, stop: float, x_axis: XAxi
         return f"{UNAVAILABLE}: {exc}\n{trace.label}"
     number_format = resolve_number_format(unit, prefs)
     return (
-        f"Band RMS  {number_format.format(level)} {number_format.shown_unit} RMS\n"
+        f"Band RMS  {number_format.format(level)} {build_unit_label(number_format.shown_unit, 'linear', 'rms')}\n"
         f"{start * x_axis.scale:,.1f} – {stop * x_axis.scale:,.1f} {x_axis.unit}  ·  {trace.label}"
     )

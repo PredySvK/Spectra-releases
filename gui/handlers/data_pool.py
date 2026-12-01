@@ -83,6 +83,7 @@ class DataPoolHandler(QObject):
         self.parent_widget = parent_widget
         self.explorer_panel = None
         self._on_moved_runs = None
+        self._on_schema_changed = None
         self.job_runner = job_runner
         self._missing_check = MissingMeasurementCheck(
             app_context.pool, job_runner, on_checked=self._on_missing_checked
@@ -102,6 +103,12 @@ class DataPoolHandler(QObject):
         """Plugs in what the open graphs do when a scan landed the run of a
         file of the project that moved (`Workspace.apply_moved_runs`)."""
         self._on_moved_runs = listener
+
+    def set_schema_changed_listener(self, listener) -> None:
+        """Plugs in what the window does once the schema conflict dialog changed
+        the schema: the same Filter panel and mask rebuild the Metadata Editor
+        runs (`ProjectDocumentHandler.refresh_filters_after_schema_change`)."""
+        self._on_schema_changed = listener
 
     @property
     def is_running(self) -> bool:
@@ -361,8 +368,10 @@ class DataPoolHandler(QObject):
         if not outcome.schema_conflicts:
             return
         from gui.dialogs.schema_conflict_dialog import show_schema_conflicts
-        show_schema_conflicts(self.app_context, self.parent_widget,
-                              list(outcome.schema_conflicts))
+        changed = show_schema_conflicts(self.app_context, self.parent_widget,
+                                        list(outcome.schema_conflicts))
+        if changed and self._on_schema_changed is not None:
+            self._on_schema_changed()
 
     def _report_failures(self, outcome):
         if not outcome.report_failures:

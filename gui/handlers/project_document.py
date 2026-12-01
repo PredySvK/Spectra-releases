@@ -771,7 +771,7 @@ class ProjectDocumentHandler:
         # just moved -- so did the facets on offer, and with them every open
         # graph's mask (§1.29). Done whether or not the save went through, so
         # a failed save does not leave the panel describing the old schema.
-        self._refresh_filters_after_schema_change()
+        self.refresh_filters_after_schema_change()
         if errors:
             for message in errors:
                 self.log_panel.log_message(f"ERROR: {message}")
@@ -819,10 +819,12 @@ class ProjectDocumentHandler:
         for warning in warnings:
             self.app_context.log(f"WARNING: Channel pairing: {warning}")
 
-    def _refresh_filters_after_schema_change(self) -> None:
+    def refresh_filters_after_schema_change(self) -> None:
         """
         Rebuilds the Filter panel's facets and every open dock's mask against the
-        schema that was just saved.
+        schema that was just saved -- by the Metadata Editor here, or by the
+        schema conflict dialog's Exclude (DataPoolHandler's schema-changed
+        listener).
 
         Forced rather than left to the ordinary staleness gate: a mask closes over
         the schema and source lookup it was built with, and nothing about that is

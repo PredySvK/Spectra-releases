@@ -4,6 +4,10 @@ What changed in Spectra, written for users. Rules for writing it: [docs/agents/r
 
 ## Unreleased
 
+## 0.3.2 - 2026-12-01
+
+- `.ldsf` reader fix.
+
 ## 0.3.1 - 2026-11-30
 
 - Simcenter Testlab `.ldsf` version 10 (TecWare ConForm) data format as input is supported.

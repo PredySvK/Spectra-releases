@@ -53,8 +53,8 @@ from core.curve_recipe import build_block_with_workflow_stamp, build_curve_recip
 from core.data_block import NVHDataBlock
 from core.dsp_configs import (
     DSP_ALGORITHM_VERSIONS, VALID_AMPLITUDE_MODES, VALID_AVERAGING_TYPES, VALID_SPECTRUM_FORMATS,
-    VALID_SWEEP_DIRECTIONS, VALID_TRACKING_MODES, OrderTrackingConfig, OverallLevelConfig,
-    SpectrogramConfig, SpectrumConfig, normalize_dsp_choice,
+    VALID_SWEEP_DIRECTIONS, VALID_TRACKING_MODES, VALID_WINDOW_TYPES, OrderTrackingConfig, OverallLevelConfig,
+    SpectrogramConfig, SpectrumConfig, resolve_dsp_choice,
 )
 from core.jobs import CancelToken
 from core.tacho_cleaning import TACHO_CLEANING_PARAMS, TachoCleaning
@@ -320,6 +320,7 @@ _PARAM_CHOICES: Mapping[str, Tuple[str, ...]] = {
     "averaging_type": VALID_AVERAGING_TYPES,
     "tracking_mode": VALID_TRACKING_MODES,
     "direction": VALID_SWEEP_DIRECTIONS,
+    "window_type": VALID_WINDOW_TYPES,
 }
 
 
@@ -371,7 +372,7 @@ def resolve_block_params_refusal(block_type: str, params: Mapping[str, Any]) -> 
             return f"Parameter '{name}' must be {expected}{' or empty' if optional else ''}, not {value!r}."
         if name in _PARAM_CHOICES:
             try:
-                normalize_dsp_choice(value, _PARAM_CHOICES[name], name)
+                resolve_dsp_choice(value, _PARAM_CHOICES[name], name)
             except ValueError as exc:
                 return f"Parameter refused: {exc}"
     return ""

@@ -22,7 +22,7 @@ import numpy as np
 
 from core.benchmark import benchmark_step
 from core.block_kinds import META_FRAMES, META_SKIPPED_FRAMES
-from core.dsp_configs import VALID_AVERAGING_TYPES, normalize_dsp_choice
+from core.dsp_configs import VALID_AVERAGING_TYPES, resolve_dsp_choice
 from signal_processing.dsp.windows import generate_window
 from signal_processing.dsp.steps.frame_cutting import cut_frames, hop_size_for_overlap
 from signal_processing.dsp.steps.frame_fft import unscaled_power_batches
@@ -35,23 +35,22 @@ def compute_averaged_spectrum(
     fs: float,
     fft_size: int,
     overlap_pct: float = 50.0,
-    window_type: str = "hanning",
+    window_type: str = "hann",
     averaging_type: str = "energy",
     exponential_parameter: float = 0.5,
-    **window_kwargs,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """
     Computes a single-sided averaged spectrum in canonical bin energy (P_canon)
     in squared units; Format x Amplitude is applied at display time.
     """
-    averaging_type = normalize_dsp_choice(averaging_type, VALID_AVERAGING_TYPES, "averaging_type")
+    averaging_type = resolve_dsp_choice(averaging_type, VALID_AVERAGING_TYPES, "averaging_type")
 
     time_data = np.asarray(time_data, dtype=np.float64)
     if time_data.ndim != 1:
         raise ValueError("Input time_data must be a 1D array.")
 
     hop_size = hop_size_for_overlap(fft_size, overlap_pct)
-    win, acf, ecf_linear, enbw_factor = generate_window(window_type, fft_size, **window_kwargs)
+    win, acf, ecf_linear, enbw_factor = generate_window(window_type, fft_size)
     sum_w2 = np.sum(win ** 2)
     enbw_hz = enbw_factor * (fs / fft_size)
 

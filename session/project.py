@@ -503,12 +503,11 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         result_set_snapshot = self._apply_project_folder_copy(new_path, folder_copy)
 
         try:
-            self._capture_open_tabs()
             reanchor_roots(self._project, self._path, new_path)
             self._path = new_path
             if self._project.name == UNTITLED_NAME:
                 self._project.name = os.path.splitext(os.path.basename(new_path))[0]
-            save_project(self._project, new_path)
+            self._write()
         except Exception:
             self._path = old_path
             self._project.name = old_name
@@ -518,7 +517,6 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
             self._restore_result_sets(result_set_snapshot)
             raise
 
-        self._dirty = False
         after_write = []
         if folder_copy is not None and folder_copy.copies:
             after_write.append(self._write_cache_index)

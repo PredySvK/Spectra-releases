@@ -132,4 +132,4 @@ MASTA, processed measurement and ANSYS files carry a ready-made amplitude, and t
 
 ## Channel type
 
-The unit decides first: `g` and `m/s²` give an accelerometer, `Pa`, `mbar` and `bar` a microphone, `rpm`, `Hz` and `rad/s` a tacho. For an ambiguous unit (`V`, `mV`, none) words in the channel name decide (acc, tacho, mic…), and `V`/`mV` with no hint is a voltage channel. Anything else is a general dynamic channel. The type steers defaults such as DC removal.
+The unit decides first: `g` and `m/s²` give an accelerometer, `Pa`, `mbar` and `bar` a microphone, `rpm` (also `r/min`, `rev/min`, `U/min`), `Hz`, `1/s` and `rad/s` a tacho. For an ambiguous unit (`V`, `mV`, none) words in the channel name decide (acc, tacho, mic…), and `V`/`mV` with no hint is a voltage channel. Anything else is a general dynamic channel. The type steers defaults such as DC removal.

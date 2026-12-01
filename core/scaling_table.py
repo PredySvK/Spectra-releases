@@ -33,7 +33,7 @@ import numpy as np
 from core.dsp_configs import (
     VALID_AMPLITUDE_MODES,
     VALID_SPECTRUM_FORMATS,
-    normalize_dsp_choice,
+    resolve_dsp_choice,
 )
 
 
@@ -89,8 +89,8 @@ def scale_canonical_to_amplitude(
     Supports 1D spectra (freqs,) and 2D spectrograms (freqs, times).
     Frequency axis is assumed to be along axis 0.
     """
-    amplitude_mode = normalize_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
-    spectrum_format = normalize_dsp_choice(spectrum_format, VALID_SPECTRUM_FORMATS, "spectrum_format")
+    amplitude_mode = resolve_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
+    spectrum_format = resolve_dsp_choice(spectrum_format, VALID_SPECTRUM_FORMATS, "spectrum_format")
 
     n_freqs = p_canon.shape[0] if p_canon.ndim > 0 else 1
     nyquist_real = nyquist_is_real(fft_size, n_freqs) if fft_size is not None else True

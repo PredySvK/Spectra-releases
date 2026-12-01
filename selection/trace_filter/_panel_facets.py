@@ -224,10 +224,9 @@ class PanelRender:
     `FilterSelection` and its checkbox handlers `.add`/`.discard` them in place
     afterwards. `range_bounds` is
     field key -> the (lo, hi) the range widget should show. `offering` is the
-    `OfferedFacets` for this round; `record_offering` is False on a replay
-    (`_replay_last_populate` re-renders the last real facets against a newly
-    active selection -- recording them would tell the next real populate this
-    dock's own values are brand new). `nothing_to_filter` drives the empty-state
+    `OfferedFacets` for this round; `record_offering` is False on a provisional
+    round, whose facets are only part of what the selection was saved against
+    (§1.343). `nothing_to_filter` drives the empty-state
     status label.
     """
     facets: ResolvedFacets
@@ -241,8 +240,8 @@ class PanelRender:
     checked_empty_buckets: Set[str]
     range_bounds: Dict[str, Tuple[Any, Any]]
     # The touched ranges that survive this round: every one whose widget is
-    # not drawn is forgotten, except on a replay or an empty
-    # round. write_ranges lands it on the live FilterSelection.
+    # not drawn is forgotten, except on a provisional or an
+    # empty round. write_ranges lands it on the live FilterSelection.
     checked_ranges: Dict[str, Tuple[Any, Any]]
     offering: OfferedFacets
     record_offering: bool
@@ -265,12 +264,9 @@ def resolve_panel_render(facets: ResolvedFacets, selection: FilterSelection,
     last time it populated it for real, or None.
 
     A `provisional` round draws but decides nothing: no default, no forgetting,
-    no offering recorded. Two kinds are: a replay, whose facets may be another
-    card's, another graph's or the previous project's -- it must neither re-tick
-    a box the user just unchecked nor decide a combo's first sight, the real
-    round right after it does (§1.342); and a round drawn while a reopened tab
-    is still landing, whose facets are only part of what the restored selection
-    was saved against (§1.343).
+    no offering recorded: a round drawn while a reopened tab is still landing,
+    whose facets are only part of what the restored selection was saved
+    against (§1.343).
 
     A column the round does not draw is forgotten: its checks and
     its touched range are dropped, so re-adding it behaves like its first

@@ -31,12 +31,12 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from core.benchmark import benchmark_step
-from core.dsp_configs import VALID_AMPLITUDE_MODES, normalize_dsp_choice
+from core.dsp_configs import VALID_AMPLITUDE_MODES, resolve_dsp_choice
+from signal_processing.dsp.levels import compute_overall_level_rows
 from signal_processing.dsp.windows import generate_window
 from signal_processing.dsp.tracking import TrackingPlan
 from signal_processing.dsp.tracked_matrix import compute_tracked_power_matrix, require_plan
 from signal_processing.dsp.steps.band_integration import (
-    integrate_band_rows,
     integrate_band_rows_outside_moving_bands,
     integrate_moving_band,
     measure_main_lobe_width_bins,
@@ -117,8 +117,9 @@ def compute_tracked_order_cuts_with_overall_level(
     """
     `compute_tracked_order_cuts` plus the Overall Level of [f_start, f_stop]
     and its Residual per step, integrated from the same p_canon (ADR §1.141
-    point 1). The level is the band sum `levels.compute_tracked_overall_level`
-    makes, so a point is the standalone Overall Level of that step; the
+    point 1). The level comes from `levels.compute_overall_level_rows`, the
+    same tail `levels.compute_tracked_overall_level` ends in, so a point is
+    the standalone Overall Level of that step; the
     Residual leaves out every bin share inside at least one order's band
     (point 2), so explained² + Residual² = Overall Level².
     """
@@ -139,7 +140,7 @@ def _tracked_order_cuts(
     plan = require_plan(plan)
 
     if amplitude_mode != "rms":
-        normalize_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
+        resolve_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
 
     matrix = compute_tracked_power_matrix(
         vib_data, fs, fft_size, window_type, plan,
@@ -181,10 +182,8 @@ def _tracked_order_cuts(
     if overall_band is None:
         return rpm_axis, order_cuts, None, None
     with benchmark_step("band_integration"):
-        band_energy = integrate_band_rows(
-            p_canon_matrix, frequencies, spectrum_format="canonical",
-            f_start=overall_band[0], f_stop=overall_band[1],
-        )
+        levels = compute_overall_level_rows(
+            p_canon_matrix, frequencies, f_start=overall_band[0], f_stop=overall_band[1])
         orders = np.asarray(orders_to_extract, dtype=np.float64)[:, np.newaxis]
         residual_energy = integrate_band_rows_outside_moving_bands(
             p_canon_matrix, frequencies, f_start=overall_band[0], f_stop=overall_band[1],
@@ -192,5 +191,4 @@ def _tracked_order_cuts(
             band_widths=np.broadcast_to(order_width * rpm_axis / 60.0, (len(orders), len(rpm_axis))),
             min_band_hz=min_band_hz, nyquist_hz=nyquist_hz, df=df,
         )
-    return (rpm_axis, order_cuts, np.sqrt(np.maximum(0.0, band_energy)),
-            np.sqrt(np.maximum(0.0, residual_energy)))
+    return rpm_axis, order_cuts, levels, np.sqrt(np.maximum(0.0, residual_energy))

@@ -27,6 +27,10 @@ a = Analysis(
     [str(ROOT / "main.py")],
     pathex=[str(ROOT)],
     datas=datas,
+    # Every reader is imported by name through measurement_files._lazy, which
+    # PyInstaller's import scan cannot follow; without this the exe ships no
+    # reader and every measurement is "No module named 'io_modules.reader_*'".
+    hiddenimports=collect_submodules("io_modules"),
     excludes=["tkinter", "pytest"],
 )
 # QtGui's hook also collects optional input/image plugins which Spectra never

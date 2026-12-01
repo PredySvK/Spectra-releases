@@ -97,8 +97,9 @@ the focused dock's own traces for Local -- is
 decided by gui.handlers.filter_routing.refresh_filter_panel, via
 active_profile_scope() below.
 
-set_current_dock_id() re-renders the on-screen facets whenever the focused
-dock changes (a "local" tab's content may differ for the new dock). It changes
+set_current_dock_id() records the focused dock and rebuilds the tab bar; the
+on-screen facets are redrawn by the caller's real round right after (a "local"
+tab's content may differ for the new dock). It changes
 self._active_profile_id only through _activate_profile(), and only when the
 active card is not visible for the new dock (fall back to "Local") or the new
 dock has a remembered custom Local card to restore. A tab click, a
@@ -318,10 +319,10 @@ class FilterPanel(ProfileTabsMixin, QWidget):
     def _offering(self) -> OfferedFacets:
         return self.facet_grid.offered_facets
 
-    def populate_facets(self, facets: ResolvedFacets, *, _is_replay: bool = False) -> None:
+    def populate_facets(self, facets: ResolvedFacets) -> None:
         """Draws `facets` (see FacetGrid.populate_facets) and words the
         "nothing to filter" status for this panel's scope."""
-        render = self.facet_grid.populate_facets(facets, is_replay=_is_replay)
+        render = self.facet_grid.populate_facets(facets)
         if render.nothing_to_filter:
             scope = ("the Data Pool" if self.filters_data_pool()
                      else "the checked result set(s)")

@@ -132,4 +132,4 @@ Soubory MASTA, zpracovaného měření a ANSYS nesou hotovou amplitudu a soubor 
 
 ## Typ kanálu
 
-Rozhoduje nejdřív jednotka: `g` a `m/s²` dají akcelerometr, `Pa`, `mbar` a `bar` mikrofon, `rpm`, `Hz` a `rad/s` tachometr. U nejednoznačné jednotky (`V`, `mV`, žádná) rozhodují slova v názvu kanálu (acc, tacho, mic…) a `V`/`mV` bez nápovědy je napěťový kanál. Vše ostatní je obecný dynamický kanál. Typ řídí výchozí chování, např. odstranění DC.
+Rozhoduje nejdřív jednotka: `g` a `m/s²` dají akcelerometr, `Pa`, `mbar` a `bar` mikrofon, `rpm` (také `r/min`, `rev/min`, `U/min`), `Hz`, `1/s` a `rad/s` tachometr. U nejednoznačné jednotky (`V`, `mV`, žádná) rozhodují slova v názvu kanálu (acc, tacho, mic…) a `V`/`mV` bez nápovědy je napěťový kanál. Vše ostatní je obecný dynamický kanál. Typ řídí výchozí chování, např. odstranění DC.

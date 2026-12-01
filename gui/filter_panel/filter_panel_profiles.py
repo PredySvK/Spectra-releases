@@ -79,15 +79,15 @@ class ProfileTabsMixin:
         only through the store's own methods."""
         return self._selection_store
 
-    def _activate_profile(self, profile_id: str, emit: bool = True, replay: bool = True) -> None:
+    def _activate_profile(self, profile_id: str, emit: bool = True) -> None:
         """
         The only place the active profile id changes -- a tab click, a
         freshly added profile, the fallback once the active one is removed,
-        or a restore (`emit=False`: the project is still being opened,
-        nothing downstream should react yet, matching restore_selection()).
-        `replay=False` suppresses replaying the last facets during a dock-focus
-        change, where the newly focused dock will be
-        populated with its own actual facets immediately afterwards.
+        a dock-focus change or a restore. `emit=False` when the caller runs
+        the real round itself (a dock-focus change: dock_focus_changed
+        refreshes right after) or does not want one yet (a restore: the
+        project is still being opened, matching restore_selection()). The
+        panel never redraws the newly active card on its own.
         App-wide: unlike the S1-S4 design this replaces, there is no per-dock
         pointer to update. A dock-focus change calls this only to apply the
         §1.37 fallback / restore (see set_current_dock_id), never to track a
@@ -97,8 +97,6 @@ class ProfileTabsMixin:
             return
         self._update_data_pool_checkbox_enabled()
         self._update_profile_scope_checkbox()
-        if replay:
-            self._replay_last_populate()
         if emit:
             self.active_profile_focus_changed.emit()
 
@@ -156,10 +154,9 @@ class ProfileTabsMixin:
         still holds, the per-dock dict is only a memory for restoring a dock's
         own custom Local card on return.
 
-        Does not replay the last facets on focus change (#401): the real refresh
-        with the newly focused dock's actual facets follows immediately via
-        refresh_and_apply_for_focused_dock(). Replaying here would seed the new
-        dock with the previous dock's facets and break §1.29 defaulting.
+        Never emits active_profile_focus_changed, even when the focused dock
+        brings a different card: the caller runs the one real round for the
+        new dock and card itself.
         """
         if dock_id == self._profile_registry.current_dock_id:
             return
@@ -178,7 +175,7 @@ class ProfileTabsMixin:
         decides which; this only reacts if that names a different card."""
         target = self._profile_registry.resolve_active_for_focused_dock()
         if target is not None:
-            self._activate_profile(target, replay=False)
+            self._activate_profile(target, emit=False)
 
     def _add_profile(self, name: str, scope: str = "local", make_active: bool = False,
                      builtin: bool = False, profile_id: Optional[str] = None,
@@ -322,7 +319,7 @@ class ProfileTabsMixin:
         copy = self._profile_registry.duplicate_profile_identity(source_profile_id)
         if copy is None:
             return None
-        # Clone the source's FilterSelections, offerings and seen marks under
+        # Clone the source's FilterSelections and offerings under
         # the same dock keys before the copy is activated, so the redraw the
         # activation triggers reads a whole profile rather than half of one
         #.
@@ -408,17 +405,6 @@ class ProfileTabsMixin:
         elif action_delete is not None and chosen is action_delete:
             self.remove_profile(profile_id)
 
-    def _replay_last_populate(self) -> None:
-        """Re-renders the facet groups' checked state for the now-active profile
-        -- only for a (card, dock) already populated for real: the last facets
-        may be another card's, so on a first sight they would only draw foreign
-        values; the real round that follows draws its own (§1.342)."""
-        if self.facet_grid.last_facets is None:
-            return
-        if not self.selection_store.has_seen(self._active_profile_id, self._current_dock_id):
-            return
-        self.populate_facets(self.facet_grid.last_facets, _is_replay=True)
-
     # ---- panel-wide switches: "Show all" / "Filter Data Pool" -------------
 
     def filters_data_pool(self) -> bool:
@@ -473,9 +459,6 @@ class ProfileTabsMixin:
         saved state on top. Never emits, like the restore calls it precedes.
         """
         self._profile_registry.reset_to_builtins()
-        # The previous project's facets are not this panel's any more: a
-        # replay must never lay them onto the incoming project's cards.
-        self.facet_grid.last_facets = None
         blocked = self.cb_filter_data_pool.blockSignals(True)
         self.cb_filter_data_pool.setChecked(False)
         self.cb_filter_data_pool.blockSignals(blocked)

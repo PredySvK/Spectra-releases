@@ -53,13 +53,12 @@ SelectionKey = Tuple[str, Optional[str]]
 @dataclass(frozen=True)
 class SelectionSavePoint:
     """What one (card, dock) held at a moment -- its checks and ranges, and
-    the §1.29 bookkeeping they were measured against -- so a preview that ran
+    the §1.29 offering they were measured against -- so a preview that ran
     real render rounds can be undone (#1090). Built by
     FilterSelectionStore.save_point_for, handed back to its return_to."""
     key: SelectionKey
     selection: FilterSelection
     offered: Optional[OfferedFacets]
-    seen: bool
 
 # FilterProfileRegistry.add_profile's owner_dock_id default: "derive it from
 # the focused dock" (a fresh custom Local card), as opposed to an explicit
@@ -149,12 +148,12 @@ class FilterSelectionStore:
         # the Global->None fold below never needs a FilterProfile object.
         self._scope: Dict[str, str] = {}
         # The §1.29 staleness bookkeeping, moved here from FilterPanel (ADR
-        # §1.44): what a (card, dock) was last offered for real, and whether it
-        # has been populated for real at all. Keyed by selection_key() -- the
-        # same fold as the selections themselves -- so a scope flip carries all
-        # four maps atomically and the Global->None fold exists once.
+        # §1.44): what a (card, dock) was last offered for real -- none means
+        # it never has, which is what makes the next round its first sight.
+        # Keyed by selection_key() -- the same fold as the selections
+        # themselves -- so a scope flip carries the selection and its offering
+        # together and the Global->None fold exists once.
         self._offered: Dict[SelectionKey, OfferedFacets] = {}
-        self._seen: Set[SelectionKey] = set()
         # Reopened tabs whose channels and result sets are still landing
         #: their rounds, and every Global card's, decide nothing.
         self._landing: Set[str] = set()
@@ -206,13 +205,6 @@ class FilterSelectionStore:
         focus (§1.29)."""
         self._offered[self.selection_key(card_id, dock_id)] = offering
 
-    def mark_seen(self, card_id: str, dock_id: Optional[str]) -> None:
-        """Record that populate_facets has run for real for this (card, dock)."""
-        self._seen.add(self.selection_key(card_id, dock_id))
-
-    def has_seen(self, card_id: str, dock_id: Optional[str]) -> bool:
-        return self.selection_key(card_id, dock_id) in self._seen
-
     # ---- a reopened tab still landing ----------------------
 
     def hold_while_landing(self, dock_id: str) -> None:
@@ -234,44 +226,39 @@ class FilterSelectionStore:
             return bool(self._landing)
         return dock_id in self._landing
 
-    def resolve_render(self, card_id: str, dock_id: Optional[str], facets: ResolvedFacets,
-                       *, is_replay: bool = False) -> PanelRender:
+    def resolve_render(self, card_id: str, dock_id: Optional[str],
+                       facets: ResolvedFacets) -> PanelRender:
         """One render round for a (card, dock): decide the round
-        (resolve_panel_render, with this store's offering), mark the combo seen
-        and record the offering unless the round is provisional -- a replay,
-        whose facets may be another card's (§1.342), or a round while a
-        reopened tab is still landing (§1.343) -- and lay the round's checks
-        onto the live FilterSelection in place. The caller only draws the
-        returned PanelRender."""
+        (resolve_panel_render, with this store's offering), record the
+        offering unless the round is provisional -- a round
+        while a reopened tab is still landing (§1.343) -- and lay the round's
+        checks onto the live FilterSelection in place. The caller only draws
+        the returned PanelRender."""
         selection = self.active_selection(card_id, dock_id)
         render = resolve_panel_render(
             facets, selection,
             previously_offered=self.offered_facets(card_id, dock_id),
-            provisional=is_replay or self.is_landing(card_id, dock_id),
+            provisional=self.is_landing(card_id, dock_id),
         )
         if render.record_offering:
-            self.mark_seen(card_id, dock_id)
             self.record_offering(card_id, dock_id, render.offering)
         write_checks(selection, render)
         write_ranges(selection, render)
         return render
 
-    def _migrate_bookkeeping(self, old_key: SelectionKey, new_key: SelectionKey) -> None:
-        """Carry the offering and seen mark for `old_key` over to `new_key` --
+    def _migrate_offering(self, old_key: SelectionKey, new_key: SelectionKey) -> None:
+        """Carry the offering for `old_key` over to `new_key` --
         the offering belongs with the checked state it was measured against, or
         a scope flip would keep a mask's picks while forgetting what was on
         offer (§1.29)."""
         if old_key in self._offered:
             self._offered[new_key] = self._offered.pop(old_key)
-        if old_key in self._seen:
-            self._seen.discard(old_key)
-            self._seen.add(new_key)
 
     # ---- mutation -----------------------------------------------------
 
     def migrate_scope(self, card_id: str, new_scope: str, dock_id: Optional[str]) -> None:
         """Flip a card's scope, carrying its current checked state -- and its
-        offering / seen mark -- over to the other store rather than starting it
+        offering -- over to the other store rather than starting it
         empty. Keyed by `dock_id` -- the dock in focus when the flip happened is
         the one whose Local state becomes (or came from) the one shared Global
         value."""
@@ -284,7 +271,7 @@ class FilterSelectionStore:
             self._local[(card_id, dock_id)] = self._global.pop(card_id, FilterSelection())
             old_key, new_key = (card_id, None), (card_id, dock_id)
         self._scope[card_id] = new_scope
-        self._migrate_bookkeeping(old_key, new_key)
+        self._migrate_offering(old_key, new_key)
 
     def copy_selections(self, src_id: str, dst_id: str) -> None:
         """Clone every FilterSelection `src_id` holds onto `dst_id`, under the
@@ -305,28 +292,23 @@ class FilterSelectionStore:
                     identity_values=dict(offering.identity_values),
                     metadata_values=dict(offering.metadata_values),
                 )
-        self._seen |= {
-            (dst_id, dock_id) for (card_id, dock_id) in self._seen if card_id == src_id
-        }
 
     def forget_profile(self, card_id: str) -> None:
         """Drop every trace of a card -- its shared Global selection, every
-        per-dock Local one, its scope entry, and its offering / seen marks."""
+        per-dock Local one, its scope entry, and its offerings."""
         self._global.pop(card_id, None)
         for key in [k for k in self._local if k[0] == card_id]:
             del self._local[key]
         self._scope.pop(card_id, None)
         self._offered = {k: v for k, v in self._offered.items() if k[0] != card_id}
-        self._seen = {k for k in self._seen if k[0] != card_id}
 
     def clear_selections(self) -> None:
-        """Drop every checked state and offering/seen mark but keep each
+        """Drop every checked state and offering but keep each
         card's scope -- the cards themselves outlive a project swap
         (FilterProfileRegistry.reset_to_builtins), their picks do not."""
         self._global.clear()
         self._local.clear()
         self._offered.clear()
-        self._seen.clear()
         self._landing.clear()
 
     # ---- serialization: a project's saved state round-trip ----
@@ -349,7 +331,7 @@ class FilterSelectionStore:
         for card_id, data in raw.items():
             if card_id in self._scope:
                 self._global[card_id] = deserialize_selection(data)
-                self._forget_bookkeeping((card_id, None))
+                self._forget_offering((card_id, None))
 
     def export_local_selections_for_dock(self, dock_id: Optional[str]) -> Dict[str, dict]:
         """`dock_id`'s own selection across every Local card it has been checked
@@ -365,15 +347,14 @@ class FilterSelectionStore:
         for card_id, data in raw.items():
             if card_id in self._scope:
                 self._local[(card_id, dock_id)] = deserialize_selection(data)
-                self._forget_bookkeeping((card_id, dock_id))
+                self._forget_offering((card_id, dock_id))
 
-    def _forget_bookkeeping(self, key: SelectionKey) -> None:
-        """An imported selection replaces the checked state the offering and
-        the seen mark were measured against, so both go with it: the next real
+    def _forget_offering(self, key: SelectionKey) -> None:
+        """An imported selection replaces the checked state the offering was
+        measured against, so the offering goes with it: the next real
         round reads the import as a restored pick (§1.29), not as a pick that
         every value it lacks was deliberately unchecked from (§1.343)."""
         self._offered.pop(key, None)
-        self._seen.discard(key)
 
     def snapshot_for(self, card_id: str, dock_id: Optional[str]) -> dict:
         """JSON-safe dict of the selection a (card, dock) resolves to -- the
@@ -392,7 +373,6 @@ class FilterSelectionStore:
             key=key,
             selection=copy.deepcopy(self.active_selection(card_id, dock_id)),
             offered=self._offered.get(key),
-            seen=key in self._seen,
         )
 
     def return_to(self, point: SelectionSavePoint) -> None:
@@ -407,10 +387,6 @@ class FilterSelectionStore:
             self._offered.pop(point.key, None)
         else:
             self._offered[point.key] = point.offered
-        if point.seen:
-            self._seen.add(point.key)
-        else:
-            self._seen.discard(point.key)
 
 
 class FilterProfileRegistry:
@@ -429,7 +405,7 @@ class FilterProfileRegistry:
 
     Stays Qt-free by design: every method here only touches this data. The
     Qt side -- rebuilding the tab bar, updating checkboxes, emitting
-    signals, replaying the last populate_facets() -- is FilterPanel's job.
+    signals -- is FilterPanel's job.
     Several methods therefore split what used to be one panel method in two:
     this class computes what changed (and whether it changed), and the panel
     decides what to draw because of it.
@@ -517,8 +493,7 @@ class FilterProfileRegistry:
         """Points the active pointer at `profile_id`; no-op (returns False)
         if it names no known profile. Pure pointer update -- FilterPanel's
         _activate_profile wraps this with the Qt-side effects (checkbox
-        state, replaying the last populate, the active_profile_focus_changed
-        signal)."""
+        state, the active_profile_focus_changed signal)."""
         if self.profile_by_id(profile_id) is None:
             return False
         self._active_profile_id = profile_id
@@ -582,10 +557,9 @@ class FilterProfileRegistry:
             return False
         if new_scope == "local" and self._current_dock_id is None:
             return False
-        # migrate_scope carries the checked state, the offering and the seen
-        # mark together -- the flipped card must not keep a
-        # mask's checked values while forgetting which of them were ever on
-        # offer (§1.29).
+        # migrate_scope carries the checked state and the offering together
+        # -- the flipped card must not keep a mask's checked
+        # values while forgetting which of them were ever on offer (§1.29).
         self._store.migrate_scope(profile_id, new_scope, self._current_dock_id)
         profile.scope = new_scope
         # "Make Global" -> visible everywhere; "Make Local" re-homes the card

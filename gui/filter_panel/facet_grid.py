@@ -149,9 +149,8 @@ class FacetGrid(QWidget):
         # FilterSelectionStore now, keyed by the same Global->None
         # fold as the selections themselves.
 
-        # The last populate_facets() ResolvedFacets, replayed by FilterPanel when
-        # the active profile changes so the on-screen checkboxes reflect the
-        # newly active profile's own remembered picks instead of the old one's.
+        # The last populate_facets() ResolvedFacets -- _refresh_dead_state
+        # re-greys the drawn controls against it after every edit.
         self.last_facets: Optional[ResolvedFacets] = None
 
         # Coalescing for a gesture that flips many values at once (a
@@ -222,7 +221,7 @@ class FacetGrid(QWidget):
 
     # ---- populating -----------------------------------------------------
 
-    def populate_facets(self, facets: ResolvedFacets, *, is_replay: bool = False) -> PanelRender:
+    def populate_facets(self, facets: ResolvedFacets) -> PanelRender:
         """
         `facets` is the single `selection.trace_filter.ResolvedFacets`
         that `gui.handlers.filter_routing.refresh_filter_panel` resolves from
@@ -264,11 +263,8 @@ class FacetGrid(QWidget):
         caller that has no card and most of the
         tests rely on.
 
-        `is_replay` is set only by FilterPanel._replay_last_populate() (a tab
-        switch, not a real change of scope); FilterSelectionStore.resolve_render
-        makes such a round provisional -- it draws but decides nothing (ADR
-        §1.42, §1.342) -- as it does any round while a reopened tab is still
-        landing (§1.343).
+        While a reopened tab is still landing, FilterSelectionStore.resolve_render
+        makes the round provisional -- it draws but decides nothing (§1.343).
 
         Returns that round's PanelRender, so the owner can word its own
         "nothing to filter" status (FilterPanel names its scope there).
@@ -276,18 +272,15 @@ class FacetGrid(QWidget):
         schema = facets.schema
         card = facets.card
 
-        # Replayed by FilterPanel._replay_last_populate() when the active
-        # profile changes, so switching tabs re-renders checkboxes against the
-        # new profile's picks without the caller having to re-fetch the facets.
         self.last_facets = facets
 
         # Every decision this round -- which boxes in what order, which offered
         # values to tick, the preserved range bounds -- and its bookkeeping
-        # against the store (seen mark, offering, the checks landing on the
+        # against the store (the offering, the checks landing on the
         # live FilterSelection) is one store call. The grid
         # only renders what comes back.
         render = self._selection_store.resolve_render(
-            *self._selection_key(), facets, is_replay=is_replay)
+            *self._selection_key(), facets)
 
         # Hiding a widget and deleteLater() never fire `toggled`, so the old
         # controls cannot write into the checks resolve_render just laid.

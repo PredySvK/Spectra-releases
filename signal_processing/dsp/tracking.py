@@ -26,7 +26,7 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy.ndimage import median_filter, uniform_filter1d
 
-from core.dsp_configs import VALID_SWEEP_DIRECTIONS, VALID_TRACKING_MODES, TrackingSweep
+from core.dsp_configs import VALID_SWEEP_DIRECTIONS, VALID_TRACKING_MODES, TrackingSweep, resolve_dsp_choice
 from core.tacho_cleaning import DEFAULT_TACHO_CLEANING, TachoCleaning
 
 # The Hampel filter's neighbourhood: the sample and five on each side. A median
@@ -440,9 +440,9 @@ def build_tracking_plan(
     §1.306): it keeps a plan apart from another cleaning's, the plan does not
     clean again.
     """
-    _require_choice(sweep.mode, VALID_TRACKING_MODES, "tracking_mode")
+    resolve_dsp_choice(sweep.mode, VALID_TRACKING_MODES, "tracking_mode")
     if sweep.mode == "rpm":
-        _require_choice(sweep.direction, VALID_SWEEP_DIRECTIONS, "direction")
+        resolve_dsp_choice(sweep.direction, VALID_SWEEP_DIRECTIONS, "direction")
     step, direction = sweep.step, sweep.direction
     rpm_min, rpm_max = sweep.rpm_min, sweep.rpm_max
     time_start, time_end = sweep.time_start, sweep.time_end
@@ -521,7 +521,7 @@ def build_tracking_plan(
     elif mode == "time":
         indices, values = _compute_time_triggers(time_vector, start_limit, stop_limit, step)
     else:
-        assert direction is not None  # rpm mode: checked by _require_choice above
+        assert direction is not None  # rpm mode: checked by resolve_dsp_choice above
         indices, values = _compute_rpm_triggers(
             cleaned_rpm[first:last], start_limit, stop_limit, step, direction)
 
@@ -539,13 +539,6 @@ def build_tracking_plan(
         trigger_indices=trigger_indices, axis_values=axis_values, start_time=start_time,
         sweep=sweep,
     )
-
-
-def _require_choice(value: Optional[str], valid: tuple, field_name: str) -> None:
-    # resolve_tracking_sweep spells the mode and direction but leaves an
-    # unknown one for the computation to refuse.
-    if value not in valid:
-        raise ValueError(f"Unknown {field_name} {value!r}; expected one of {valid}.")
 
 
 def _format_bound(value: Optional[float]) -> str:

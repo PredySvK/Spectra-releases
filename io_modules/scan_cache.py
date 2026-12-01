@@ -8,7 +8,6 @@ extensions count, how a path is keyed, what a file's cheap identity is.
 
 import json
 import os
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
@@ -22,6 +21,7 @@ from io_modules.measurement_files import (
     open_measurement_reader,
     scan_cache_basename,
 )
+from io_modules.atomic_write import write_json_atomic
 from io_modules.import_template import resolve_template_cache_key
 from io_modules.metadata_parser import AccMetadataParser, build_normalized_lookup, normalize_file_key
 from io_modules.metadata_schema import generate_baseline_schema_master, resolve_excel_metadata_for_files
@@ -460,18 +460,9 @@ def _write_workspace_cache(cache_path: str, indexed_runs: List[MeasurementRunInd
             "_workspace_runs_data": runs_data
         }
 
-        # Write-then-replace so a crash mid-write leaves the previous
-        # cache intact instead of a truncated/corrupt JSON file.
-        cache_dir = os.path.dirname(cache_path) or "."
-        fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".cache_tmp_")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(composite_package, f, indent=4)
-            os.replace(tmp_path, cache_path)
-        except Exception:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            raise
+        # Atomic so a crash mid-write leaves the previous cache intact
+        # instead of a truncated/corrupt JSON file.
+        write_json_atomic(cache_path, composite_package, indent=4)
         return True
     except Exception:
         return False

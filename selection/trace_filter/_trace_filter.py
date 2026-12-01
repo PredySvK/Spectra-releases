@@ -653,10 +653,10 @@ def resolve_default_checks(offered: OfferedFacets, previously_offered: Optional[
     still have to reach into this decision (card configuration, ordering/widgets,
     default sets) can test it without a QApplication.
 
-    ``allow_default`` off entirely for a replay that has already populated this
-    combo for real -- otherwise a tab switch would re-tick a box the user just
-    unchecked. When it is on, every family runs the same two-shape heuristic,
-    spelled once in ``_default_step`` (§1.29). Keyed Identity runs it per column.
+    ``allow_default`` off entirely for a provisional round (§1.343): its
+    facets are only part of what the selection was saved against. When it is
+    on, every family runs the same two-shape heuristic, spelled once in
+    ``_default_step`` (§1.29). Keyed Identity runs it per column.
     """
     checks = DefaultedChecks(
         checked_channel_identities=set(remembered.checked_channel_identities),

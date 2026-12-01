@@ -18,7 +18,7 @@ from io_modules.measurement_files import is_simulated_result_file
 from io_modules.project_store import PAIRING_FILE_NAME
 from io_modules.channel_pairing import resolve_channel_pairing_path, write_project_channel_pairing
 from selection.channel_identity import split_channel_base_and_direction
-from selection.field_offer import is_active_field
+from selection.field_offer import is_active_field, resolve_field_label
 from gui.appearance import APP_TOKENS
 
 
@@ -232,7 +232,7 @@ class MetadataEditorDialog(QDialog):
         key_item.setForeground(palette.color(QPalette.ColorRole.WindowText))
         self.table.setItem(row_idx, 1, key_item)
 
-        label_item = QTableWidgetItem(config.get("custom_label", original_key))
+        label_item = QTableWidgetItem(resolve_field_label(original_key, {original_key: config}))
         self.table.setItem(row_idx, 2, label_item)
 
         # Securely lock the layer token explicitly inside user data role cell to guarantee mapping consistency on save

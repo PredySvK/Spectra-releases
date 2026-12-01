@@ -45,7 +45,7 @@ from core.dsp_configs import (
     VALID_AMPLITUDE_MODES,
     VALID_SPECTRUM_FORMATS,
     allows_format,
-    normalize_dsp_choice,
+    resolve_dsp_choice,
 )
 from core.scaling_table import can_show_pre_scaled, scale_canonical_to_amplitude, scale_pre_scaled_to_amplitude
 from core.unit_label import build_unit_label
@@ -269,7 +269,7 @@ class NVHDataBlock:
         if self.processing is None:
             return False
         # The stored Format decides; the Unit label is never read back for it (#892).
-        return (self.processing.spectrum_format or "").lower().strip() == "canonical"
+        return self.processing.spectrum_format == "canonical"
 
     @property
     def is_pre_scaled_psd(self) -> bool:
@@ -318,8 +318,8 @@ class NVHDataBlock:
         processing = self.processing
         own_format = (processing.spectrum_format if processing else "") or "linear"
         own_amplitude = (processing.amplitude_mode if processing else "") or "rms"
-        return (normalize_dsp_choice(own_format, VALID_SPECTRUM_FORMATS, "spectrum_format"),
-                normalize_dsp_choice(own_amplitude, VALID_AMPLITUDE_MODES, "amplitude_mode"))
+        return (resolve_dsp_choice(own_format, VALID_SPECTRUM_FORMATS, "spectrum_format"),
+                resolve_dsp_choice(own_amplitude, VALID_AMPLITUDE_MODES, "amplitude_mode"))
 
     def _pre_scaled_view(self, spectrum_format: str, amplitude_mode: str) -> Tuple[np.ndarray, str]:
         display_unit = build_unit_label(self.value_unit, spectrum_format, amplitude_mode)
@@ -351,8 +351,8 @@ class NVHDataBlock:
         For other blocks, returns (values, value_unit).
         """
         if self.kind in (KIND_SPECTRUM, KIND_SPECTROGRAM):
-            amplitude_mode = normalize_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
-            spectrum_format = normalize_dsp_choice(spectrum_format, VALID_SPECTRUM_FORMATS, "spectrum_format")
+            amplitude_mode = resolve_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
+            spectrum_format = resolve_dsp_choice(spectrum_format, VALID_SPECTRUM_FORMATS, "spectrum_format")
             if not self.is_canonical:
                 return self._pre_scaled_view(spectrum_format, amplitude_mode)
 
@@ -383,7 +383,7 @@ class NVHDataBlock:
             return scaled, display_unit
 
         if spec_for(self.kind).scales_with_rms_peak:
-            amplitude_mode = normalize_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
+            amplitude_mode = resolve_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
             if amplitude_mode == "peak":
                 scaled = self.values * np.sqrt(2.0)
             else:

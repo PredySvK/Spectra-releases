@@ -39,7 +39,7 @@ from core.curve_recipe import (
 from core.data_block import NVHDataBlock, Provenance, SpectralProcessing
 from core.dsp_configs import (
     SpectrumConfig, SpectrogramConfig, OrderTrackingConfig, OverallLevelConfig,
-    VALID_TRACKING_MODES, normalize_dsp_choice, resolve_tracking_sweep, resolve_tracking_sweep_fields,
+    VALID_TRACKING_MODES, resolve_dsp_choice, resolve_tracking_sweep, resolve_tracking_sweep_fields,
 )
 from core.tacho_cleaning import TachoCleaning
 from core.unit_label import build_unit_label
@@ -821,7 +821,7 @@ def compute_spectrogram(vib_block: NVHDataBlock, tacho_block: Optional[NVHDataBl
    , and a multi-channel spectrogram batch builds its plan
     once per file instead of once per channel.
     """
-    tracking_mode = normalize_dsp_choice(
+    tracking_mode = resolve_dsp_choice(
         config.tracking_mode, VALID_TRACKING_MODES, "tracking_mode")
     against_time = tracking_mode == "time"
 
@@ -901,7 +901,7 @@ def compute_overall_level(vib_block: NVHDataBlock, tacho_block: Optional[NVHData
     order cut and an Overall Level with equal sweep settings over one file place
     their triggers once.
     """
-    tracking_mode = normalize_dsp_choice(
+    tracking_mode = resolve_dsp_choice(
         config.tracking_mode, VALID_TRACKING_MODES, "tracking_mode")
     against_time = tracking_mode == "time"
 

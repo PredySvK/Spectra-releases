@@ -25,6 +25,7 @@ from core.axis_projections import X_AXIS_NATIVE, resolve_x_axis_display
 from core.data_block import KIND_SPECTRUM
 from core.evaluation import CurveBand, CurveOrder, CurveResidual, EvaluationTable, OrderOrBand, SingleValue
 from core.filter_card_config import BUILTIN_COLUMN_KEYS
+from core.unit_label import build_unit_label
 from core.units import UnitPreferences
 from selection.field_offer import is_active_field, resolve_field_label
 from view_models.display_prefix import resolve_number_format
@@ -141,10 +142,8 @@ def _screen_headers(
         value_header = f"Value ({amp_label})"
     else:
         acc_unit = getattr(prefs, "acceleration", "g") if prefs else "g"
-        if spec_format == "power":
-            value_header = f"Value (({acc_unit})^2)"
-        elif spec_format == "psd":
-            value_header = f"Value (({acc_unit})^2/Hz)"
+        if spec_format in ("power", "psd"):
+            value_header = f"Value ({build_unit_label(acc_unit, spec_format, amp_mode)})"
         else:
             shown_acc = resolve_number_format(acc_unit, prefs).shown_unit
             value_header = f"Value ({shown_acc} {amp_label})"

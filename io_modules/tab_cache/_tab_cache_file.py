@@ -22,6 +22,7 @@ from typing import Any, Iterable, Iterator, List, Mapping, Optional, Sequence, T
 import h5py
 
 from core.data_block import NVHDataBlock
+from io_modules.atomic_write import write_file_atomic
 from io_modules.result_cache import (
     block_from_stored, read_channel_blocks, sanitize_for_filename, write_channel_group,
 )
@@ -82,16 +83,14 @@ def write_tab_cache_file(path: str, blocks: Sequence[NVHDataBlock],
                          recipe: Optional[Mapping[str, Any]] = None) -> str:
     """
     Writes one channel's blocks and their recipe to `path`, whole or not at
-    all: the content goes to a sibling temporary file that replaces `path`
-    only once it is complete, so a reader -- or a crash mid-write -- never
-    sees half a file. Runs on a worker thread.
+    all (atomic_write.write_file_atomic), so a reader -- or a crash
+    mid-write -- never sees half a file. Runs on a worker thread.
     """
     if not blocks:
         raise ValueError("a Tab cache file needs at least one block")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
     channel_name = blocks[0].source.channel_name or blocks[0].name
-    try:
+
+    def build(temp_path: str) -> None:
         with h5py.File(temp_path, "w") as handle:
             handle.attrs[_ATTR_FORMAT] = TAB_CACHE_FORMAT
             handle.attrs[_ATTR_FORMAT_VERSION] = TAB_CACHE_FORMAT_VERSION
@@ -104,12 +103,8 @@ def write_tab_cache_file(path: str, blocks: Sequence[NVHDataBlock],
                 group.attrs[_ATTR_KIND] = block.kind
                 write_channel_group(group, channel_name, [block])
             handle.flush()
-        os.replace(temp_path, path)
-    except BaseException:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        raise
-    return path
+
+    return write_file_atomic(path, build)
 
 
 def read_tab_cache_file(path: Optional[str]) -> TabCacheContent:

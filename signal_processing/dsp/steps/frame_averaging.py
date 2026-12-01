@@ -22,7 +22,7 @@ from typing import Iterator
 
 import numpy as np
 
-from core.dsp_configs import VALID_AVERAGING_TYPES, normalize_dsp_choice
+from core.dsp_configs import VALID_AVERAGING_TYPES, resolve_dsp_choice
 
 
 @dataclass
@@ -57,7 +57,7 @@ def skip_invalid_frames(power_batches: Iterator[np.ndarray], count: FrameCount) 
 def average_batches(power_batches: Iterator[np.ndarray], averaging_type: str,
                      exponential_parameter: float = 0.5) -> np.ndarray:
     """The averaged Unscaled power spectrum, combined according to `averaging_type`."""
-    averaging_type = normalize_dsp_choice(averaging_type, VALID_AVERAGING_TYPES, "averaging_type")
+    averaging_type = resolve_dsp_choice(averaging_type, VALID_AVERAGING_TYPES, "averaging_type")
     if averaging_type == "linear":
         return _linear(power_batches)
     if averaging_type == "minimum":

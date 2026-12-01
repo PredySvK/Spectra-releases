@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.dialogs.dialog_state import remember_dialog_geometry
+from orchestration.data_pool import save_metadata_schema
 from session.data_pool import unacknowledged
 from view_models.data_pool import describe_schema_conflict
 from gui.appearance import APP_TOKENS
@@ -40,7 +41,9 @@ from gui.appearance import APP_TOKENS
 
 def show_schema_conflicts(app_context, parent, conflicts) -> bool:
     """
-    Reports new field collisions, if there are any. Returns whether it showed.
+    Reports new field collisions, if there are any. Returns whether the user
+    excluded a field, i.e. whether the schema changed and what the Filter
+    panel offers has to be rebuilt by the caller.
 
     Deliberately not modal-blocking the ingest: by the time this runs the data
     is already in the pool and usable. This is a notice with a decision
@@ -53,7 +56,7 @@ def show_schema_conflicts(app_context, parent, conflicts) -> bool:
 
     dialog = SchemaConflictDialog(app_context, pending, parent)
     dialog.exec()
-    return True
+    return dialog.schema_changed
 
 
 class SchemaConflictDialog(QDialog):
@@ -62,6 +65,7 @@ class SchemaConflictDialog(QDialog):
         self.app_context = app_context
         self.conflicts = conflicts
         self._checkboxes = {}
+        self.schema_changed = False
 
         self.setWindowTitle("Metadata fields differ between folders")
         self.setMinimumWidth(560)
@@ -121,11 +125,16 @@ class SchemaConflictDialog(QDialog):
             schema[conflict.key] = definition
             excluded += 1
 
-        # Excluding a column changes the schema, a Work change of its own; having
-        # seen the conflict is only a View change.
+        seen = [conflict.key for conflict in self.conflicts]
         if excluded:
-            self.app_context.pool.update_project_schema(schema)
-
-        session.acknowledge_schema_conflicts(conflict.key for conflict in self.conflicts)
+            # Excluding a column changes the schema, a Work change of its own,
+            # stored the one way the Metadata Editor stores it (DP-d25e2); having
+            # seen the conflict is only a View change, saved along.
+            for message in save_metadata_schema(
+                    self.app_context.pool, schema, acknowledged_conflicts=seen):
+                self.app_context.log(f"ERROR: {message}")
+            self.schema_changed = True
+        else:
+            session.acknowledge_schema_conflicts(seen)
 
         self.accept()

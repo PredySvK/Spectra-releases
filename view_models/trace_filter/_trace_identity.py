@@ -71,7 +71,7 @@ def identity_for_trace(trace: Trace, sources_by_path: Dict[str, SourceEntry],
     result_kind = block_kind if block_kind is not None else (
         KIND_BY_X_QUANTITY.get(trace.x_quantity) if trace.x_quantity else None
     )
-    parameter_sig = None if _is_imported(block) else trace_parameter_signature(result_kind, trace.compute_spec)
+    parameter_sig = _parameter_signature_of(block, result_kind, trace.compute_spec)
 
     direction = channel_identity[1] or None
     channel_index = _channel_index_from((trace.meta_ref or {}).get("channel_index"))
@@ -108,8 +108,7 @@ def identity_for_stored_curve(curve: Mapping[str, Any], source: Optional[SourceE
     compute_spec = build_compute_spec(block) if block is not None else curve.get("compute_spec")
     return TraceIdentity(channel_identity=split_channel_base_and_direction(curve.get("channel_name", "")),
                          order=_order_from(compute_spec), source=source, result_kind=result_kind,
-                         parameter_signature=None if _is_imported(block)
-                         else trace_parameter_signature(result_kind, compute_spec),
+                         parameter_signature=_parameter_signature_of(block, result_kind, compute_spec),
                          compute_spec=compute_spec,
                          channel_index=_channel_index_from(curve.get("channel_index")),
                          curve_recipe=resolve_curve_recipe(block))
@@ -168,6 +167,15 @@ def _is_imported(block: Any) -> bool:
     (#813)."""
     provenance = getattr(block, "provenance", None)
     return provenance is not None and provenance.step == STEP_READ
+
+
+def _parameter_signature_of(block: Any, result_kind: Optional[str],
+                            compute_spec: Optional[Dict[str, Any]]) -> Optional[Signature]:
+    """The Parameter Set signature of a curve computed from `block`: none for
+    an Imported result, which no Parameter Set holds (#813). The one rule a
+    drawn Trace and a curve read off a result set share, so the two can be
+    the same curve (identities_match)."""
+    return None if _is_imported(block) else trace_parameter_signature(result_kind, compute_spec)
 
 
 def _channel_index_from(raw: Any) -> Optional[int]:

@@ -86,8 +86,21 @@ def compute_tracked_overall_level(
     )
 
     with benchmark_step("band_integration"):
-        band_energy = integrate_band_rows(
-            matrix.p_canon, matrix.frequencies, spectrum_format="canonical",
-            f_start=f_start, f_stop=f_stop,
-        )
-    return plan.axis_values, np.sqrt(np.maximum(0.0, band_energy))
+        levels = compute_overall_level_rows(
+            matrix.p_canon, matrix.frequencies, f_start=f_start, f_stop=f_stop)
+    return plan.axis_values, levels
+
+
+def compute_overall_level_rows(p_canon_matrix: np.ndarray, frequencies: np.ndarray, *,
+                               f_start: float, f_stop: float) -> np.ndarray:
+    """
+    One Linear RMS level per row of an already-built canonical energy matrix
+    over [f_start, f_stop] -- the one tail of the standalone Overall Level and
+    the Overall Level an order cut makes from its own p_canon (ADR §1.141
+    point 5), so the two curves cannot drift apart.
+    """
+    band_energy = integrate_band_rows(
+        p_canon_matrix, frequencies, spectrum_format="canonical",
+        f_start=f_start, f_stop=f_stop,
+    )
+    return np.sqrt(np.maximum(0.0, band_energy))

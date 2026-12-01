@@ -59,6 +59,12 @@ VALID_AVERAGING_TYPES = ("energy", "linear", "energy_exponential", "minimum", "m
 # power and shows every format.
 AVERAGING_FORMATS = MappingProxyType({"linear": ("linear",)})
 
+# The FFT windows, one name each -- the ones the ribbon offers. No alias: one
+# window is one name and so one result identity. Tukey and Exponential are not
+# offered: nothing could set their parameter, and Exponential at its default
+# was the rectangular window under another name.
+VALID_WINDOW_TYPES = ("hann", "hamming", "blackman", "flattop", "boxcar")
+
 VALID_TRACKING_MODES = ("rpm", "time")
 VALID_SWEEP_DIRECTIONS = ("up", "down")
 
@@ -71,19 +77,19 @@ def allows_format(averaging_type: Optional[str], spectrum_format: str) -> bool:
     return formats is None or spectrum_format in formats
 
 
-def normalize_dsp_choice(value: str, valid: tuple, field_name: str) -> str:
-    """Lower-case and strip a string-valued DSP mode, rejecting an unknown one.
+def resolve_dsp_choice(value: Any, valid: tuple, field_name: str) -> str:
+    """`value` when it is one of `valid` exactly, else a ValueError naming them.
 
     A silent fallback to a default writes a result set whose params_hash names
     one mode while the numbers are another's, with nothing in the plot, the unit
-    label or the log to reveal it.
+    label or the log to reveal it. No case or space is forgiven either: "RMS"
+    and "rms" would be one setting under two identities (#1111).
     """
-    cleaned = str(value).strip().lower()
-    if cleaned not in valid:
+    if value not in valid:
         raise ValueError(
             f"Unknown {field_name} {value!r}; expected one of {valid}."
         )
-    return cleaned
+    return value
 
 
 @dataclass
@@ -189,12 +195,6 @@ class OverallLevelConfig(TimeRangeFields, TrackingSweepFields, TrackingModeField
 _TRACKING_RANGE_FIELDS = {"rpm": ("rpm_min", "rpm_max"), "time": ("time_start", "time_end")}
 
 
-def _resolve_tracking_mode(value: Any) -> str:
-    # Spelled as normalize_dsp_choice spells it, without its refusal: an
-    # unknown mode is the computation's to report, not the identity's.
-    return str(value).strip().lower()
-
-
 @dataclass(frozen=True)
 class TrackingSweep:
     """
@@ -236,11 +236,11 @@ def resolve_tracking_sweep(config: Any) -> TrackingSweep:
         "time_start": getattr(config, "time_start", None),
         "time_end": getattr(config, "time_end", None),
     })
-    mode = _resolve_tracking_mode(params["tracking_mode"])
+    mode = params["tracking_mode"]
     return TrackingSweep(
         mode=mode,
         step=config.step,
-        direction=None if params["direction"] is None else _resolve_tracking_mode(params["direction"]),
+        direction=params["direction"],
         rpm_min=params["rpm_min"], rpm_max=params["rpm_max"],
         time_start=params["time_start"], time_end=params["time_end"],
         tacho_cleaning=resolve_tacho_cleaning({
@@ -264,7 +264,7 @@ def resolve_active_tracking_params(params: Mapping[str, Any]) -> Dict[str, Any]:
     are not the default (`resolve_tacho_cleaning_params`), so a default keeps
     the identity every older result was saved with.
     """
-    mode = _resolve_tracking_mode(params.get("tracking_mode", "rpm"))
+    mode = params.get("tracking_mode", "rpm")
     out = resolve_tacho_cleaning_params(params)
     for other_mode, names in _TRACKING_RANGE_FIELDS.items():
         if other_mode != mode:

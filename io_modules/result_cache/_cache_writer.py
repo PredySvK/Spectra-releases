@@ -13,11 +13,11 @@ and rewriting the lot to change one file. A shard per measurement means each
 background step writes its own file the moment it has one, nothing is held, and
 a cancelled batch simply never gets its manifest.
 
-Each shard is still written whole, at a temp path, and swapped in with
-os.replace: HDF5 has no transactions, so a file built in place is a file a
-crash can corrupt. `write_result_shard` is called from worker threads (one file
-each, so no locking is needed); creating and committing the set around them is
-ProjectSession's job, on the GUI thread.
+Each shard is still written whole, at a temp path, and swapped in
+(atomic_write.write_file_atomic): HDF5 has no transactions, so a file built in
+place is a file a crash can corrupt. `write_result_shard` is called from
+worker threads (one file each, so no locking is needed); creating and
+committing the set around them is ProjectSession's job, on the GUI thread.
 """
 import os
 from dataclasses import dataclass, field
@@ -26,7 +26,7 @@ from typing import AbstractSet, Any, Dict, List, Optional
 import h5py
 
 from core.data_block import NVHDataBlock
-from io_modules.atomic_write import write_json_atomic
+from io_modules.atomic_write import write_file_atomic, write_json_atomic
 from io_modules.result_cache import _block_io as block_io
 from io_modules.result_cache import _cache_layout as layout
 
@@ -102,11 +102,9 @@ def write_result_shard(draft: ResultSetDraft, source: SourceResult) -> Dict[str,
     the arrays that were just written -- which is the second reason the write
     happens out here and not in the callback.
     """
-    os.makedirs(draft.folder, exist_ok=True)
     path = os.path.join(draft.folder, layout.shard_name(source.source_id))
-    temp_path = path + ".tmp"
 
-    try:
+    def build(temp_path: str) -> None:
         with h5py.File(temp_path, "w") as handle:
             handle.attrs[layout.ATTR_FORMAT_VERSION] = layout.FORMAT_VERSION
             handle.attrs[layout.ATTR_KIND] = draft.kind
@@ -132,13 +130,8 @@ def write_result_shard(draft: ResultSetDraft, source: SourceResult) -> Dict[str,
                 )
 
             handle.flush()
-    except Exception:
-        # Never leave a half-written .tmp behind for a future write to trip over.
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        raise
 
-    os.replace(temp_path, path)
+    write_file_atomic(path, build)
     return manifest_entry_for(source)
 
 

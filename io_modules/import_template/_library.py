@@ -9,13 +9,13 @@ a small file, so it runs on the GUI thread (§1.137). A reader never looks here
 
 import json
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 from core.asset_paths import user_data_dir
 from core.import_template import ImportTemplate
+from io_modules.atomic_write import write_json_atomic
 
 _log = logging.getLogger(__name__)
 
@@ -36,10 +36,7 @@ def resolve_library_file(name: str, folder: Optional[Path] = None) -> Path:
 def write_template_file(template: ImportTemplate, path: Path) -> Path:
     """Writes the template to this file (export, library save); returns the file."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(template.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, path)
+    write_json_atomic(str(path), template.to_dict())
     return path
 
 
