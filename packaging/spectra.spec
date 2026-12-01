@@ -8,6 +8,8 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_submodules
+
 ROOT = Path(SPECPATH).parent
 # The 2048px master art and bytecode caches are not runtime resources.
 SKIPPED_DIRS = {"original", "__pycache__"}
