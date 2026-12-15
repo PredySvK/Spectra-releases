@@ -21,6 +21,7 @@ from ._workflow_canvas import build_pinned_workflow
 
 @dataclass(frozen=True)
 class BlockMove:
+    """The user dragged a block to `position`."""
     block_id: str
     position: tuple[float, float]
 
@@ -61,6 +62,7 @@ class BlockSettingsApply:
 
 @dataclass(frozen=True)
 class InputChoice:
+    """The user chose what an Input block reads."""
     block_id: str
     input: InputSpec
 

@@ -31,7 +31,7 @@ from core.tacho_cleaning import (
 # (== 2), so that is the value already baked into every saved spectral set's
 # params_hash. Renumbering to 1 would turn all of them into cache misses for no
 # benefit -- the point of decoupling them here is only that a future bump to one
-# kind stops silently invalidating the others (audit 02 / 1.7, ADR §1.16, §1.21).
+# kind stops silently invalidating the others (audit 02 / 1.7, ADR §1.21).
 # A kind added after that has no saved params_hash to stay compatible with, so it
 # starts at 1.
 DSP_ALGORITHM_VERSIONS = MappingProxyType({
@@ -158,6 +158,11 @@ def resolve_tracking_sweep_fields(config: TrackingSweepFields) -> Dict[str, Any]
     return {f.name: getattr(config, f.name) for f in fields(TrackingSweepFields)}
 
 
+# A spectrogram's colour scales: its amplitude as it is, or in dB.
+COLOR_SCALE_LINEAR = "Linear"
+COLOR_SCALE_DB = "dB (Log)"
+
+
 @dataclass
 class SpectrogramConfig(TimeRangeFields, TrackingSweepFields, TrackingModeField):
     fft_size: int = 4096
@@ -165,7 +170,7 @@ class SpectrogramConfig(TimeRangeFields, TrackingSweepFields, TrackingModeField)
     amplitude_mode: str = "rms"
     spectrum_format: str = "linear"
     remove_dc: bool = True
-    color_scale: str = "Linear"
+    color_scale: str = COLOR_SCALE_LINEAR
 
 @dataclass
 class OrderTrackingConfig(TrackingSweepFields):

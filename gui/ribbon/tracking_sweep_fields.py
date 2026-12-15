@@ -6,40 +6,42 @@ The ribbon's Tacho Tracking group: the Tracking sweep of a tracked analysis
 (tracking mode, step, direction and Tracking range), for the Spectrogram,
 Order Tracking and Overall Level tabs (#830).
 
-A tab hands over its QSettings prefix and its DSP choices and gets back the
-group to lay out and the values its DSP config needs. Everything between is
-kept here once: the step and the Tracking range are remembered per tracking
-mode (`<prefix>_step_rpm` / `_step_time`, `<prefix>_rpm_min` / `_rpm_max`,
-`<prefix>_time_start` / `_time_end`), the labels follow the mode, and the
-direction greys out in Free Run, which has none. An analysis whose DSP choices
-offer no time step (Order Tracking) gets the group without the mode choice.
+A tab hands over its Current DSP parameters, Analysis kind and ribbon DSP
+fields and gets back the group to lay out. The values live in the Current DSP
+parameters, which also compose them into the tab's DSP config; the group shows
+them and writes every accepted change: the step and the Tracking range are
+remembered per tracking mode (ribbon fields `step_rpm` / `step_time`,
+`rpm_min` / `rpm_max`, `time_start` / `time_end`), the labels follow the mode,
+and the direction greys out in Free Run, which has none. An analysis without
+Free Run (Order Tracking) gets the group without the mode choice.
 
 The Tracking range is one pair of fields showing the range of the shown mode.
 Empty means auto (None). A pair whose minimum is at or above its maximum is
 refused as it is entered: the field just edited goes back to its last accepted
 value and a tooltip says why, so a computation that cannot succeed is never
 started. A bound is held as a number and shown with every digit it has
-(`NumberEdit`): the config gets exactly what was entered (S27-1). Only the shown mode's range reaches the config; the inactive one is
-core's to set to auto (`resolve_tracking_sweep`).
+(`NumberEdit`): the config gets exactly what was entered (S27-1). Only the shown
+mode's range reaches the config.
 """
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QGridLayout, QLabel, QToolTip, QVBoxLayout
 
 from gui.number_edit import NumberEdit
-from gui.ribbon.ribbon_widgets import RibbonGroup, labeled_column
+from gui.ribbon.ribbon_widgets import RibbonGroup, is_being_edited, labeled_column
+from orchestration.dsp_parameters import CurrentDspParameters
+from view_models.analysis_kinds import TRACKING_RANGE_FIELDS, RibbonDspField
 
 # Digits with an optional decimal part, or nothing at all (auto). A
 # QDoubleValidator treats an empty field as unfinished and never reports it as
 # entered, so clearing a field back to auto would not take.
 _NUMBER_OR_EMPTY = r"^(\d{1,7}([.,]\d{0,3})?)?$"
 
-# tracking mode -> its wording and the config fields / QSettings suffixes of its range
+# tracking mode -> its wording
 _MODES = {
     "rpm": {
         "step_label": "Step [RPM]",
-        "range_fields": ("rpm_min", "rpm_max"),
         "range_labels": ("Min [RPM]", "Max [RPM]"),
         "range_tooltips": ("Lowest rpm that counts; empty = auto",
                            "Highest rpm that counts; empty = auto"),
@@ -47,7 +49,6 @@ _MODES = {
     },
     "time": {
         "step_label": "Step [s]",
-        "range_fields": ("time_start", "time_end"),
         "range_labels": ("Start [s]", "End [s]"),
         "range_tooltips": ("Time on the time axis the analysis starts at; empty = start of the record",
                            "Time on the time axis the analysis ends at; empty = end of the record"),
@@ -61,38 +62,29 @@ _TOOLTIP_WITH_FREE_RUN = (
 _TOOLTIP_RPM_ONLY = "RPM step, ramp and rpm range the tacho is followed over"
 
 
-def _resolve_saved_bound(text) -> Optional[float]:
-    """A bound as QSettings kept it: empty (auto) or unreadable is None."""
-    try:
-        return float(text) if str(text).strip() else None
-    except ValueError:
-        return None
-
-
 class TrackingSweepFields(QObject):
     """The Tacho Tracking group of one tab; `sig_changed` fires after any accepted change is saved."""
 
     sig_changed = Signal()
 
-    def __init__(self, prefix: str, dsp_choices, settings,
-                 build_choice_combo: Callable[[str, str], QComboBox], parent=None):
+    def __init__(self, dsp_parameters: CurrentDspParameters, analysis_kind: str,
+                 ribbon_fields: Dict[str, RibbonDspField], parent=None):
         super().__init__(parent)
-        self._prefix = prefix
-        self._dsp_choices = dsp_choices
-        self._settings = settings
-        self._modes = tuple(mode for mode, _ in dsp_choices.step_rules)
+        self._parameters = dsp_parameters
+        self._kind = analysis_kind
+        self._fields = ribbon_fields
         self._accepted: Tuple[Optional[float], Optional[float]] = (None, None)
 
         self.combo_tracking_mode: Optional[QComboBox] = None
-        if len(self._modes) > 1:
-            self.combo_tracking_mode = build_choice_combo("tracking_mode", self._key("tracking_mode"))
+        if "tracking_mode" in ribbon_fields:
+            self.combo_tracking_mode = self._build_combo("tracking_mode")
 
         self.lbl_step = QLabel()
         self.spin_step = QDoubleSpinBox()
         # A typed step commits on Enter or leaving the field (#1054).
         self.spin_step.setKeyboardTracking(False)
         self.lbl_direction = QLabel("Ramp")
-        self.combo_direction = build_choice_combo("direction", self._key("direction"))
+        self.combo_direction = self._build_combo("direction")
         self.lbl_min = QLabel()
         self.lbl_max = QLabel()
         self.edit_min = self._build_edit()
@@ -106,60 +98,36 @@ class TrackingSweepFields(QObject):
         self.spin_step.valueChanged.connect(self._on_step_changed)
         self.combo_direction.currentTextChanged.connect(self._on_direction_changed)
 
-    def resolve_config_fields(self) -> Dict[str, Any]:
-        """The DSP config fields this group sets: step, direction and the shown mode's
-        Tracking range, plus the tracking mode where the analysis has Free Run."""
-        mode = self.resolve_tracking_mode()
-        fields: Dict[str, Any] = {
-            "step": float(self.spin_step.value()),
-            "direction": self._dsp_choices.parameter("direction").resolve_value(
-                self.combo_direction.currentText()),
-        }
-        if self.combo_tracking_mode is not None:
-            fields["tracking_mode"] = mode
-        fields.update(zip(_MODES[mode]["range_fields"], self.resolve_range(), strict=True))
-        return fields
-
     def resolve_tracking_mode(self) -> str:
-        if self.combo_tracking_mode is None:
-            return self._modes[0]
-        return self._dsp_choices.parameter("tracking_mode").resolve_value(
-            self.combo_tracking_mode.currentText())
+        return self._parameters.resolve_tracking_mode(self._kind)
 
-    def resolve_range(self) -> Tuple[Optional[float], Optional[float]]:
-        """The accepted (min, max) of the shown mode; None is auto."""
-        return self._accepted
-
-    def reset_to_defaults(self) -> None:
+    def show_saved(self, keep_edited: bool = False) -> None:
         """
-        Every tracking mode back to its defaults -- the mode, the direction, each
-        mode's step and Tracking range (auto) -- without `sig_changed`: the tab
-        publishes its config once after its own reset.
+        Show the saved values again -- the mode, the direction and the shown mode's
+        step and Tracking range -- without `sig_changed` (after a reset the tab
+        publishes its config once). `keep_edited`: the step or a range bound the
+        user is typing in keeps its text.
         """
         for combo, name in ((self.combo_tracking_mode, "tracking_mode"),
                             (self.combo_direction, "direction")):
             if combo is None:
                 continue
-            label = self._dsp_choices.parameter(name).default_label
-            self._set(self._key(name), label)
             combo.blockSignals(True)
-            combo.setCurrentText(label)
+            combo.setCurrentText(self._get(name))
             combo.blockSignals(False)
-        for mode in self._modes:
-            self._set(self._key(f"step_{mode}"), self._dsp_choices.step_rule(mode).default)
-            for field in _MODES[mode]["range_fields"]:
-                self._set(self._key(field), "")
-        self._show_mode()
+        self._show_mode(keep_edited)
 
-    def _key(self, suffix: str) -> str:
-        return f"{self._prefix}_{suffix}"
+    def _get(self, name: str):
+        return self._parameters.value(self._kind, name)
 
-    def _get(self, key: str, default):
-        return self._settings.value(key, default) if self._settings else default
+    def _set(self, changes: Dict[str, object]) -> None:
+        self._parameters.apply(self._kind, changes)
 
-    def _set(self, key: str, value) -> None:
-        if self._settings:
-            self._settings.setValue(key, value)
+    def _build_combo(self, name: str) -> QComboBox:
+        combo = QComboBox()
+        combo.addItems(list(self._fields[name].choices.labels))
+        combo.setCurrentText(self._get(name))
+        return combo
 
     def _build_edit(self) -> NumberEdit:
         edit = NumberEdit(_NUMBER_OR_EMPTY)
@@ -197,57 +165,51 @@ class TrackingSweepFields(QObject):
         group.body.addLayout(grid)
         return group
 
-    def _show_mode(self) -> None:
-        """Word the group for the current mode and show the step and range saved for it."""
+    def _show_mode(self, keep_edited: bool = False) -> None:
+        """Word the group for the current mode and show the step and range saved for it
+        (but where the user is typing, with `keep_edited`)."""
         mode = self.resolve_tracking_mode()
         wording = _MODES[mode]
-        rule = self._dsp_choices.step_rule(mode)
-        step_key = self._key(f"step_{mode}")
+        step = self._fields[f"step_{mode}"]
 
         self.spin_step.blockSignals(True)
         self.lbl_step.setText(wording["step_label"])
-        self.spin_step.setDecimals(rule.decimals)
-        self.spin_step.setRange(rule.minimum, rule.maximum)
-        try:
-            saved = float(self._get(step_key, rule.default))
-        except (TypeError, ValueError):
-            saved = rule.default
-        step = rule.clamp(saved)
-        self.spin_step.setValue(step)
-        if step != saved:
-            self._set(step_key, step)
+        self.spin_step.setDecimals(step.decimals)
+        self.spin_step.setRange(step.minimum, step.maximum)
+        if not (keep_edited and is_being_edited(self.spin_step)):
+            self.spin_step.setValue(self._get(step.name))
         self.spin_step.blockSignals(False)
 
         self.lbl_direction.setEnabled(mode == "rpm")
         self.combo_direction.setEnabled(mode == "rpm")
 
-        self._range_keys = tuple(self._key(field) for field in wording["range_fields"])
+        self._range_names = TRACKING_RANGE_FIELDS[mode]
         self._refusal = wording["refusal"]
         self.lbl_min.setText(wording["range_labels"][0])
         self.lbl_max.setText(wording["range_labels"][1])
         self.edit_min.setToolTip(wording["range_tooltips"][0])
         self.edit_max.setToolTip(wording["range_tooltips"][1])
-        low, high = (_resolve_saved_bound(self._get(key, "")) for key in self._range_keys)
-        if low is not None and high is not None and low >= high:
-            low = high = None
-        self._show_range(low, high)
+        self._show_range(*self._parameters.resolve_tracking_range(self._kind, mode),
+                         keep_edited=keep_edited)
 
-    def _show_range(self, low: Optional[float], high: Optional[float]) -> None:
+    def _show_range(self, low: Optional[float], high: Optional[float], *,
+                    keep_edited: bool = False) -> None:
         self._accepted = (low, high)
-        self.edit_min.set_number(low)
-        self.edit_max.set_number(high)
+        for edit, value in ((self.edit_min, low), (self.edit_max, high)):
+            if not (keep_edited and is_being_edited(edit)):
+                edit.set_number(value)
 
     def _on_mode_changed(self, label: str) -> None:
-        self._set(self._key("tracking_mode"), label)
+        self._set({"tracking_mode": label})
         self._show_mode()
         self.sig_changed.emit()
 
     def _on_step_changed(self, value: float) -> None:
-        self._set(self._key(f"step_{self.resolve_tracking_mode()}"), value)
+        self._set({f"step_{self.resolve_tracking_mode()}": value})
         self.sig_changed.emit()
 
     def _on_direction_changed(self, label: str) -> None:
-        self._set(self._key("direction"), label)
+        self._set({"direction": label})
         self.sig_changed.emit()
 
     def _on_range_edited(self, edit: NumberEdit) -> None:
@@ -261,6 +223,6 @@ class TrackingSweepFields(QObject):
         self._show_range(low, high)
         # Both bounds are saved before one emit: a config holding the new
         # minimum with the old maximum is never published in between.
-        for key, value in zip(self._range_keys, (low, high), strict=True):
-            self._set(key, "" if value is None else value)
+        self._set({name: "" if value is None else value
+                   for name, value in zip(self._range_names, (low, high), strict=True)})
         self.sig_changed.emit()

@@ -21,16 +21,16 @@ class DropInputs:
     (``resolve_drop_config``, ADR §1.324). ``with_overall_level`` is the
     ribbon's Overall Level switch of an order cut.
 
-    ``held_tachos`` (file path -> tacho block) are the tachos the tab already
-    read (``DropTarget.hold_tacho``): a file among them is not searched for
-    a tacho nor read for one again. ``tracking_scratch`` is the workspace's
-    cross-job TrackingPlan bag (``FileTracking``), None for a fresh one.
+    ``tracking_scratch`` is the workspace's cross-job TrackingPlan bag
+    (``FileTracking``), None for a fresh one.
 
-    ``held`` are the descriptors of the channels a spectrogram holds
-    (``GraphSpectrogram.user_channel_drop_descriptors``, #1063) and
-    ``held_tacho_blocks`` the tachos the user dropped onto them, as the
-    spectrogram read them, by ``(drop_key of the channel, tacho channel
-    index)``: a recompute of the channel against that tacho reads it no more.
+    ``held`` are the descriptors of the spectrograms the user dropped or
+    opened the graph on (``GraphContent.spectrograms``, #1063) and
+    ``held_tacho_blocks`` the tachos the user dropped onto them, as they
+    were read, by ``(drop_key of the channel, tacho channel index)``: a
+    recompute of the channel against that tacho reads it no more.
+    ``shown`` is the descriptor of the Shown spectrogram when it is one of
+    ``held`` -- the channel a tacho dropped on its own rides on -- else None.
     """
 
     config_from_trace: bool = False
@@ -38,10 +38,10 @@ class DropInputs:
     first_spectrum_format: str = ""
     first_amplitude_mode: str = ""
     with_overall_level: bool = False
-    held_tachos: Mapping[str, Any] = field(default_factory=dict)
     tracking_scratch: Any = None
     held: tuple[Mapping[str, Any], ...] = ()
     held_tacho_blocks: Mapping[tuple, Any] = field(default_factory=dict)
+    shown: Mapping[str, Any] | None = None
 
 
 class DropTarget(Protocol):
@@ -69,6 +69,10 @@ class DropTarget(Protocol):
         ``channels`` (``DockTasks.run_channels``): the callbacks get, after the payload
         or the message, which of those channels a newer task computes too;
         ``on_cancelled()`` is called when the user cancelled the task."""
+
+    def held_channels(self) -> frozenset:
+        """The channels (``drop_key``) the tab holds now -- not when the drop
+        was planned (``facts``)."""
 
     def note_failure(self) -> None:
         """A task of this drop landed, but a channel of it failed: the dock's
@@ -114,7 +118,7 @@ class DropTarget(Protocol):
     def replacing(self, descriptor: dict) -> AbstractContextManager:
         """Everything drawn inside is a newer compute of the channel of
         ``descriptor``, which the graph held: it replaces that channel's
-        curves in place (``GraphCurves.replacing_channel``, #1058). It yields
+        curves in place (``GraphContent.replacing_channel``, #1058). It yields
         whether the graph still holds the channel; one the user removed
         meanwhile is not drawn (#1068)."""
         ...
@@ -122,7 +126,7 @@ class DropTarget(Protocol):
     def placing(self, descriptor: dict) -> AbstractContextManager:
         """Everything drawn inside is a reopened tab's channel ``descriptor``:
         it lands at the saved place and in the saved pens the descriptor
-        carries (``PLACE_KEY``, ``PENS_KEY``; ``GraphCurves.placing``, #1062)."""
+        carries (``PLACE_KEY``, ``PENS_KEY``; ``GraphContent.placing``, #1062)."""
         ...
 
     def draw_time_curve(self, descriptor: dict, block) -> None: ...
@@ -142,15 +146,13 @@ class DropTarget(Protocol):
         """Keep the drawn ``result`` of ``descriptor`` in the dock's Tab cache
        ."""
 
-    def hold_tacho(self, tacho_block) -> None:
-        """Hold the tacho a landed compute read, under its file, so the tab's
-        next compute of that file does not read it again (``held_tachos``)."""
-
-    def draw_spectrogram(self, descriptor: dict, block, tacho_block, *, only_if_held: bool) -> bool:
+    def draw_spectrogram(self, descriptor: dict, block, tacho_block, *, only_if_held: bool,
+                         location=None) -> bool:
         """The spectrogram ``block`` of the channel ``descriptor`` names lands on
-        the dock (``GraphSpectrogram.land_channel``), with ``tacho_block`` --
+        the dock (``GraphContent.land_spectrogram``), with ``tacho_block`` --
         the tacho it was tracked against -- held when the user dropped it;
         False when it did not land: ``only_if_held`` and the channel is no
-        longer held."""
+        longer held. A spectrogram found in a result set is a ``BlockHeader``
+        and ``location`` where its values are read (#1198)."""
 
     def refresh_tab_label(self) -> None: ...

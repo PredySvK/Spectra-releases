@@ -13,6 +13,8 @@ Architecture:
   UNASSIGNED_SETUP bucket last, their measurements, workbook sheets and
   channels, then folders holding Unreadable files. Each node carries a stable
   expansion key and the domain object it stands for.
+  group_by_setup buckets the pool's runs the same way for a reader that wants
+  the setups without the tree (describe(what=project), mcp-tools §1.353).
 - Measurement flags: MeasurementFlag, one report with a glyph and a text, derived
   from the run when the tree is built. A new kind is a new type in
   MEASUREMENT_FLAG_KINDS (PartiallyReadFlag and TachoInterpolationFlag are); drawing does not change.
@@ -28,7 +30,7 @@ what runs (orchestration/), what project is currently open (session/), which
 curves or sources are filtered (selection/), or file I/O (io_modules/).
 """
 
-from ._group_by_setup import UNASSIGNED_SETUP
+from ._group_by_setup import UNASSIGNED_SETUP, group_by_setup
 from ._measurement_flag import MEASUREMENT_FLAG_KINDS, MeasurementFlag, PartiallyReadFlag, TachoInterpolationFlag
 from ._pool_tree import (
     MARKER_IMPORTED_RESULT,
@@ -70,6 +72,7 @@ __all__ = [
     "PoolTreeVisibility",
     "UNASSIGNED_SETUP",
     "build_pool_tree",
+    "group_by_setup",
     "describe_schema_conflict",
     "resolve_pool_tree_visibility",
 ]

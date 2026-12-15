@@ -19,11 +19,16 @@ in English.
 from dataclasses import dataclass
 from typing import Callable, List
 
-from core.jobs import JobRecord, JobState, job_step
+from core.jobs import STOPPED_STATES, JobRecord, JobState, job_step
 from io_modules.result_cache import copy_result_sets, remove_result_sets
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner, WorkKind
 from session.project import ProjectSession
 from session.project_folder import ProjectFolderCopy
+
+
+# The copy of a Save As: results asked for and not written yet, whose
+# `on_done` removes a partial copy even once its owner ended (§1.412).
+PROJECT_FOLDER_COPY = WorkKind("Save As copy", replaces=False, requested=True, settles=True)
 
 
 @dataclass(frozen=True)
@@ -34,7 +39,7 @@ class ProjectFolderCopyOutcome:
     error: str = ""
 
 
-def run_project_folder_copy(job_runner: JobRunner, session: ProjectSession,
+def run_project_folder_copy(owner: JobOwner, session: ProjectSession,
                         plan: ProjectFolderCopy, *,
                         on_done: Callable[[ProjectFolderCopyOutcome], None]) -> int:
     """
@@ -70,12 +75,12 @@ def run_project_folder_copy(job_runner: JobRunner, session: ProjectSession,
         remove_result_sets(created)
         on_done(ProjectFolderCopyOutcome(
             saved=False,
-            cancelled=record.state in (JobState.CANCELLED, JobState.SUPERSEDED),
+            cancelled=record.state in STOPPED_STATES,
             error="; ".join(str(error) for error in record.errors),
         ))
 
-    return job_runner.submit(
-        "Save As: copy project folder",
+    return owner.run(
+        PROJECT_FOLDER_COPY, "Save As: copy project folder",
         [job_step("Copying the project folder", copy_result_sets,
                   plan.every_copy)],
         max_parallel=1,

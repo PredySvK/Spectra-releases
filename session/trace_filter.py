@@ -3,16 +3,16 @@
 FilterPanel is a QWidget, but a chunk of what it holds is pure data with no Qt
 in it: the two dicts of checked state (one core.project_model.FilterSelection
 shared app-wide per Global card, one per (card, dock) for Local cards), the
-Global->None key fold, the §1.29 staleness bookkeeping (which offering a
-(card, dock) last saw, whether it has been populated for real -- ADR §1.44),
+Global->None key fold, the §1.56 staleness bookkeeping (which offering a
+(card, dock) last saw, whether it has been populated for real -- ADR §1.172),
 and carrying all of that across a scope flip atomically. This class owns exactly
 that, so the logic can be tested without a QApplication.
 
-It is **stateless about "which card is active"** -- the panel owns
-_active_profile_id / _current_dock_id and passes card_id + dock_id on every
-call. It keeps its own light Dict[card_id, scope] (kept in sync by the panel on
-add / scope flip / delete) so the fold does not need the Qt FilterProfile
-objects.
+It is **stateless about "which card is active"** -- FilterCards below owns
+the active card and the focused dock, and callers pass card_id + dock_id on
+every call. It keeps its own light Dict[card_id, scope] (kept in sync by
+FilterCards on add / scope flip / delete) so the fold does not need the
+FilterProfile objects.
 
 Lives in session/trace_filter.py, not core/: Global/Local scoping
 and per-dock keying is a session concept, holding the open project's evolving
@@ -28,18 +28,19 @@ active_selection().
 
 The gui.handlers / gui.workspace persistence callers reach this straight through
 the read-only FilterPanel.selection_store property, not through a
-forwarding method per call. serialize_profile_identities / restore_profile_identities
-moved off FilterPanel too, onto FilterProfileRegistry below --
-that class owns the profile list itself, so FilterPanel no longer holds any of
-this component's Qt-free state.
+forwarding method per call. FilterCards below owns the card list, builds this
+store and moves a card's identity, checked values and configuration together
+(ADR §1.369 / #177, #1155), so FilterPanel holds none of this component's
+Qt-free state.
 """
 from __future__ import annotations
 
 import copy
 import json
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 
+from core.filter_card_config import FilterCardConfig, duplicate as duplicate_card_config
 from core.project_model import FilterProfile, FilterSelection
 from selection.trace_filter import (
     OfferedFacets, PanelRender, ResolvedFacets, resolve_panel_render, write_checks,
@@ -53,20 +54,20 @@ SelectionKey = Tuple[str, Optional[str]]
 @dataclass(frozen=True)
 class SelectionSavePoint:
     """What one (card, dock) held at a moment -- its checks and ranges, and
-    the §1.29 offering they were measured against -- so a preview that ran
+    the §1.56 offering they were measured against -- so a preview that ran
     real render rounds can be undone (#1090). Built by
     FilterSelectionStore.save_point_for, handed back to its return_to."""
     key: SelectionKey
     selection: FilterSelection
     offered: Optional[OfferedFacets]
 
-# FilterProfileRegistry.add_profile's owner_dock_id default: "derive it from
+# FilterCards.add_profile's owner_dock_id default: "derive it from
 # the focused dock" (a fresh custom Local card), as opposed to an explicit
 # None passed by a restore of a pre-§1.37 project.
 OWNER_FROM_FOCUS = object()
 
 # The two fixed profiles that always exist -- "Global" (global scope) and
-# "Local" (local scope), never removable, recreated fresh by FilterPanel on
+# "Local" (local scope), never removable, recreated fresh by FilterCards on
 # every startup rather than round-tripped (their identity never changes).
 BUILTIN_GLOBAL_ID = "__global__"
 BUILTIN_LOCAL_ID = "__local__"
@@ -147,8 +148,8 @@ class FilterSelectionStore:
         # Light mirror of each card's scope -- the panel keeps this synced so
         # the Global->None fold below never needs a FilterProfile object.
         self._scope: Dict[str, str] = {}
-        # The §1.29 staleness bookkeeping, moved here from FilterPanel (ADR
-        # §1.44): what a (card, dock) was last offered for real -- none means
+        # The §1.56 staleness bookkeeping, moved here from FilterPanel (ADR
+        # §1.172): what a (card, dock) was last offered for real -- none means
         # it never has, which is what makes the next round its first sight.
         # Keyed by selection_key() -- the same fold as the selections
         # themselves -- so a scope flip carries the selection and its offering
@@ -161,7 +162,7 @@ class FilterSelectionStore:
     # ---- scope bookkeeping (the panel keeps this in sync) -----------------
 
     def set_scope(self, card_id: str, scope: str) -> None:
-        """Record a card's scope -- called from FilterPanel._add_profile."""
+        """Record a card's scope -- called from FilterCards.add_profile."""
         self._scope[card_id] = scope
 
     def _is_global(self, card_id: str) -> bool:
@@ -192,7 +193,7 @@ class FilterSelectionStore:
             if d_id == dock_id
         }
 
-    # ---- §1.29 staleness bookkeeping ------------------------
+    # ---- §1.56 staleness bookkeeping ------------------------
 
     def offered_facets(self, card_id: str, dock_id: Optional[str]) -> Optional[OfferedFacets]:
         """What the (card, dock) was last offered for real, or None if it never
@@ -202,7 +203,7 @@ class FilterSelectionStore:
     def record_offering(self, card_id: str, dock_id: Optional[str], offering: OfferedFacets) -> None:
         """Remember this round's offering for the (card, dock) -- the mask needs
         it to tell "unchecked" from "never asked about" while another dock has
-        focus (§1.29)."""
+        focus (§1.56)."""
         self._offered[self.selection_key(card_id, dock_id)] = offering
 
     # ---- a reopened tab still landing ----------------------
@@ -250,7 +251,7 @@ class FilterSelectionStore:
         """Carry the offering for `old_key` over to `new_key` --
         the offering belongs with the checked state it was measured against, or
         a scope flip would keep a mask's picks while forgetting what was on
-        offer (§1.29)."""
+        offer (§1.56)."""
         if old_key in self._offered:
             self._offered[new_key] = self._offered.pop(old_key)
 
@@ -305,7 +306,7 @@ class FilterSelectionStore:
     def clear_selections(self) -> None:
         """Drop every checked state and offering but keep each
         card's scope -- the cards themselves outlive a project swap
-        (FilterProfileRegistry.reset_to_builtins), their picks do not."""
+        (FilterCards.reset_to_builtins), their picks do not."""
         self._global.clear()
         self._local.clear()
         self._offered.clear()
@@ -352,7 +353,7 @@ class FilterSelectionStore:
     def _forget_offering(self, key: SelectionKey) -> None:
         """An imported selection replaces the checked state the offering was
         measured against, so the offering goes with it: the next real
-        round reads the import as a restored pick (§1.29), not as a pick that
+        round reads the import as a restored pick (§1.56), not as a pick that
         every value it lacks was deliberately unchecked from (§1.343)."""
         self._offered.pop(key, None)
 
@@ -389,36 +390,70 @@ class FilterSelectionStore:
             self._offered[point.key] = point.offered
 
 
-class FilterProfileRegistry:
-    """Owns FilterPanel's Qt-free profile bookkeeping: the
-    list of FilterProfile identities, which one is active app-wide, which dock
-    currently has focus, and the per-dock memory of a custom Local card's last
-    active state.
+class FilterCardProject(Protocol):
+    """What FilterCards needs of the open project: a card's stored
+    configuration, storing one, and the list of custom cards -- which also
+    forgets the configuration of every card missing from it.
+    session.project.ProjectSession is the one in the application."""
 
-    This is the other half of what #170 already carried into session/ as
-    FilterSelectionStore -- that class owns the checked *values*, this one
-    owns *which cards exist and which is showing*. The two are related (a
-    profile's scope decides how its selection is keyed, and removing or
-    flipping a profile must carry its selection along), so this registry is
-    constructed with a FilterSelectionStore and drives it through the same
-    calls FilterPanel used to make directly.
+    def filter_card_by_id(self, card_id: str) -> Optional[FilterCardConfig]: ...
 
-    Stays Qt-free by design: every method here only touches this data. The
-    Qt side -- rebuilding the tab bar, updating checkboxes, emitting
-    signals -- is FilterPanel's job.
-    Several methods therefore split what used to be one panel method in two:
-    this class computes what changed (and whether it changed), and the panel
-    decides what to draw because of it.
+    def put_filter_card(self, card: FilterCardConfig) -> None: ...
+
+    def set_filter_profiles(self, profiles: Sequence[Dict], *, is_change: bool = True) -> None: ...
+
+
+@dataclass(frozen=True)
+class CardChange:
+    """What one FilterCards word did, for the panel to draw. `changed`: the
+    card list itself changed. `active_changed`: the active card is another
+    one, or now draws from the other universe -- the facets need a redraw."""
+    changed: bool = False
+    active_changed: bool = False
+
+
+NO_CHANGE = CardChange()
+
+
+class FilterCards:
+    """Owns a Filter card's whole lifecycle across the three places a card
+    lives (#1155): its identity (this list, which card is active app-wide,
+    which dock has focus, the per-dock memory of a custom Local card's last
+    active state -- ADR §1.37, ticket #66), its checked values (the
+    FilterSelectionStore built here, ADR §1.39) and its configuration (the
+    FilterCardConfig in the project, reached through FilterCardProject).
+
+    Each user action is one word -- add, duplicate, remove, rename,
+    set_scope, forget_graph, prune_orphans -- that moves all three in the
+    right order and returns a CardChange. Before, the Filter panel called the
+    steps itself and a handler wrote the configuration from a signal; a path
+    that skipped a step left a deleted card's configuration behind (#1153).
+
+    Qt-free by design. Rebuilding the tab bar, the checkboxes and the
+    signals stay the panel's job; it draws whatever CardChange says.
     """
 
-    def __init__(self, selection_store: FilterSelectionStore) -> None:
-        self._store = selection_store
+    def __init__(self, project: FilterCardProject) -> None:
+        self._project = project
+        # The checked values behind every card belong to the
+        # cards: a card's add, flip and delete carry them along, so this
+        # class builds the store rather than taking one from a widget.
+        self._store = FilterSelectionStore()
         self._profiles: List[FilterProfile] = []
         self._active_profile_id: Optional[str] = None
         self._current_dock_id: Optional[str] = None
         # {dock_id: last active profile id while that dock had focus} --
         # never persisted: after a reopen each dock starts on the fallback.
         self._active_card_by_dock: Dict[str, str] = {}
+        self.add_profile("Global", scope="global", builtin=True, profile_id=BUILTIN_GLOBAL_ID)
+        self.add_profile("Local", scope="local", builtin=True, profile_id=BUILTIN_LOCAL_ID)
+        self._active_profile_id = BUILTIN_LOCAL_ID
+
+    @property
+    def selection_store(self) -> FilterSelectionStore:
+        """The checked values behind the cards. Callers read and
+        export through it; a card's lifecycle moves them only from here."""
+        return self._store
 
     # ---- read access ------------------------------------------------------
 
@@ -472,8 +507,8 @@ class FilterProfileRegistry:
                      profile_id: Optional[str] = None,
                      owner_dock_id: Any = OWNER_FROM_FOCUS) -> FilterProfile:
         """Appends a new profile and registers its scope with the selection
-        store. Does not activate it and does not touch the tab bar -- the
-        panel's own _add_profile wraps this with make_active / _rebuild_tab_bar."""
+        store. Does not activate it and does not tell the project -- the
+        building block of add, duplicate and a restore."""
         # A custom "local" card is owned by the dock in focus when it is
         # created (§1.37) -- only for tab visibility, the checked state stays
         # keyed by (profile, dock). A builtin or a "global" card has no
@@ -543,102 +578,151 @@ class FilterProfileRegistry:
             if self.profile_by_id(profile_id) is not None
         }
 
-    def set_profile_scope(self, profile_id: str, new_scope: str) -> bool:
-        """Flips a custom profile's scope -- the tab bar's context menu's
-        "Make Global"/"Make Local" (not offered for either builtin). Carries
-        the profile's current checked state over to its new storage location
-        in the selection store (keyed by the now-focused dock) rather than
-        starting it over empty, so flipping never looks like it discarded a
-        pick. Returns False (no-op) for an unknown profile, a builtin, a
-        scope that already matches, or flipping to local when no dock is
-        focused (there is no dock to own it, §1.37)."""
-        profile = self.profile_by_id(profile_id)
-        if profile is None or profile.builtin or profile.scope == new_scope:
-            return False
-        if new_scope == "local" and self._current_dock_id is None:
-            return False
-        # migrate_scope carries the checked state and the offering together
-        # -- the flipped card must not keep a mask's checked
-        # values while forgetting which of them were ever on offer (§1.29).
-        self._store.migrate_scope(profile_id, new_scope, self._current_dock_id)
-        profile.scope = new_scope
-        # "Make Global" -> visible everywhere; "Make Local" re-homes the card
-        # under whichever dock is focused now, with no memory of a prior
-        # owner (§1.37).
-        profile.owner_dock_id = self._current_dock_id if new_scope == "local" else None
-        return True
-
-    def rename_profile(self, profile_id: str, new_name: str) -> bool:
-        new_name = new_name.strip()
-        if not new_name:
-            return False
-        for profile in self._profiles:
-            if profile.id == profile_id:
-                profile.name = new_name
-                return True
-        return False
-
-    def remove_profile(self, profile_id: str) -> Optional[bool]:
-        """Refuses to remove a builtin -- "Global" and "Local" always exist.
-        Returns None (no-op) for an unknown id or a builtin, otherwise
-        whether the removed profile was the active one -- so the caller
-        knows to fall back to the "Local" builtin specifically (not just
-        "whatever is first"): it is always there to land on, the same way
-        closing a custom view returns you to a default one."""
-        profile = self.profile_by_id(profile_id)
-        if profile is None or profile.builtin:
-            return None
-        was_active = self._active_profile_id == profile_id
-        self._profiles = [p for p in self._profiles if p.id != profile_id]
-        self._store.forget_profile(profile_id)
+    def _drop_card(self, card_id: str) -> bool:
+        """Takes one custom card out of the list, its checked values and
+        offerings with it. Returns whether it was the active card -- the
+        caller then falls back to the "Local" builtin."""
+        was_active = self._active_profile_id == card_id
+        self._profiles = [p for p in self._profiles if p.id != card_id]
+        self._store.forget_profile(card_id)
         self.prune_active_card_memory()
+        if was_active:
+            self._active_profile_id = BUILTIN_LOCAL_ID
         return was_active
 
-    def doomed_local_cards(self, is_orphan: Callable[[Optional[str]], bool]) -> List[str]:
-        """Ids of every custom Local card whose owner_dock_id satisfies
-        `is_orphan` -- the shared predicate behind drop_owned_local_cards
-        (FilterPanel.forget_dock and .prune_orphan_dock_cards)."""
-        return [
+    def _drop_owned_local_cards(self, is_orphan: Callable[[Optional[str]], bool]) -> CardChange:
+        """Drops every custom Local card whose owner_dock_id satisfies
+        `is_orphan` -- the shared step of forget_graph and prune_orphans,
+        which differ only in that predicate. Does not tell the project."""
+        doomed = [
             p.id for p in self._profiles
             if not p.builtin and p.scope == "local" and is_orphan(p.owner_dock_id)
         ]
-
-    def drop_owned_local_cards(self, is_orphan: Callable[[Optional[str]], bool]) -> bool:
-        """Removes every custom Local card whose owner_dock_id satisfies
-        `is_orphan` (and with it, via remove_profile, its selections and
-        offerings). Returns whether the active profile was among them, so
-        the caller knows to fall back to the "Local" builtin -- the one Qt
-        decision (which tab becomes current) this class cannot make for
-        itself. FilterPanel.forget_dock and .prune_orphan_dock_cards differ
-        only in the predicate they pass."""
         fell_back = False
-        for profile_id in self.doomed_local_cards(is_orphan):
-            if self.remove_profile(profile_id):
-                fell_back = True
-        return fell_back
+        for card_id in doomed:
+            fell_back = self._drop_card(card_id) or fell_back
+        return CardChange(changed=bool(doomed), active_changed=fell_back)
 
-    def drop_dock_memory(self, dock_id: str) -> None:
-        """Drops `dock_id`'s restore memory -- called once the dock is closed,
-        so the memory is dead weight."""
-        self._active_card_by_dock.pop(dock_id, None)
+    def _tell_project(self, *, is_change: bool = True) -> None:
+        """Hands the custom cards to the project, which records them and
+        forgets the configuration of every card no longer among them (#1153,
+        ADR filter-card §1.369). Every word that changes the list ends here."""
+        self._project.set_filter_profiles(self.serialize_profile_identities(), is_change=is_change)
 
-    def duplicate_profile_identity(self, source_profile_id: str) -> Optional[FilterProfile]:
-        """Adds a profile that copies `source_profile_id`'s scope -- the
-        identity half of the tab bar context menu's "Duplicate" (ticket #47).
-        The copy is never builtin, even when the source is. Returns None if
-        the source is unknown. Cloning the checked state (store.copy_selections),
-        activating the copy and emitting profile_duplicated are left to the
-        caller -- they need the column configuration copy to have happened
-        first (gui.handlers.filter_routing) and touch Qt state."""
-        source = self.profile_by_id(source_profile_id)
+    # ---- a card's lifecycle: one word per user action ---------------------
+
+    def add(self, name: str) -> CardChange:
+        """A new custom Local card owned by the focused graph, made active --
+        the "+" button. Refused while no graph has focus: there is no graph
+        to own it (§1.37)."""
+        if self._current_dock_id is None:
+            return NO_CHANGE
+        card = self.add_profile(name, scope="local")
+        self._active_profile_id = card.id
+        self._tell_project()
+        return CardChange(changed=True, active_changed=True)
+
+    def duplicate(self, card_id: str) -> CardChange:
+        """A copy of `card_id` -- its scope, checked values and configuration
+        -- made active; the tab bar's "Duplicate" (ticket #47). The copy is
+        never builtin, even when the source is.
+
+        The configuration is in the project before the copy turns active:
+        the redraw an activation triggers must read the copied card, not
+        derive a default one. A never-configured source has nothing stored;
+        the copy derives the same default from its scope and graph."""
+        source = self.profile_by_id(card_id)
         if source is None:
-            return None
-        return self.add_profile(f"{source.name} copy", scope=source.scope)
+            return NO_CHANGE
+        card = self.add_profile(f"{source.name} copy", scope=source.scope)
+        self._store.copy_selections(card_id, card.id)
+        stored = self._project.filter_card_by_id(card_id)
+        if stored is not None:
+            self._project.put_filter_card(duplicate_card_config(stored, new_id=card.id))
+        self._tell_project()
+        self._active_profile_id = card.id
+        return CardChange(changed=True, active_changed=True)
+
+    def remove(self, card_id: str) -> CardChange:
+        """Deletes a custom card with its checked values and configuration.
+        Refuses either builtin -- "Global" and "Local" always exist. Removing
+        the active card falls back to the "Local" builtin specifically, not
+        just "whatever is first": it is always there to land on."""
+        card = self.profile_by_id(card_id)
+        if card is None or card.builtin:
+            return NO_CHANGE
+        was_active = self._drop_card(card_id)
+        self._tell_project()
+        return CardChange(changed=True, active_changed=was_active)
+
+    def rename(self, card_id: str, name: str) -> CardChange:
+        """Renames a card; a blank name is refused."""
+        name = name.strip()
+        card = self.profile_by_id(card_id)
+        if card is None or not name:
+            return NO_CHANGE
+        card.name = name
+        self._tell_project()
+        return CardChange(changed=True)
+
+    def set_scope(self, card_id: str, scope: str) -> CardChange:
+        """Flips a custom card's scope -- "Make Global"/"Make Local". Its
+        checked values move to the new storage, keyed by the focused graph,
+        rather than starting over empty, so a flip never looks like it
+        discarded a pick. Refused for an unknown card, a builtin, a scope
+        that already matches, or "Make Local" with no graph in focus (no
+        graph to own it, §1.37).
+
+        `active_changed` is set when the flipped card is the active one: its
+        facets now come from the other universe (Global vs Local), so the
+        focused graph needs the redraw a tab click gets."""
+        card = self.profile_by_id(card_id)
+        if card is None or card.builtin or card.scope == scope:
+            return NO_CHANGE
+        if scope == "local" and self._current_dock_id is None:
+            return NO_CHANGE
+        # migrate_scope carries the checked state and the offering together
+        # -- the flipped card must not keep a mask's checked
+        # values while forgetting which of them were ever on offer (§1.56).
+        self._store.migrate_scope(card_id, scope, self._current_dock_id)
+        card.scope = scope
+        # "Make Global" -> visible everywhere; "Make Local" re-homes the card
+        # under whichever dock is focused now, with no memory of a prior
+        # owner (§1.37).
+        card.owner_dock_id = self._current_dock_id if scope == "local" else None
+        self._tell_project()
+        return CardChange(changed=True, active_changed=card_id == self._active_profile_id)
+
+    def forget_graph(self, dock_id: str, *, is_change: bool) -> CardChange:
+        """The graph `dock_id` closed: its custom Local cards go with it
+        (§1.37), and so does its active-card memory. A user's close
+        (`is_change`) tells the project like a delete does, so the project
+        forgets the cards and their configuration too (#1153). A project
+        swap's close does not touch the project at all: those cards belong
+        to the outgoing project (#640)."""
+        change = self._drop_owned_local_cards(lambda owner: owner == dock_id)
+        self._active_card_by_dock.pop(dock_id, None)
+        if change.changed and is_change:
+            self._tell_project()
+        return change
+
+    def prune_orphans(self, open_dock_ids: Set[str]) -> CardChange:
+        """Drops custom Local cards whose owner graph is not among
+        `open_dock_ids` -- once, after a project's workspace is restored. A
+        restored graph takes back its saved id (§1.94) -- one whose channels
+        are all missing too (dock §1.413 b.4) --, so only a card whose graph
+        was not saved or whose record is corrupt is discarded (§1.37). The project then
+        forgets every configuration no card owns, which also tidies an older
+        project (#1153) -- no edit of the user's, so it stays clean."""
+        open_ids = set(open_dock_ids)
+        change = self._drop_owned_local_cards(lambda owner: owner not in open_ids)
+        self._tell_project(is_change=False)
+        return change
 
     # ---- persisting/restoring profiles (T5) --------------------------------
 
     def reset_to_builtins(self) -> None:
-        """Back to the state FilterPanel.__init__ leaves: only the two builtins,
+        """Back to the state __init__ leaves: only the two builtins,
         nothing checked, the Local builtin active, no per-dock memory. Run on
         every project swap before a saved state is restored (issue #372) --
         the cards and picks belong to the outgoing project, so a project with
@@ -654,7 +738,7 @@ class FilterProfileRegistry:
 
     def serialize_profile_identities(self) -> List[dict]:
         """Custom profiles' identity only, JSON-safe -- the two builtins are
-        recreated fresh by FilterPanel.__init__ every time rather than
+        recreated fresh by __init__ every time rather than
         round-tripped, since their identity (id, name, scope) never changes.
         No selection here: a Global profile's content comes from
         FilterSelectionStore.export_global_selections(), a Local one's from
@@ -668,7 +752,7 @@ class FilterProfileRegistry:
         """Adds back the custom profiles (identity only) from a saved list
         (gui.handlers.filter_routing.restore_filter_state, called once
         right after a project opens -- never on an ordinary refresh)
-        alongside the two builtins FilterPanel.__init__ always creates. No-op
+        alongside the two builtins __init__ always creates. No-op
         if nothing was saved. Call before
         FilterSelectionStore.import_global_selections() /
         import_local_selections_for_dock(): both need the profile to already

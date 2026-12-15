@@ -8,7 +8,7 @@ template's data kind (order cut, spectrum, Overall Level or order residual,
 none with a SpectralProcessing) in the file's own amplitude (DataAccessor
 converts the Source amplitude). A spectrum whose Source format is Power or PSD
 carries it as the SpectralProcessing of a pre-scaled block (no window), so the
-block knows the Format it is stored in (dsp §1.320); a Linear one has none.
+block knows the Format it is stored in (dsp §1.256); a Linear one has none.
 
 What a template finds in a file is `build_template_reading` (_table.py), the
 same call the import wizard's preview makes. A channel the template cannot

@@ -134,6 +134,82 @@ def load_project(project_path: str) -> NVHProject:
     return NVHProject.from_dict(data)
 
 
+def project_identity(path: str) -> str:
+    """
+    The one form two paths to the same project (or project folder) share (#1144).
+
+    The file the path really reaches -- symlinks and junctions followed, a
+    mapped network drive turned into its UNC path (`os.path.realpath` does all
+    three on Windows) -- then case-folded as Windows compares it. `Z:\\p.nvhproject`
+    and `\\\\server\\share\\p.nvhproject` are one project: one window claim, one
+    row in the recent list, one folder for Save As.
+
+    Asks the filesystem, so it is for a path that is reachable now (one being
+    opened, saved or shown), not for a stored list that may name an unreachable
+    share. A path that does not exist yet resolves as far as it does.
+    """
+    return os.path.normcase(os.path.realpath(path))
+
+
+def is_path_taken(path: str) -> bool:
+    """Whether anything is at `path` -- a file, a folder, a broken link -- so a new project must not go there."""
+    return os.path.lexists(path)
+
+
+@dataclass(frozen=True)
+class ProjectCreation:
+    """
+    What creating a project at `project_path` adds to the disk, read before
+    it is created: the project file, its cache folder unless `cache_existed`,
+    and with `made_folder` the outermost folder on the way to it that did not
+    exist yet.
+    """
+
+    project_path: str
+    made_folder: Optional[str]
+    cache_existed: bool
+
+
+def read_project_creation(project_path: str) -> ProjectCreation:
+    """What creating a project at `project_path` would add, as the disk is now."""
+    project_path = os.path.abspath(project_path)
+    made_folder = None
+    folder = project_folder(project_path)
+    while not os.path.lexists(folder):
+        made_folder = folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    return ProjectCreation(project_path, made_folder,
+                           cache_existed=os.path.lexists(cache_folder(project_path)))
+
+
+def remove_project_creation(creation: ProjectCreation) -> None:
+    """
+    Takes back a project creation (mcp-server §1.359 b.5): removes the
+    project file and a cache folder it made, then each folder it made that
+    is empty by now -- never what was there before, nor what someone else
+    put in a new folder meanwhile. Raises OSError when something cannot be
+    removed.
+    """
+    cache = cache_folder(creation.project_path)
+    if not creation.cache_existed and os.path.isdir(cache):
+        shutil.rmtree(cache)
+    if os.path.lexists(creation.project_path):
+        os.remove(creation.project_path)
+    if creation.made_folder is None:
+        return
+    folder = project_folder(creation.project_path)
+    while True:
+        if os.listdir(folder):
+            return
+        os.rmdir(folder)
+        if folder == creation.made_folder:
+            return
+        folder = os.path.dirname(folder)
+
+
 def project_folder(project_path: str) -> str:
     return os.path.dirname(os.path.abspath(project_path))
 

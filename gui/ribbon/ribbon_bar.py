@@ -1,6 +1,11 @@
-# =====================================================================
-# FILE: gui/ribbon/ribbon_bar.py
-# =====================================================================
+"""
+The ribbon: the tab widget holding every ribbon tab (Project, the analysis
+tabs, Workflow, Tools).
+
+Switching a tab sets the window's current analysis mode -- tab order is the
+`view_models.analysis_kinds` register's order, then Workflow and Tools -- and
+swaps the centre between the analysis docks and the Workflow view.
+"""
 from PySide6.QtWidgets import QTabWidget
 from gui.ribbon.ribbon_widgets import RIBBON_TOOLTIP_QSS
 from gui.ribbon.tab_project import TabProject
@@ -57,6 +62,13 @@ class RibbonBar(QTabWidget):
 
         self.app_context.current_analysis_mode = ANALYSIS_MODE_PROJECT
         self.currentChanged.connect(self.handle_ribbon_tab_changed_routing)
+
+    def show_saved_dsp_parameters(self, keep_edited: bool = False) -> None:
+        """Every DSP tab shows (and publishes) what the Current DSP parameters hold now;
+        `keep_edited` leaves a field the user is typing in alone."""
+        for tab in (self.tab_acc_spectrum, self.tab_acc_spectrogram,
+                    self.tab_acc_order_tracking, self.tab_acc_overall_level):
+            tab.show_saved(keep_edited)
 
     def handle_ribbon_tab_changed_routing(self, active_tab_index: int):
         tab_label = self.tabText(active_tab_index)

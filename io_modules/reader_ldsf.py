@@ -1,6 +1,3 @@
-# =====================================================================
-# FILE: io_modules/reader_ldsf.py
-# =====================================================================
 """
 Simcenter Testlab LDSF (.ldsf) reader for raw time recordings (#604).
 
@@ -8,8 +5,10 @@ The layout was worked out black-box from Testlab files paired with their UNV
 exports; docs/ldsf_format.md describes it and names the sample pair
 that proved each field. The reader is deliberately strict: anything those
 samples did not show (another format version, a sample type other than
-float32 or scaled int24, an unknown time-axis field) is refused with the
-file name and the reason, never read on a guess.
+float32 or scaled int24, an unknown time-axis field) is never read on a
+guess. A stream with such a part is a Lost part of the run and the file's
+other streams are still read; a file with no readable stream is refused
+with the file name and every reason.
 
 Returns RawChannel parts; DataAccessor assembles the finished NVHDataBlock,
 because classifying a channel needs the unit/name knowledge one layer up.
@@ -24,7 +23,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
-from core.models import FUNC_TYPE_TIME_RESPONSE, ChannelMetadata, MeasurementRunIndex
+from core.models import FUNC_TYPE_TIME_RESPONSE, ChannelMetadata, LostPart, MeasurementRunIndex
 from core.data_block import Acquisition, RawChannel
 from core.units import determine_channel_type
 
@@ -71,8 +70,11 @@ _LENGTH_U32 = 0xFE
 _STORAGE_IMPLICIT = 0        # the time axis: computed from the time step
 _STORAGE_FLOAT32 = 7         # a channel: little-endian float32 engineering values
 _STORAGE_INT24 = 4           # a channel: little-endian signed 24-bit counts times a scale
+_STORAGE_FLOAT64 = 8         # explicit values; as the time axis: a tacho pulse stream (`inc:<tacho>`), not read
 # Raw streams are the `0x53` streams of the header: one holding every channel in
-# versions 13 (id 0) and 21 (id 1), one per channel in version 10 (ids 0..). The
+# versions 13 (id 0) and 21 (id 1), one per channel in version 10 (ids 0..). A
+# stream Testlab adds during a version 21 recording (a tacho next to the
+# front-end channels) is defined by a `0x53` in an index section instead. The
 # `0x55` streams of the index are min/max previews.
 _CHANNEL_ALIGNMENT = 4       # every channel starts on a 4-byte boundary inside a record
 _MIN_TIME_STEP = 1e-7        # 10 MHz
@@ -85,6 +87,14 @@ _MAX_SNAP_DENOMINATOR = 10 ** 7
 
 class LdsfFormatError(ValueError):
     """The file is not an LDSF time recording this reader understands."""
+
+
+class _NoTimeSamples(LdsfFormatError):
+    """
+    A stream that holds no raw time samples, so nothing is lost by not reading it:
+    one the index locates no records of (defined, never written), or a tacho
+    pulse stream (explicit float64 time axis).
+    """
 
 
 @dataclass(frozen=True)
@@ -114,7 +124,8 @@ class _Stream:
 
 @dataclass(frozen=True)
 class _Layout:
-    streams: Tuple[_Stream, ...]         # in header order
+    streams: Tuple[_Stream, ...]         # header streams, then streams defined in the index chain
+    lost: Tuple[str, ...] = ()           # one reason per stream that holds samples but could not be read
 
     @property
     def channels(self) -> Tuple[_Channel, ...]:
@@ -245,7 +256,20 @@ def _read_time_axis(storage: List[Tuple[int, bytes]]) -> Tuple[float, float]:
 
 
 def _read_layout(file_path: str) -> _Layout:
-    """Header and index of the file: everything needed to find any channel's samples."""
+    """
+    Header and index of the file: everything needed to find any channel's samples.
+
+    The index is a chain of sections linked by `0x50` (the last one holds 0).
+    A `0x53` in it that carries record offsets (`0x27`) locates a stream's
+    records; any other `0x53` defines a stream like the header's do, written
+    when Testlab added the stream during the recording. Only the last section
+    has been seen to locate records, but every section is read the same way.
+
+    A stream that cannot be read is listed in `lost` and the other streams are
+    still read. A stream with no time samples is skipped without a loss: one
+    whose records the index does not locate (never written) and a tacho pulse
+    stream. A file with no readable stream is refused.
+    """
     with open(file_path, "rb") as f:
         magic = f.read(_HEADER_OFFSET).split(b"\0", 1)[0]
         if not magic.startswith(_MAGIC_PREFIX):
@@ -260,32 +284,65 @@ def _read_layout(file_path: str) -> _Layout:
         index_offset = _uint(_one(header, _TAG_INDEX_OFFSET, "header"))
         if index_offset == 0:
             raise LdsfFormatError("the file has no index; the recording was probably not closed")
-        index = _read_fields(_read_section(f, index_offset, _HEADER_MARKER, "index"))
+        definitions = [_read_fields(s) for s in _all(header, _TAG_STREAM)]
+        locations: Dict[int, List[Tuple[int, bytes]]] = {}
+        visited = set()
+        while index_offset:
+            if index_offset in visited:
+                raise LdsfFormatError(f"the index chain returns to offset 0x{index_offset:X}")
+            visited.add(index_offset)
+            index = _read_fields(_read_section(f, index_offset, _HEADER_MARKER, "index"))
+            for fields in (_read_fields(s) for s in _all(index, _TAG_STREAM)):
+                if not _all(fields, _TAG_RECORD_OFFSETS):
+                    definitions.append(fields)
+                    continue
+                stream_id = _uint(_one(fields, _TAG_STREAM_ID, "index"))
+                if stream_id in locations:
+                    raise LdsfFormatError(f"the index describes stream {stream_id} twice")
+                locations[stream_id] = fields
+            next_offsets = _all(index, _TAG_INDEX_OFFSET)
+            if len(next_offsets) > 1:
+                raise LdsfFormatError(f"the index section at 0x{index_offset:X} links to more than one next section")
+            index_offset = _uint(next_offsets[0]) if next_offsets else 0
 
-    streams = _all(header, _TAG_STREAM)
-    if not streams:
+    if not definitions:
         raise LdsfFormatError("the header has no stream")
-    index_streams: Dict[int, List[Tuple[int, bytes]]] = {}
-    for fields in (_read_fields(s) for s in _all(index, _TAG_STREAM)):
-        stream_id = _uint(_one(fields, _TAG_STREAM_ID, "index"))
-        if stream_id in index_streams:
-            raise LdsfFormatError(f"the index describes stream {stream_id} twice")
-        index_streams[stream_id] = fields
-    layout = _Layout(streams=tuple(_read_stream(_read_fields(s), index_streams) for s in streams))
-    stream_ids = [stream.stream_id for stream in layout.streams]
+    stream_ids = [_uint(_one(fields, _TAG_STREAM_ID, "stream")) for fields in definitions]
     if len(set(stream_ids)) != len(stream_ids):
-        raise LdsfFormatError("two streams of the header share one id")
-    return layout
+        raise LdsfFormatError(f"two stream definitions share an id ({sorted(stream_ids)})")
+    streams, lost, skipped = [], [], []
+    for fields in definitions:
+        try:
+            streams.append(_read_stream(fields, locations))
+        except _NoTimeSamples as exc:
+            skipped.append(f"{_stream_label(fields)}: {exc}")
+        except LdsfFormatError as exc:
+            lost.append(f"{_stream_label(fields)}: {exc}")
+    if not streams:
+        raise LdsfFormatError("; ".join(lost + skipped))
+    return _Layout(streams=tuple(streams), lost=tuple(lost))
 
 
-def _read_stream(stream: List[Tuple[int, bytes]], index_streams: Dict[int, List[Tuple[int, bytes]]]) -> _Stream:
-    """One raw stream of the header with its record offsets and sample counts from the index."""
+def _stream_label(fields: List[Tuple[int, bytes]]) -> str:
+    """`stream <id> (<channel names>)` for a message; whatever of it can be read."""
+    names = []
+    for axis in _all(fields, _TAG_AXIS):
+        try:
+            names += [_text(name) for name in _all(_read_fields(axis), _TAG_CHANNEL_NAME)]
+        except LdsfFormatError:
+            pass
+    ids = _all(fields, _TAG_STREAM_ID)
+    label = f"stream {_uint(ids[0])}" if len(ids) == 1 else "a stream"
+    return f"{label} ({', '.join(names)})" if names else label
+
+
+def _read_stream(stream: List[Tuple[int, bytes]], locations: Dict[int, List[Tuple[int, bytes]]]) -> _Stream:
+    """One raw stream's definition with its record offsets and sample counts from the index."""
     stream_id = _uint(_one(stream, _TAG_STREAM_ID, "stream"))
+    if stream_id not in locations:
+        raise _NoTimeSamples(f"the index does not describe the raw time stream {stream_id}")
     record_capacity = _uint(_one(stream, _TAG_RECORD_CAPACITY, "stream"))
-
-    if stream_id not in index_streams:
-        raise LdsfFormatError(f"the index does not describe the raw time stream {stream_id}")
-    index_stream = index_streams[stream_id]
+    index_stream = locations[stream_id]
     offsets = _one(index_stream, _TAG_RECORD_OFFSETS, "index")
     if len(offsets) % 8:
         raise LdsfFormatError("record offsets in the index are not whole u64 values")
@@ -303,6 +360,8 @@ def _read_stream(stream: List[Tuple[int, bytes]], index_streams: Dict[int, List[
         storage = _read_fields(_one(axis, _TAG_STORAGE, "axis"))
         storage_type = _uint(_one(storage, _TAG_STORAGE_TYPE, "axis storage"))
         if axis_id == 0:
+            if storage_type == _STORAGE_FLOAT64 and [tag for tag, _ in storage] == [_TAG_STORAGE_TYPE]:
+                raise _NoTimeSamples("a tacho pulse stream (the time of every pulse), not a time signal")
             if storage_type != _STORAGE_IMPLICIT:
                 raise LdsfFormatError(f"time axis stored as type {storage_type}; only an implicit one is known")
             time_step, start_time = _read_time_axis(storage)
@@ -462,13 +521,18 @@ class AccReaderLdsf:
             raise LdsfFormatError(f"{os.path.basename(self.file_path)}: {exc}") from None
 
     def read_run_index(self) -> MeasurementRunIndex:
-        """The file's channels and Lost parts, read from its header (MeasurementReader)."""
+        """
+        The file's channels and Lost parts, read from its header and index (MeasurementReader).
+        A stream the reader does not understand is one Lost part; the other streams are listed.
+        """
         run_index = MeasurementRunIndex(os.path.basename(self.file_path), self.file_path)
-        self._read_channels(run_index)
+        layout = self._layout()
+        self._read_channels(run_index, layout)
+        run_index.lost_parts.extend(LostPart(None, reason) for reason in layout.lost)
         return run_index
 
-    def _read_channels(self, run_index: MeasurementRunIndex) -> None:
-        layout = self._layout()
+    @staticmethod
+    def _read_channels(run_index: MeasurementRunIndex, layout: _Layout) -> None:
         dofs = _response_dofs(layout.channels)
         for position, channel in enumerate(layout.channels):
             stream, _ = layout.locate(position)

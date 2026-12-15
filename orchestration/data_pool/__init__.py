@@ -27,19 +27,16 @@ edited metadata schema in the project without committing other unsaved edits.
 
 What does not belong here: Qt widgets, progress dialogs or prompt dialogs
 (gui/), the application shell effects of an integration (`AppContext`,
-ADR §1.69), pool state and project mutation themselves (session/), or raw file
+ADR §1.52), pool state and project mutation themselves (session/), or raw file
 scanning (io_modules/).
 """
 
 from orchestration.data_pool._ingest import (
-    INGEST_SLOT_KEY,
     FolderReport,
     IngestOutcome,
     IngestPlan,
     PoolIngestUseCase,
     plan_ingest_run,
-    plan_pool_ingest,
-    plan_pool_refresh,
 )
 from orchestration.data_pool._ingest_request import (
     EditedTemplate,
@@ -62,14 +59,13 @@ from orchestration.data_pool._template_assignment import (
 )
 from orchestration.data_pool._metadata_schema import save_metadata_schema
 from orchestration.data_pool._registration import (
-    REGISTRATION_SLOT_KEY,
+    POOL_REGISTRATION,
     run_pool_registration,
     unregistered_pool_directories,
 )
 
 __all__ = [
-    "INGEST_SLOT_KEY",
-    "REGISTRATION_SLOT_KEY",
+    "POOL_REGISTRATION",
     "EditedTemplate",
     "FolderReport",
     "IngestAskers",
@@ -86,8 +82,6 @@ __all__ = [
     "SourceAmplitudeQuestion",
     "TemplateQuestion",
     "plan_ingest_run",
-    "plan_pool_ingest",
-    "plan_pool_refresh",
     "save_metadata_schema",
     "run_pool_registration",
     "unregistered_pool_directories",

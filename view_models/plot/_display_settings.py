@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from core.dsp_configs import OrderTrackingConfig, OverallLevelConfig, SpectrogramConfig, SpectrumConfig
 from core.units import UnitPreferences
-from view_models.analysis_kinds import ANALYSIS_ORDERS, ANALYSIS_SPECTROGRAM
+from view_models.analysis_kinds import ANALYSIS_ORDERS, ANALYSIS_OVERALL_LEVEL, ANALYSIS_SPECTROGRAM
 
 
 @dataclass(frozen=True)
@@ -62,3 +62,23 @@ def resolve_display_settings(
         decibel_scale=spectrum.decibel_scale if spectrum else d.decibel_scale,
         amplitude_mode=amplitude_source.amplitude_mode if amplitude_source else d.amplitude_mode,
     )
+
+
+def resolve_display_overrides(
+    analysis_kind: str,
+    settings: DisplaySettings,
+    *,
+    spectrum_format: Optional[str] = None,
+    amplitude_mode: Optional[str] = None,
+    decibel_scale: Optional[bool] = None,
+    color_scale: Optional[str] = None,
+) -> DisplaySettings:
+    """``settings`` with the ones a ribbon change names put over them; a
+    ``None`` leaves its setting. RMS/Peak (``amplitude_mode``) is the dock's own
+    View/Amplitude on an order cut or Overall Level graph,
+    else the spectrum's (or spectrogram's) Amplitude."""
+    amplitude_field = ("amplitude_mode" if analysis_kind in (ANALYSIS_ORDERS, ANALYSIS_OVERALL_LEVEL)
+                       else "spectrum_amplitude_mode")
+    overrides = {"spectrum_format": spectrum_format, amplitude_field: amplitude_mode,
+                 "decibel_scale": decibel_scale, "color_scale": color_scale}
+    return replace(settings, **{name: value for name, value in overrides.items() if value is not None})

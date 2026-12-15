@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from io_modules.import_template import resolve_library_file, write_library_template
+from io_modules.import_template import is_library_name_taken, write_library_template
 from view_models.import_template import ENDING_PROJECT, WizardEnding, resolve_library_save_problem
 
 
@@ -218,16 +218,26 @@ def ask_save_to_library(parent, template, library_folder=None, builtin_names=Non
                               ask_replace=True)
 
 
+def ask_replace_in_library(parent, title: str, name: str, library_folder=None) -> bool:
+    """
+    Whether a template named `name` may go into the library: True when the
+    library has none of that name or the user agrees to replace it.
+    """
+    if not is_library_name_taken(name, library_folder):
+        return True
+    answer = QMessageBox.question(parent, title, f"Your library already has a template '{name}'. Replace it?")
+    return answer == QMessageBox.StandardButton.Yes
+
+
 def write_library_copy(parent, template, library_folder=None, *, ask_replace: bool = True) -> str:
     """
     Writes the template into the library, asking first (`ask_replace`) before
-    replacing one of its name. Returns what was done, blank when it was not.
+    replacing one of its name; "Overwrite in library" passes False, as the
+    user has already chosen to replace it. Returns what was done, blank when
+    it was not.
     """
-    if ask_replace and resolve_library_file(template.name, library_folder).exists():
-        answer = QMessageBox.question(
-            parent, "Import template", f"Your library already has a template '{template.name}'. Replace it?")
-        if answer != QMessageBox.StandardButton.Yes:
-            return ""
+    if ask_replace and not ask_replace_in_library(parent, "Import template", template.name, library_folder):
+        return ""
     try:
         write_library_template(template, library_folder)
     except OSError as error:

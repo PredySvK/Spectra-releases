@@ -8,22 +8,30 @@ from core.app_metadata import APP_VERSION
 from core.jobs import JobState, job_step
 from io_modules.update import (
     write_empty_installer, is_installed_windows_app, write_installer, read_latest_release,
-    remove_installer, resolve_update_offer,
+    remove_installer, resolve_update_offer, is_server_running,
 )
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner, WorkKind
 from session.settings import SettingsStore
 from ._update_dialog import UpdateDialog
 
 _CHECK_TITLE = "Check for Updates"
 _UPDATE_TITLE = "Spectra Update"
 
+# Reading the latest release; `_checking` keeps a second one from starting.
+_UPDATE_CHECK = WorkKind("Update check", replaces=False)
+# Downloading the installer the user asked for; it owns its file until it ends.
+_UPDATE_DOWNLOAD = WorkKind("Update download", replaces=False)
+
 
 class UpdateHandler:
     """One shared background path for startup and manual Update checks."""
 
-    def __init__(self, job_runner: JobRunner, parent_widget: QWidget,
+    def __init__(self, owner: JobOwner, parent_widget: QWidget,
                  install_update: Callable[[Path], bool] | None, *, settings_store: SettingsStore):
-        self.job_runner = job_runner
+        # The application's Job owner: the check and the download run under
+        # it, and what the check found is shown through it, never from the
+        # job's callback under another dialog (§1.412 b.9).
+        self._owner = owner
         self.parent_widget = parent_widget
         self._checking = False
         self._manual = False
@@ -50,12 +58,15 @@ class UpdateHandler:
             return
         self._checking = True
         self._manual = manual
-        self.job_runner.submit(
-            _CHECK_TITLE,
+        self._owner.run(
+            _UPDATE_CHECK, _CHECK_TITLE,
             steps=[job_step("Read latest release", read_latest_release)],
             lane="interactive", quiet=True,
-            on_step=self._show_release, on_error=self._show_error,
-            on_done=self._finish_check,
+            on_step=lambda release, index: self._owner.when_no_dialog(lambda: self._show_release(release, index)),
+            on_error=lambda message, index: self._owner.when_no_dialog(lambda: self._show_error(message, index)),
+            # Through the owner too, after the answer: a check whose answer
+            # waits still counts as running, so a second one is not started.
+            on_done=lambda record: self._owner.when_no_dialog(lambda: self._finish_check(record)),
         )
 
     def _tell(self, show: Callable, title: str, text: str) -> None:
@@ -71,7 +82,8 @@ class UpdateHandler:
             if self._manual:
                 self._tell(QMessageBox.information, _CHECK_TITLE, "You are up to date.")
             return
-        if UpdateDialog(offer, self.parent_widget).exec() == QDialog.DialogCode.Accepted:
+        dialog = UpdateDialog(offer, self.parent_widget, server_running=is_server_running())
+        if dialog.exec() == QDialog.DialogCode.Accepted:
             self._run_download(offer)
 
     def _run_download(self, offer) -> None:
@@ -86,13 +98,13 @@ class UpdateHandler:
             return
         # Recorded before submit: on_done may arrive before submit returns.
         self._download = (None, destination)
-        job_id = self.job_runner.submit(
-            f"Download Spectra {offer.app_version}",
+        job_id = self._owner.run(
+            _UPDATE_DOWNLOAD, f"Download Spectra {offer.app_version}",
             steps=[job_step("Download installer", write_installer,
                             offer.installer_url, destination)],
             lane="interactive", quiet=False,
             cancel_token_keyword="cancel_token", progress_keyword="progress_fn",
-            on_error=lambda message, index: self._show_download_error(),
+            on_error=lambda message, index: self._owner.when_no_dialog(self._show_download_error),
             on_done=lambda record: self._finish_download(record, destination),
         )
         if self._download is not None:
@@ -104,7 +116,7 @@ class UpdateHandler:
             job_id, destination = self._download
             self._download = None
             if job_id is not None:
-                self.job_runner.cancel(job_id)
+                self._owner.cancel_job(job_id)
             remove_installer(destination)
 
     def _show_download_error(self) -> None:

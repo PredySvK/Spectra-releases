@@ -26,17 +26,22 @@ Two halves, deliberately separate:
 
 Why an order line is smeared, why a centroid, and why only some rows feed
 the map are ADR §1.64 point 8 and its #142 outcome note.
+
+Over several spectrograms of one channel (a Measurement selection, #1231)
+the detection runs on their **envelope** (`OrderEnvelope`): each order's
+highest energy in any of them. Each spectrogram is reduced to its maps as
+soon as it is computed, so none is held; the value of a found order is read
+by the same value path, on the spectrogram holding its peak.
 """
 
 from dataclasses import dataclass
-from typing import Callable, Iterator, List, Sequence, Tuple
+from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from core.data_block import NVHDataBlock
 from core.evaluation import CurveIdentity, SingleValue
-from signal_processing.dsp.steps.band_integration import measure_main_lobe_width_bins
-from signal_processing.dsp.windows import generate_window
+from signal_processing.evaluation.resolved_range import compute_main_lobe_hz, resolve_rows_within_lobe
 from signal_processing.evaluation.topn_eval import DEFAULT_MIN_PROMINENCE_DB, local_maxima_by_height
 from signal_processing.evaluation.typed_orders_eval import (
     DEFAULT_ORDER_WIDTH, is_rpm_spectrogram, order_rows_from_spectrogram, spectrogram_window,
@@ -97,7 +102,7 @@ def build_order_map(
     two grid points is never missed; a finer grid samples the
     rows at its points."""
     orders = _order_grid(order_min, order_max, order_resolution)
-    half_cell = order_resolution / 2.0 if order_resolution > REFINE_RESOLUTION + 1e-12 else 0.0
+    half_cell = order_resolution / 2.0 if _is_coarse(order_resolution) else 0.0
     max_energy = np.zeros(orders.size, dtype=np.float64)
     summed_energy = np.zeros(orders.size, dtype=np.float64)
     rows_used = 0
@@ -135,15 +140,14 @@ def _order_map_batches(
 
     df = float(frequencies[1] - frequencies[0])
     nyquist_hz = float(frequencies[-1])
-    window, _acf, _ecf, _enbw = generate_window(*spectrogram_window(block))
-    main_lobe_hz = measure_main_lobe_width_bins(window) * df
-
-    positive_rpm = np.where(rpm_axis > 0.0, rpm_axis, np.nan)
-    lobe_orders = main_lobe_hz * 60.0 / positive_rpm
-    used = lobe_orders <= min_order_distance  # NaN (rpm <= 0) compares False
+    main_lobe_hz = compute_main_lobe_hz(*spectrogram_window(block), df)
+    # The rule of an order cut's Resolved range, at this Evaluation's own distance.
+    used = resolve_rows_within_lobe(rpm_axis, main_lobe_hz, min_order_distance)
 
     rows_rpm = rpm_axis[used]
-    rows_energy = p_canon[used]
+    # A gap invalid (NaN) samples left holds no energy: NaN would win every
+    # maximum and sum, and hide every order of the map (and of an envelope).
+    rows_energy = np.nan_to_num(p_canon[used], copy=False, nan=0.0)
     last_bin = len(frequencies) - 2
     batch_rows = max(1, _BATCH_CELLS // orders.size)
     # Cells share their edges: N + 1 edge orders, cell i spans edges i and i + 1.
@@ -227,7 +231,7 @@ def _refine_orders(
     on a local map at REFINE_RESOLUTION -- its highest point inside the cell
     -- and refined there exactly as on a fine Grid. The local maps of the
     whole run are resampled in one pass over the rows."""
-    if order_resolution <= REFINE_RESOLUTION + 1e-12:
+    if not _is_coarse(order_resolution):
         return [_centroid_order(order_map, index, half_width) for index in indices]
     half_cell = order_resolution / 2.0
     reach = half_cell + half_width
@@ -273,7 +277,19 @@ def detect_from_order_map(
     )
     if order_map.orders.size == 0 or order_map.rows_used == 0:
         return ()
+    return _pick_orders(
+        order_map, n, min_order_distance, min_prominence_db,
+        lambda indices: _refine_orders(block, order_map, indices, min_order_distance / 2.0,
+                                       order_resolution, min_order_distance))
 
+
+def _pick_orders(
+    order_map: OrderMap, n: int, min_order_distance: float, min_prominence_db: float,
+    refine: Callable[[Sequence[int]], List[float]],
+) -> Tuple[float, ...]:
+    """Local maxima of `order_map`'s max energy, refined a run at a time
+    by `refine`, rounded, and kept unless an order already kept lies closer
+    than `min_order_distance` -- up to `n`, strongest first."""
     # 10*log10(energy) is amplitude dB: the same scale Top-N maxima's
     # prominence is defined on (topn_eval._amplitude_db).
     with np.errstate(divide="ignore"):
@@ -284,15 +300,119 @@ def detect_from_order_map(
     detected: List[float] = []
     run = max(n, 1)
     for start in range(0, len(candidates), run):
-        refined = _refine_orders(block, order_map, candidates[start:start + run],
-                                 min_order_distance / 2.0, order_resolution, min_order_distance)
-        for centroid in refined:
+        for centroid in refine(candidates[start:start + run]):
             order = round(centroid, ORDER_DECIMALS)
             if all(abs(order - kept) >= min_order_distance - 1e-9 for kept in detected):
                 detected.append(order)
                 if len(detected) >= n:
                     return tuple(detected)
     return tuple(detected)
+
+
+# ---- Dominant orders of several spectrograms: their envelope ----------------
+
+@dataclass(frozen=True)
+class OrderEnvelope:
+    """
+    The order maps of one or more rpm spectrograms of one channel, reduced
+    so that no spectrogram needs to be held (CONTEXT.md Dominant order):
+    `grid` on the Grid (`order_resolution`) finds candidates, `fine` at
+    REFINE_RESOLUTION places them -- one map when the Grid is no coarser.
+    Over several spectrograms each order's max energy is its highest in any
+    of them and its summed energy their sum; `holders[i]` is the index of
+    the spectrogram whose max energy `fine` holds at its order i.
+    """
+    grid: OrderMap
+    fine: OrderMap
+    holders: np.ndarray
+
+
+def build_order_envelope(
+    block: NVHDataBlock,
+    index: int,
+    *,
+    order_min: float = DEFAULT_ORDER_MIN,
+    order_max: float = DEFAULT_ORDER_MAX,
+    min_order_distance: float = DEFAULT_MIN_ORDER_DISTANCE,
+    order_resolution: float = DEFAULT_ORDER_RESOLUTION,
+    **_unused: float,
+) -> Optional[OrderEnvelope]:
+    """The envelope of one rpm spectrogram, its holder `index`; None for any
+    other block. Its maps are built as `build_order_map` builds them;
+    `_unused` takes the rest of the Evaluation's parameters."""
+    if not is_rpm_spectrogram(block):
+        return None
+
+    def order_map(resolution: float) -> OrderMap:
+        return build_order_map(block, order_min=float(order_min), order_max=float(order_max),
+                               order_resolution=resolution, min_order_distance=float(min_order_distance))
+
+    grid = order_map(float(order_resolution))
+    fine = order_map(REFINE_RESOLUTION) if _is_coarse(float(order_resolution)) else grid
+    return OrderEnvelope(grid, fine, np.full(fine.orders.size, int(index), dtype=np.int64))
+
+
+def join_order_envelopes(held: Optional[OrderEnvelope], added: Optional[OrderEnvelope]
+                         ) -> Optional[OrderEnvelope]:
+    """The envelope of the spectrograms of `held` and of `added`: either may be None."""
+    if held is None or added is None:
+        return held if added is None else added
+
+    def joined(first: OrderMap, second: OrderMap) -> OrderMap:
+        return OrderMap(first.orders, np.maximum(first.max_energy, second.max_energy),
+                        first.summed_energy + second.summed_energy, first.rows_used + second.rows_used)
+
+    fine = joined(held.fine, added.fine)
+    grid = fine if held.grid is held.fine else joined(held.grid, added.grid)
+    holders = np.where(added.fine.max_energy > held.fine.max_energy, added.holders, held.holders)
+    return OrderEnvelope(grid, fine, holders)
+
+
+def detect_from_order_envelope(
+    envelope: Optional[OrderEnvelope],
+    *,
+    n: int = DEFAULT_N,
+    min_order_distance: float = DEFAULT_MIN_ORDER_DISTANCE,
+    min_prominence_db: float = DEFAULT_MIN_PROMINENCE_DB,
+    order_resolution: float = DEFAULT_ORDER_RESOLUTION,
+    **_unused: float,
+) -> Tuple[Tuple[float, int], ...]:
+    """
+    Up to `n` Dominant orders of the envelope, each with the index of the
+    spectrogram holding its peak: the default detector's Local maxima on the
+    envelope's max energy and centroids on its summed energy. A coarse Grid's
+    candidate is placed again at its highest fine point inside its cell, as
+    `_refine_orders` places it. `_unused` takes the rest of the Evaluation's
+    parameters (`order_width` reads values, the range built the maps).
+    """
+    if envelope is None or envelope.grid.orders.size == 0 or envelope.grid.rows_used == 0:
+        return ()
+    grid, fine = envelope.grid, envelope.fine
+    half_width = float(min_order_distance) / 2.0
+    coarse = _is_coarse(float(order_resolution))
+
+    def refine(indices: Sequence[int]) -> List[float]:
+        refined = []
+        for index in indices:
+            if coarse:
+                in_cell = np.abs(fine.orders - grid.orders[index]) <= float(order_resolution) / 2.0 + 1e-9
+                index = int(np.argmax(np.where(in_cell, fine.max_energy, -np.inf)))
+            refined.append(_centroid_order(fine, index, half_width))
+        return refined
+
+    orders = _pick_orders(grid, int(n), float(min_order_distance), float(min_prominence_db), refine)
+    return tuple((order, int(envelope.holders[int(np.argmin(np.abs(fine.orders - order)))]))
+                 for order in orders)
+
+
+def _is_coarse(order_resolution: float) -> bool:
+    """A Grid that only finds candidates."""
+    return order_resolution > REFINE_RESOLUTION + 1e-12
+
+
+def rank_dominant_rows(rows: Sequence[SingleValue]) -> Tuple[SingleValue, ...]:
+    """Dominant-order rows by amplitude, strongest first, empty ones last."""
+    return tuple(sorted(rows, key=_amplitude_rank))
 
 
 def extract_dominant_orders(
@@ -319,8 +439,7 @@ def extract_dominant_orders(
     )
     if not orders:
         return ()
-    rows = order_rows_from_spectrogram(block, identity, orders, order_width)
-    return tuple(sorted(rows, key=_amplitude_rank))
+    return rank_dominant_rows(order_rows_from_spectrogram(block, identity, orders, order_width))
 
 
 def _amplitude_rank(row: SingleValue) -> Tuple[bool, float]:

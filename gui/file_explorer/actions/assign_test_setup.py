@@ -24,7 +24,7 @@ from PySide6.QtWidgets import QInputDialog
 from session.source_entries import apply_setup_label
 
 
-def execute_assign_test_setup(app_context, explorer_widget, file_paths):
+def execute_assign_test_setup(app_context, explorer_widget, data_pool, file_paths):
     """
     Asks for a setup name and files every given measurement under it.
 
@@ -55,7 +55,9 @@ def execute_assign_test_setup(app_context, explorer_widget, file_paths):
     label = chosen.strip()
     assigned, unknown = apply_setup_label(app_context.project_session, file_paths, label)
 
-    explorer_widget.rebuild_tree_view()
+    # The setup is the Data Pool label a Filter card can offer, so the whole
+    # pool redraws, not only the tree (§1.414).
+    data_pool.pool_changed()
 
     if assigned:
         target = f"'{label}'" if label else "no setup"

@@ -31,8 +31,8 @@ def resolve_pool_query(selection: FilterSelection, offering: OfferedFacets) -> C
     EMPTY_FACET_VALUE in `column_values`.
 
     Discrete metadata, Identity columns and Channel are reported only as a real
-    narrowing (§1.96, §1.107); a moved range only while its widget is on the
-    card (§1.29, §1.32).
+    narrowing (§1.96); a moved range only while its widget is on the
+    card (§1.56, §1.32).
     """
     offered_channels = set(offering.channel_identities)
     checked_channels = set(selection.checked_channel_identities) & offered_channels

@@ -5,7 +5,12 @@ import re
 from typing import Any, Iterable, Mapping, Optional, Tuple
 
 _LEADING_TAG_RE = re.compile(r"^(Set|Col)\s*#\d+(\s*\[[^\]]*\])?:\s*", re.IGNORECASE)
-_TIME_FOR_RE = re.compile(r"^(Time|Signal)\s+for\s+", re.IGNORECASE)
+# The file's own words before a channel's name ("Time for Inverter_Cover:+Z"): the one list,
+# a prefix a real measurement brings is one more entry here.
+_CHANNEL_NAME_PREFIXES = ("Time for", "Signal for")
+_CHANNEL_NAME_PREFIX_RE = re.compile(
+    r"^(?:%s)\s+" % "|".join(r"\s+".join(map(re.escape, prefix.split())) for prefix in _CHANNEL_NAME_PREFIXES),
+    re.IGNORECASE)
 # ":+X", "_Y", and the HEADlab form "LFMAS +Y" (a space needs its sign, so "Channel X" is not a direction)
 _DIRECTION_SUFFIX_RE = re.compile(r"(?:[:_]\s*[+-]?|\s+[+-])([XYZxyz])$")
 _ORDER_OVERLAY_PREFIX_RE = re.compile(r"^(O:[^\s]+\s+)+", re.IGNORECASE)
@@ -21,21 +26,45 @@ def split_channel_base_and_direction(raw_label: str) -> Tuple[str, Optional[str]
     """
     label = str(raw_label).strip()
     label = _LEADING_TAG_RE.sub("", label)
-    label = _TIME_FOR_RE.sub("", label).strip()
+    label = _CHANNEL_NAME_PREFIX_RE.sub("", label).strip()
 
     match = _DIRECTION_SUFFIX_RE.search(label)
     if match:
-        direction = match.group(1).upper()
         base = label[:match.start()].strip()
-        return base, direction
+        # A label that is only a marker ("_X") is the channel's name: splitting
+        # it would leave a channel with no name (#1160).
+        if base:
+            return base, match.group(1).upper()
 
     return label, None
 
 
 def format_channel_identity(identity: Tuple[str, Optional[str]]) -> str:
-    """Sensor and direction joined by a colon, no brackets or sign: `ACC1:1:X` (Pairing tab, Channel facet)."""
+    """The Channel name of a parsed identity: sensor and direction joined by a colon, no sign (`ACC1:1:X`)."""
     base, direction = identity
     return f"{base}:{direction}" if direction else base
+
+
+def format_channel_name(raw_label: str) -> str:
+    """
+    The Channel name of a channel the file or a graph names `raw_label`:
+    sensor and direction joined by a colon, without the direction's sign or
+    the file's own prefixes ("Set #5: Time for Inverter_Cover:+Z" is
+    "Inverter_Cover:Z"); a channel with no direction is its bare name.
+    """
+    return format_channel_identity(split_channel_base_and_direction(raw_label))
+
+
+def strip_file_prefix(raw_name: str) -> str:
+    """
+    `raw_name` without the file's leading "Time for "/"Signal for ", its
+    direction as the file wrote it (sign included): the name a curve carries
+    and an exported file is named by -- not the Channel name, which
+    `format_channel_name` makes.
+    """
+    if not raw_name:
+        return ""
+    return _CHANNEL_NAME_PREFIX_RE.sub("", str(raw_name).strip())
 
 
 def strip_order_overlay_prefix(label: str) -> str:

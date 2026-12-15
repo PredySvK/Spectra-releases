@@ -2,52 +2,83 @@
 # FILE: gui/workspace/graph_dock.py
 # =====================================================================
 """
-GraphDock: one graph tab's PyQtGraph canvas. Its curves live in
-view_models.plot.GraphCurves; the dock draws each change to them
-(_on_curves_changed), takes channel drops and hosts the Band RMS cursors,
-the Track cursor and Legend Settings.
+GraphDock: one graph tab's PyQtGraph canvas, the one graph tab class of every
+Analysis kind, the spectrogram's too (dock §1.378, #1204). What it holds lives
+in its view_models.plot.GraphContent (``content``): curves and spectrograms,
+one of them shown. The dock draws each change to it (_on_curves_changed), lists
+the spectrograms it holds beside the canvas for the user to pick the shown one,
+takes channel drops and hosts the Band RMS cursors, the Track cursor and
+Legend Settings. Its ``analysis_kind`` decides what a drop computes, which
+Result set kinds it takes and the ribbon.
+
+Where things are, in file order:
+
+- `_GraphRestore` -- which tools an update puts back after drawing.
+- `GraphDock` class body -- its attributes and signals, each with what it is for.
+- `__init__`, `init_ui` -- content, tab channels, canvas, spectrogram list,
+  and the mixins' own `_init_*`.
+- Drawn state -- `drawn_spectrogram`, `image_item`, `lut_widget`,
+  `color_bar_axis`; log axes (`apply_logarithmic_axes`, `log_x_floor`).
+- What is visible -- `visible_traces`, `shown_traces`, `all_traces`,
+  `drawn_curves` (the Cursor and the Track cursor read the drawn canvas, not the
+  requested content, with one Curve metadata read per image; `forget_curve_metadata`).
+- Drawing -- `_on_curves_changed` (every content change enters here) ->
+  `_update_graph` (reason -> settled image and tools) -> `_draw_all`,
+  `_draw_trace`, `_restore_graph_tools`; spectrogram list, rendering mode, title.
+- Taking curves -- `clear_plot`, `add_curve`, `land_channel`.
+- Viewport clipping and downsampling -- `iter_all_plot_items`,
+  `apply_viewport_clipping`, `resizeEvent`.
+- Dragging the dock's channels out -- `mousePressEvent`, `mouseMoveEvent`.
+
+Behaviour mixed in from sibling modules of gui/workspace: `channel_drop_target`
+(drops in), `band_rms_cursors`, `track_cursor`, `cursor`, `highlight`,
+`legend_settings`, `graph_display` (display settings rebuild).
 """
 
-from dataclasses import replace
 import json
 import uuid
+from dataclasses import replace
+from enum import Enum, auto
 import pyqtgraph as pg
 import numpy as np
-from PySide6.QtWidgets import QVBoxLayout, QApplication
-from PySide6.QtCore import QTimer, Qt, QPoint, QMimeData
+from PySide6.QtWidgets import QHBoxLayout, QApplication, QWidget
+from PySide6.QtCore import QTimer, Qt, QPoint, QMimeData, Signal
 from PySide6.QtGui import QDrag
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Iterable, Mapping, Tuple
 
-from core.units import (
-    UnitPreferences,
-)
 from core.axis_projections import (
-    AxisScreenRule, XAxisDisplay, resolve_log_axis_floor, resolve_x_axis_display,
-    resolve_x_axis_screen_rule,
+    AxisScreenRule, XAxisDisplay, resolve_log_axis_floor,
 )
-from core.block_kinds import KIND_SPECTRUM
+from core.data_block import NVHDataBlock
 from orchestration.channel_drop import PendingDrops
 from orchestration.companion_curves import CompanionCurvesState
+from orchestration.tab_channels import build_tab_channels
+from orchestration.trace_filter import resolve_curve_metadata_sources
+from session.open_tabs import GraphRecipe
+from view_models.cursor import read_curve_metadata
 from view_models.analysis_kinds import (
-    ANALYSIS_ORDERS,
-    ANALYSIS_OVERALL_LEVEL,
     ANALYSIS_SPECTRUM,
     ANALYSIS_TIME,
+    resolve_curve_analysis_kind,
 )
 from core.benchmark import benchmark_step
 from core.evaluation import EvaluationConfig
-from core.data_block import NVHDataBlock
+from gui.workspace.graph_render import (
+    DrawnGraph, GRAPH_LEGEND_CURVE_LIMIT, build_curve_pen, build_graph_canvas, build_graph_title, draw_graph,
+    draw_graph_curve, is_graph_legend_shown, place_graph_x_range,
+)
 from gui.workspace.plot_title import set_plot_title
 from gui.workspace.band_rms_cursors import BandRmsCursorsMixin
 from gui.workspace.cursor import CursorMixin
-from gui.workspace.highlight import HighlightMixin, HighlightSample
-from gui.workspace.legend_settings import LegendSettingsMixin
-from gui.workspace.track_cursor import TrackCursorMixin
-from gui.workspace.plot_area import GRAPH_TOKENS, style_plot_area
-from gui.workspace.channel_drop_target import ChannelDropTargetMixin, CHANNEL_DRAG_MIME
 from gui.workspace.display_prefix_axis import DisplayPrefixAxisItem
+from gui.workspace.graph_display import GraphDisplayMixin, GraphUpdate
+from gui.workspace.highlight import HighlightMixin
+from gui.workspace.legend_settings import LegendSettingsMixin
+from gui.workspace.missing_rows import MissingRowsMixin
+from gui.workspace.track_cursor import TrackCursorMixin
+from gui.workspace.channel_drop_target import ChannelDropTargetMixin, CHANNEL_DRAG_MIME
 from gui.workspace.secondary_axis import SecondaryAxis
-from gui.workspace.workspace_dock import WorkspaceDock
+from gui.workspace.spectrogram_list import SpectrogramList
 from view_models.plot import (
     AcceptOutcome,
     BandRmsBandMoved,
@@ -55,41 +86,93 @@ from view_models.plot import (
     CurvesChange,
     CurvesCleared,
     CurvesReplaced,
-    DisplaySettings,
-    resolve_display_settings,
-    GraphCurves,
-    format_display_unit,
-    HiddenReason,
+    DrawnCurveMetadata,
+    DrawnCurves,
+    DrawnSpectrogram,
+    GraphContent,
     resolve_curve_decimation,
-    resolve_ordinate_quantity,
     RenderingMode,
+    SpectrogramsChanged,
     Trace,
-    resolve_curve_look,
     resolve_rendering_mode,
 )
 
-# The raster carousel's line styles (view_models.plot.LINE_STYLES) as Qt pens.
-# Long dash has no Qt built-in: a custom pattern, in pen widths.
-_QT_LINE_STYLES = {
-    "solid": Qt.PenStyle.SolidLine,
-    "dash": Qt.PenStyle.DashLine,
-    "dot": Qt.PenStyle.DotLine,
-    "dashdot": Qt.PenStyle.DashDotLine,
-    "dashdotdot": Qt.PenStyle.DashDotDotLine,
-}
-_LONG_DASH_PATTERN = [12, 4]
+
+class _GraphRestore(Enum):
+    """The tool restoration an update needs after `_update_graph` draws it."""
+
+    NONE = auto()
+    # A full draw: Band RMS, Cursor Box, Track cursor and the clipping sweep.
+    FULL = auto()
+    # One appended curve: the Track cursor once after the batch, the clipping sweep.
+    APPEND = auto()
+    # The same image, read again (units, legend click): Cursor Box, Track cursor.
+    READOUTS = auto()
+    # The axes moved (log X / log Y): the Track line is placed on them before
+    # the Cursor Box that reads them.
+    AXES = auto()
 
 
 class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, CursorMixin, HighlightMixin,
-                LegendSettingsMixin, WorkspaceDock):
-    """High-performance PyQtGraph canvas sheet widget rendering raw signals time waveforms."""
+                LegendSettingsMixin, MissingRowsMixin, GraphDisplayMixin, QWidget):
+    """The graph tab for every Analysis kind, including spectrograms."""
 
-    # The most drawn curves a dock still gives legend rows. pyqtgraph's
-    # LegendItem re-measures every row on each addItem, so a legend costs
-    # O(N^2) -- and 2000 rows are unreadable anyway (#441).
-    _LEGEND_CURVE_LIMIT = 50
+    # Identifies the dock across asynchronous work and saved state; set by
+    # GraphDock in __init__.
+    dock_id: str
+    # The dock's Analysis kind (view_models.analysis_kinds); set by GraphDock in __init__, and Workspace may re-assign it.
+    analysis_kind: str
+    # The plot the dock draws on; set by GraphDock as it builds its UI.
+    plot_widget: pg.PlotWidget
+    # The dock's Evaluation configuration, saved with its tab; set by GraphDock.
+    evaluation_config: EvaluationConfig
+    # The user-assigned Tab label, or None for the built one.
+    custom_tab_label: Optional[str] = None
+    # The user said "Don't show again" to Auto Refresh's slow-recompute
+    # question on this dock (#1054); saved with its tab.
+    auto_refresh_quiet: bool = False
 
-    def __init__(self, parent=None, app_context=None):
+    # A channel drag dropped on the dock: the list of channel descriptors
+    # (ChannelDropTargetMixin), routed by Workspace.route_channel_drop.
+    sig_channels_dropped = Signal(list)
+    # A Selection dragged out of the Explorer and dropped on the dock: its name.
+    sig_selection_dropped = Signal(str)
+
+    # The dock's own shortcuts for the app-level Cursor / Pin / Highlight
+    # switches; Workspace owns the switches and flips them.
+    sig_cursor_toggle_requested = Signal()
+    sig_cursor_pin_requested = Signal()
+    sig_highlight_toggle_requested = Signal()
+    # The `T` shortcut for the app-level Track cursor switch, likewise owned by Workspace.
+    sig_track_cursor_toggle_requested = Signal()
+
+    # Fired every time this dock ends a change holding more curves than
+    # before: the first curve onto an empty dock, a second/third channel
+    # dropped in, an added curve (once per coalesced batch that added curves).
+    # A Local filter's Channel facet is built from this dock's own traces
+    # (filter_routing.refresh_filter_panel), and that only gets re-run on a
+    # dock-focus or profile-focus change -- a fresh dock is focused while its
+    # model is still None, and a channel added to the focused dock left the
+    # panel on the stale trace count. Workspace re-runs the focus routing on
+    # this signal. Not emitted on later renders (unit change, refresh): those
+    # don't change which channels this dock offers.
+    sig_trace_added = Signal()
+
+    # Fired every time this dock's drawn content or its Trace-filter mask
+    # could have changed: after every drawn change (a mask change via
+    # set_trace_filter, a full model rebuild, a curve removed, a curve appended).
+    # The Evaluation card is the one
+    # listener -- one signal at this chokepoint instead of a recompute call
+    # threaded through every action that can add/remove/hide a curve
+    # (channel drop, live compute, Result Pool load/unload).
+    sig_content_or_mask_changed = Signal()
+    # The user removed a missing channel or result set: the project changed (dock §1.413 b.4).
+    sig_missing_removed = Signal()
+
+    # The most drawn curves a dock still gives legend rows (graph_render).
+    _LEGEND_CURVE_LIMIT = GRAPH_LEGEND_CURVE_LIMIT
+
+    def __init__(self, parent=None, app_context=None, analysis_kind: str = ANALYSIS_TIME):
         super().__init__(parent)
 
         # Handed in at construction rather than discovered by climbing
@@ -113,21 +196,30 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         # actions and the drop router both branch on it. Before it existed they
         # guessed -- from isinstance plus the presence of a run_index, which a
         # spectrum tab and an order tab both satisfy, and from the text of the
-        # bottom axis label.
-        self.analysis_kind: str = ANALYSIS_TIME
+        # bottom axis label. The spectrogram's is one more kind of this same
+        # class (#1204): it decides what a drop computes, not how it is drawn.
+        self.analysis_kind: str = analysis_kind
 
-        # The tachos the channel drops of this dock already read, by file
-        # (`NVHDataBlock.source.file_path`): a Refresh of a channel of such a
-        # file reads no tacho again (#1061).
-        self.held_tachos: Dict[str, NVHDataBlock] = {}
-
-        # Which curves this dock holds (CONTEXT.md "Graph curves", #272): the
-        # PlotModel, the Trace filter mask and the visibility
-        # decision through it, the pen slots, the loaded result sets and
-        # the applied mask key and the Band RMS band. Every change ends in
-        # _on_curves_changed, the only thing here that draws.
-        self.curves = GraphCurves(on_change=self._on_curves_changed)
+        # What this dock holds, its CONTEXT.md "Graph content" (#272, dock
+        # §1.378): the PlotModel, the Trace filter mask and the
+        # visibility decision through it, the pen slots, the applied mask key,
+        # the Band RMS band and the result sets loaded or being read
+        # (content.result_sets: what Load Result Sets, the Result Pool, a
+        # deleted set and the open-tabs capture go through). Content reports enter
+        # _on_curves_changed; _update_graph owns drawing and tool restoration.
+        # What the tab holds as the user decided it, what a Save writes (dock
+        # §1.413): a drop accepted or a set checked changes it at once; what
+        # lands only fills in its channels' details (_on_curves_changed).
+        self.graph_recipe = GraphRecipe()
+        self.content = GraphContent(on_change=self._on_curves_changed)
+        # What the tab holds of its channels -- these curves and the tachos
+        # its drops already read: what a drop, a Refresh,
+        # the capture and a moved file go through.
+        self.tab_channels = build_tab_channels(self.content, self.graph_recipe)
         self.pending_drops = PendingDrops()
+        self._init_missing_rows()
+        # A decision of the Graph recipe may change what the graph shows as missing.
+        self.graph_recipe.watch_changes(lambda: self._update_graph(GraphUpdate.MISSING_ROWS))
         self.companion_curves = CompanionCurvesState()
         # The dock's Evaluation configuration:
         # evaluation algorithm name, parameters, and whether to respect the trace filter.
@@ -137,10 +229,11 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         # ViewBox, range sync and legend entries -- see gui.workspace.secondary_axis.
         # Assigned in init_ui once plot_widget exists.
         self.secondary_axis: Optional[SecondaryAxis] = None
-        # The bottom axis as last drawn (_draw_all): its label, unit and the
-        # scale every curve's X is drawn with (global X axis unit, issue #459).
-        # An append draws with the same one; a change of domain redraws in full.
-        self._x_axis: XAxisDisplay = XAxisDisplay("", "")
+        # The actual canvas state. Requested content may differ while a reference
+        # is loading; tools read this state until a new draw commits (§1.386).
+        self._drawn_graph = DrawnGraph(XAxisDisplay("", ""), [], None)
+        # The drawn image's Curve metadata, read once per curve and field (cursors §1.261 point 8).
+        self._curve_metadata = DrawnCurveMetadata(self._read_curve_metadata)
 
         self._init_band_rms_cursors()
         self._geometry_initialized: bool = False
@@ -149,18 +242,41 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         self.setAcceptDrops(True)
         self.init_ui()
 
+    @property
+    def _x_axis(self) -> XAxisDisplay:
+        return self._drawn_graph.x_axis
+
+    @property
+    def drawn_spectrogram(self) -> Optional[DrawnSpectrogram]:
+        """The spectrogram on the canvas now (None when none is drawn) -- what the tools read."""
+        return self._drawn_graph.spectrogram
+
+    @property
+    def image_item(self) -> pg.ImageItem:
+        """The canvas's image the Shown spectrogram is drawn into (graph_render)."""
+        return self._canvas.image_item
+
+    @property
+    def lut_widget(self) -> pg.HistogramLUTWidget:
+        """The Shown spectrogram's colour bar."""
+        return self._canvas.lut_widget
+
+    @property
+    def color_bar_axis(self) -> DisplayPrefixAxisItem:
+        """The colour bar's axis, in the spectrogram's Display unit."""
+        return self._canvas.color_bar_axis
+
     def init_ui(self):
-        layout = QVBoxLayout(self)
+        """Builds the canvas and the spectrogram list, and starts the cursor, highlight,
+        Track cursor and Legend Settings tools on it."""
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
 
-        self.plot_widget = pg.PlotWidget(
-            axisItems={
-                "bottom": DisplayPrefixAxisItem("bottom", unit_preferences_provider=self._unit_preferences),
-                "left": DisplayPrefixAxisItem("left", unit_preferences_provider=self._unit_preferences),
-                "right": DisplayPrefixAxisItem("right", unit_preferences_provider=self._unit_preferences),
-            }
-        )
-        self.plot_widget.setObjectName("GraphPlot")  # Help figure target
+        # The canvas and its drawing are graph_render's, shared with an exported PNG.
+        canvas = build_graph_canvas(self._unit_preferences)
+        self._canvas = canvas
+        self.plot_widget = canvas.plot_widget
+        self.secondary_axis = canvas.secondary_axis
         # The axes read the log switches through the dock (§1.276), not the
         # library's own log mode; they exist before the switches do.
         for side, x_axis in (("bottom", True), ("left", False), ("right", False)):
@@ -170,16 +286,13 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         # draw then picks the mode its curves need (_apply_rendering_mode).
         self._rendering_mode = (RenderingMode.OPENGL if pg.getConfigOption('useOpenGL')
                                 else RenderingMode.RASTER)
-        style_plot_area(self.plot_widget)
-        self.plot_widget.showGrid(x=True, y=True)
-        self.plot_widget.addLegend(labelTextColor=GRAPH_TOKENS.axis, sampleType=HighlightSample)
-        # PlotItem.addItem/removeItem rebuild the context menu's averaging
-        # parameter list from every curve, O(N^2) for a result set of N (#442).
-        # No curve here carries plot params, so that list is always empty.
-        self.plot_widget.plotItem.updateParamList = lambda: None
-        layout.addWidget(self.plot_widget)
+        layout.addWidget(canvas.widget, 1)
+        # The spectrograms held, beside the canvas: the user picks the one shown
+        # (dock §1.380 b.1). Only a graph holding more than one needs it.
+        self.spectrogram_list = SpectrogramList(self._pick_listed, self.open_legend_settings)
+        self.spectrogram_list.hide()
+        layout.addWidget(self.spectrogram_list)
 
-        self.secondary_axis = SecondaryAxis(self.plot_widget, unit_preferences_provider=self._unit_preferences)
         self._init_cursor()
         self._init_highlight()
         self._init_track_cursor()
@@ -188,30 +301,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         self._track_cursor_refresh.setSingleShot(True)
         self._track_cursor_refresh.setInterval(0)
         self._track_cursor_refresh.timeout.connect(self.refresh_track_cursor)
-        # Connected after PlotItem's own updateLogMode (PlotItem.__init__), so the
-        # hook runs with the ViewBox and the primary curves already switched.
-        ctrl = self.plot_widget.plotItem.ctrl
-        ctrl.logXCheck.toggled.connect(self._on_log_x_toggled)
-        ctrl.logYCheck.toggled.connect(self._on_log_y_toggled)
-
-    def _logarithmic_axes(self) -> Tuple[bool, bool]:
-        """(log X, log Y) as switched in the plot library's menu (Plot Options >
-        Transforms) -- the one place in gui/ that reads those switches (§1.276).
-        The state lives in the menu: it belongs to this graph, survives a replot
-        and a Refresh, and is never saved into the project."""
-        ctrl = self.plot_widget.plotItem.ctrl
-        return ctrl.logXCheck.isChecked(), ctrl.logYCheck.isChecked()
-
-    def x_screen_rule(self) -> AxisScreenRule:
-        """Where a native X (the model's unit) sits on screen right now: the
-        X axis unit scale of the axis as last drawn, then log10 on a
-        Logarithmic axis (§1.276). Everything placed on X goes through it."""
-        return resolve_x_axis_screen_rule(self._x_axis, self._logarithmic_axes()[0])
-
-    def y_screen_rule(self) -> AxisScreenRule:
-        """Where a Y value sits on screen right now: as it is, or its log10 on
-        a Logarithmic Y axis (§1.276)."""
-        return AxisScreenRule(logarithmic=self._logarithmic_axes()[1])
+        self._connect_logarithmic_axes(self._on_log_x_toggled, self._on_log_y_toggled)
 
     def _shown_value_rule(self, *, x_axis: bool) -> AxisScreenRule:
         """Where a value as the axis shows it (the Display unit, no X axis unit
@@ -231,74 +321,39 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         screen, through x_screen_rule / y_screen_rule, everything Spectra itself
         places on the axes -- the library only re-transforms the ViewBox and the
         curves it added. Synchronous on the GUI thread: a few values, no curve
-        data, no disk. Steps that follow the switch belong here, in this order:
-        the secondary axis and its curves, the bottom axis labels, the Band RMS
+        data, no disk. The update protocol restores these in order:
+        the secondary axis and its curves, the axis labels, the Band RMS
         band, the X range, the Track cursor line on its native X, and last the
         Cursor Box that reads all of them. ``reset_x_range`` is False for a
         switch of log Y alone, which keeps the X range as the user left it."""
-        if self.curves.model is None:
-            return
-        # The library asked for an auto range of both axes with the switch; it
-        # would run at the next paint. A log Y switch keeps the X range as it is.
-        kept_x_range = None if reset_x_range else tuple(self.plot_widget.plotItem.vb.viewRange()[0])
-        self.secondary_axis.apply_logarithmic_axes(self.x_screen_rule(), self.y_screen_rule())
-        for side in ("bottom", "left", "right"):
-            self.plot_widget.getAxis(side).update_display_prefix()
-        self.refresh_band_rms_cursors()
-        if reset_x_range:
-            self._place_x_range()
-        else:
-            self.plot_widget.setXRange(*kept_x_range, padding=0)
-        self.refresh_track_cursor()
-        self.refresh_cursor_box()
+        self._update_graph(GraphUpdate.LOG_X if reset_x_range else GraphUpdate.LOG_Y)
 
     def log_x_floor(self) -> Optional[float]:
         """The lower edge of a Logarithmic X axis: the smallest positive X of
         the visible curves (§1.276). The one place it is worked out -- the X
         range and the Band RMS band both clip to it."""
-        return resolve_log_axis_floor(*(trace.x for trace in self.curves.visible.draw))
+        return resolve_log_axis_floor(*(trace.x for trace in self.content.visible.draw))
 
     def _place_x_range(self) -> None:
-        """Put the model's locked X range (native unit, left as it is) on the
-        view through x_screen_rule: scaled to the X axis unit, log10 on a
-        Logarithmic X axis. A lower edge with no screen position there (0 Hz,
-        a negative rpm) becomes the smallest positive X of the visible curves
-        (§1.276); an edge that still has none leaves the range alone."""
-        x_range = self.curves.model.view.x_range
-        if x_range is None:
-            return
-        rule = self.x_screen_rule()
-        low, high = x_range
-        if rule.logarithmic and not rule.has_screen_position(low):
-            floor = self.log_x_floor()
-            if floor is None:
-                return
-            low = floor
-        edges = (rule.to_screen(low), rule.to_screen(high))
-        if all(np.isfinite(edges)) and edges[0] < edges[1]:
-            self.plot_widget.setXRange(*edges)
+        """Put the model's locked X range on the view through x_screen_rule
+        (place_graph_x_range)."""
+        place_graph_x_range(self.plot_widget, self.content.model, self.content.visible, self.x_screen_rule())
 
     @property
     def _legend_shown(self) -> bool:
         """Whether the drawn curves get legend rows. A full draw decides it
-        afresh; an append adds exactly one drawn curve, so _draw_appended
-        redraws in full on the one append that crosses the limit."""
-        return len(self.curves.visible.draw) <= self._LEGEND_CURVE_LIMIT
-
-    def _unit_preferences(self) -> UnitPreferences:
-        if self.app_context is not None and hasattr(self.app_context, "unit_preferences"):
-            return self.app_context.unit_preferences()
-        return UnitPreferences()
+        afresh; the update protocol redraws in full on the append that
+        crosses the limit."""
+        return is_graph_legend_shown(self.content.visible, self._LEGEND_CURVE_LIMIT)
 
     def visible_traces(self) -> List[Trace]:
         """
         This dock's currently drawn curves -- the same visibility decision
         _draw_all() made (Trace filter mask, x-domain fit, third-axis drop),
-        not a second one. The Evaluation card's dock adapter
-        (gui/workspace/evaluation_adapter.py, ADR §1.64 point 3) reads this
-        instead of `_visible`/`_trace_filter` directly.
+        not a second one -- the content's own, which Evaluation reads too
+        (view_models.evaluation.resolve_evaluation_curves, ADR §1.64 point 3).
         """
-        return self.curves.visible_traces()
+        return self.content.visible_traces()
 
     def shown_traces(self) -> List[Trace]:
         """
@@ -308,14 +363,38 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         The toggle lives on the drawn item only: the next redraw shows the
         curve again, and Evaluation keeps reading `visible_traces()`.
         """
-        hidden = {id(trace) for trace, item, _pen in self._highlight_items if not item.isVisible()}
-        return [trace for trace in self.visible_traces() if id(trace) not in hidden]
+        return [trace for trace, item, _pen in self._drawn_graph.curves if item.isVisible()]
 
-    def _follow_legend_toggle(self) -> None:
-        """A legend sample click hid or showed its curve: the Cursor Box and the
-        Track cursor drop it or take it back now, not at the next redraw."""
+    def drawn_curves(self) -> DrawnCurves:
+        """What is on screen, as the Cursor and the Track cursor read it: the actual
+        canvas, never the requested content while a reference is loading (cursors §1.261)."""
+        drawn = self._drawn_graph
+        return DrawnCurves(
+            traces=tuple(self.shown_traces()), spectrogram=drawn.spectrogram,
+            axis_frame=drawn.axis_frame, x_axis=drawn.x_axis, two_axes=self.secondary_axis.is_active,
+            metadata=self._curve_metadata,
+        )
+
+    def forget_curve_metadata(self) -> None:
+        """The Data Pool changed: read the curves' metadata anew and show it in the
+        Cursor Box and the Track table now, without a redraw (cursors §1.261 point 9)."""
+        self._curve_metadata = DrawnCurveMetadata(self._read_curve_metadata)
         self.refresh_cursor_box()
         self.refresh_track_cursor()
+
+    def _read_curve_metadata(self, trace: Trace, fields: Iterable[str]) -> Mapping[str, Tuple[str, str]]:
+        sources = resolve_curve_metadata_sources(
+            getattr(self.app_context, "project_session", None), getattr(self.app_context, "pool", None))
+        if sources is None:
+            return {}
+        schema, identity_context = sources
+        return read_curve_metadata(
+            trace, fields, schema, identity_context.sources_by_path, identity_context.result_set_labels,
+        )
+
+    def _follow_legend_toggle(self) -> None:
+        """Report a legend visibility change without choosing which tools to restore."""
+        self._update_graph(GraphUpdate.LEGEND_VISIBILITY)
 
     def all_traces(self) -> List[Trace]:
         """
@@ -326,129 +405,204 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         thing skipped: it is the one CONTEXT.md calls the Trace filter, not
         the other two structural reasons a curve can't be drawn.
         """
-        return self.curves.all_traces()
+        return self.content.all_traces()
 
     def _on_curves_changed(self, change: CurvesChange) -> None:
-        """The one place a change to self.curves reaches the screen, and the one
+        """The one place a change to self.content reaches the screen, and the one
         place the dock's two signals are emitted -- each once, after the
         drawing is settled. A connected slot can call set_trace_filter
         synchronously, which redraws the whole model; emitting before the draw
         finished let that redraw land and then drew the same curve a second
-        time (every fresh curve twice in the legend)."""
-        if isinstance(change, CurvesCleared):
-            self._draw_cleared()
-            # The curves Evaluation showed rows for are gone (Result Pool
-            # unloading a graph's only result set, S01-1).
-            self.sig_content_or_mask_changed.emit()
-            return
+        time (every fresh curve twice in the legend). What landed fills in
+        the Graph recipe's details first (`GraphRecipe.apply_landed`)."""
+        self.graph_recipe.apply_landed(self.content.channel_records())
+        self._update_graph(change)
+
+    def _update_graph(self, change: CurvesChange | GraphUpdate) -> None:
+        """Own the transition from a reason to a settled image and tools (§1.386).
+
+        Content notifications leave here only after immediate drawing and tool
+        restoration; a reentrant Trace filter therefore sees the committed canvas.
+        A cheap append preserves its deferred Track refresh and clipping sweep.
+        The grey rows of what is missing go on the legend here alone: after a
+        decision of the Graph recipe (`GraphUpdate.MISSING_ROWS`) and after
+        every draw that cleared the canvas (#1295).
+        """
+        if change is GraphUpdate.MISSING_ROWS or self._settle_image(change):
+            self.show_missing()
+
+    def _settle_image(self, change: CurvesChange | GraphUpdate) -> bool:
+        """`_update_graph`'s image and tools for ``change``; whether the canvas
+        was drawn anew (and so cleared)."""
+        if change is GraphUpdate.UNIT_PREFERENCES:
+            for side in ("bottom", "left", "right"):
+                self.plot_widget.getAxis(side).update_display_prefix()
+            self._canvas.color_bar_axis.update_display_prefix()
+            # Rebuilding reports its content change through this same protocol.
+            self.rebuild_with_display_settings(
+                settings=replace(self.content.display_settings, prefs=self._unit_preferences()))
+            self._restore_graph_tools(_GraphRestore.READOUTS)
+            return False
+        if change is GraphUpdate.LEGEND_VISIBILITY:
+            self._restore_graph_tools(_GraphRestore.READOUTS)
+            return False
+        if change in (GraphUpdate.LOG_X, GraphUpdate.LOG_Y):
+            if self.content.model is None:
+                return False
+            kept_x_range = (tuple(self.plot_widget.plotItem.vb.viewRange()[0])
+                            if change is GraphUpdate.LOG_Y else None)
+            self.secondary_axis.apply_logarithmic_axes(self.x_screen_rule(), self.y_screen_rule())
+            for side in ("bottom", "left", "right"):
+                self.plot_widget.getAxis(side).update_display_prefix()
+            self.refresh_band_rms_cursors()
+            if kept_x_range is None:
+                self._place_x_range()
+            else:
+                self.plot_widget.setXRange(*kept_x_range, padding=0)
+            self._restore_graph_tools(_GraphRestore.AXES)
+            return False
+        if change is GraphUpdate.X_AXIS_UNIT:
+            if not self.content.has_curves and self.content.spectrogram_model is None:
+                return False
+            self.plot_widget.enableAutoRange()
+            self._draw_all(False)
+            self._restore_graph_tools(_GraphRestore.FULL)
+            return True
+
+        self._offer_logarithmic_axes()
         if isinstance(change, BandRmsBandMoved):
             self._show_band_rms_readout()
-            return
-        if isinstance(change, CurvesReplaced):
-            with benchmark_step("draw"):
-                self._draw_all(change.first_curve)
+            return False
+        trace_added = False
+        full = False
+        appended = False
+        first_curve = False
+        cleared = isinstance(change, CurvesCleared)
+        if cleared:
+            self._remove_band_rms_cursors()
+            full = True
+        elif isinstance(change, SpectrogramsChanged):
+            model = self.content.spectrogram_model
+            loading = self.content.shown_spectrogram is not None and model is None
+            drawn_model = self._drawn_graph.spectrogram_model
+            if ((model is not None and model is drawn_model)
+                    or (loading and drawn_model is not None)):
+                self._show_title()
+            else:
+                full = True
+        elif isinstance(change, CurvesReplaced):
+            full = True
+            first_curve = change.first_curve
             trace_added = change.curves_added
         elif isinstance(change, CurveAppended):
-            with benchmark_step("draw"):
-                self._draw_appended(change.trace, change.outcome)
             trace_added = True
+            if change.outcome is AcceptOutcome.HIDDEN_MASK:
+                self._show_title()
+            elif (change.outcome is AcceptOutcome.NEEDS_RENDER
+                    or len(self.content.visible.draw) == self._LEGEND_CURVE_LIMIT + 1
+                    or (self._rendering_mode is RenderingMode.RASTER
+                        and resolve_rendering_mode([change.trace]) is RenderingMode.OPENGL)):
+                full = True
+            else:
+                with benchmark_step("draw"):
+                    self._draw_trace(change.trace)
+                    self._show_title()
+                appended = True
         else:
-            raise TypeError(f"unhandled curves change: {change!r}")
-        # May trigger a synchronous re-render of this same model (see the
-        # signal's docstring) -- self.curves already holds the model, so that
-        # nested draw sees the real trace list, not None.
+            raise TypeError(f"unhandled graph update: {change!r}")
+        if full:
+            with benchmark_step("draw"):
+                self._draw_all(first_curve)
+        self._restore_graph_tools(
+            _GraphRestore.FULL if full else _GraphRestore.APPEND if appended else _GraphRestore.NONE)
+        if cleared:
+            self._clear_cursor()
+        self._list_spectrograms()
         if trace_added:
             self.sig_trace_added.emit()
-        # Evaluation's "Respect Trace filter" off (issue #136) must see a curve
-        # the mask hides via all_traces(), so a HIDDEN_MASK append fires too.
         self.sig_content_or_mask_changed.emit()
+        return full
 
-    def _draw_all(self, is_first_trace: bool) -> None:
+    def _restore_graph_tools(self, restoration: _GraphRestore) -> None:
+        """Restore tools in the protocol's order; append keeps Track coalesced."""
+        if restoration is _GraphRestore.NONE:
+            return
+        if restoration is _GraphRestore.APPEND:
+            self._track_cursor_refresh.start()
+            self.apply_viewport_clipping()
+            return
+        if restoration is _GraphRestore.FULL:
+            self.refresh_band_rms_cursors()
+        if restoration is _GraphRestore.AXES:
+            self.refresh_track_cursor()
+        self.refresh_cursor_box()
+        if restoration is not _GraphRestore.AXES:
+            self.refresh_track_cursor()
+        if restoration is _GraphRestore.FULL:
+            self.apply_viewport_clipping()
+
+    def _draw_all(self, is_first_trace: bool = False) -> None:
         """
-        Draw curves.model onto the canvas -- the one place curves, axes, title,
+        Draw content.model onto the canvas -- the one place curves, axes, title,
         locked X range and the secondary axis are put on screen.
 
-        add_curve hands blocks to self.curves, which builds the model.
+        add_curve hands blocks to self.content, which builds the model.
         """
-        model = self.curves.model
-        visible = self.curves.visible
-        view = model.view
-
-        # The secondary ViewBox sits on the PlotItem's scene rather than in
-        # plot_widget.items, so clear() never reaches it. Torn down first, else
-        # curves from the previous plot survive the replot -- most visibly after
-        # a global unit change, which redraws every open tab.
-        self.secondary_axis.teardown()
-        self.plot_widget.clear()
-        self.forget_highlight_items()
-
-        # The one visibility decision (issue #70): mask -> X-domain fit ->
-        # drop a third secondary unit, taken by self.curves. An appended curve
+        # The one visibility decision (issue #70): mask -> AxisFrame fit ->
+        # drop a third secondary unit, taken by self.content. An appended curve
         # is checked against this same result rather than re-deriving a subset.
-        visible_traces = visible.draw
+        visible = self.content.visible
 
-        self._show_title()
-        self._x_axis = self._resolve_x_axis()
-        self.plot_widget.getAxis('bottom').set_quantity(model.x_domain)
-        self.plot_widget.getAxis('left').set_quantity(view.y_quantity)
-        self.plot_widget.setLabel('bottom', self._x_axis.label, self._x_axis.unit)
-        self.plot_widget.setLabel('left', view.y_label, view.y_unit)
-
-        self._apply_rendering_mode(resolve_rendering_mode(visible_traces))
-        for trace in visible_traces:
-            self._draw_trace(trace)
-
-        self._place_x_range()
-
-        self.refresh_band_rms_cursors()
-        self.refresh_cursor_box()
-        self.refresh_track_cursor()
-
-        if self._geometry_initialized:
-            self.apply_viewport_clipping()
+        self.forget_highlight_items()
+        # Picked before drawing: the pens follow the mode. The
+        # previous plot is cleared by draw_graph, secondary axis included --
+        # else its curves survive a replot, e.g. after a global unit change.
+        # A graph holding spectrograms alone has no curve to decide it by.
+        if visible is not None:
+            self._apply_rendering_mode(resolve_rendering_mode(visible.draw))
+        drawn = draw_graph(self._canvas, self.content, self.content.axis_frame, prefs=self._unit_preferences(),
+                           pen_of=self._curve_pen, logarithmic=self._logarithmic_axes(),
+                           legend_limit=self._LEGEND_CURVE_LIMIT)
+        self._drawn_graph = drawn
+        self._curve_metadata = DrawnCurveMetadata(self._read_curve_metadata)
+        for trace, item, pen in drawn.curves:
+            self._remember_drawn(trace, item, pen)
 
         if is_first_trace:
             self.plot_widget.plotItem.showAxis('left')
             self.plot_widget.plotItem.showAxis('bottom')
-            self.plot_widget.showGrid(x=True, y=True)
+
+    def _list_spectrograms(self) -> None:
+        """The spectrogram list: the ones the Trace filter lets through, by
+        their Curve names, the Shown one marked; shown while more than one is held."""
+        listing = self.content.spectrogram_listing()
+        self.spectrogram_list.show_listing(listing.names, listing.shown_row)
+        self.spectrogram_list.setVisible(listing.visible)
+
+    def _pick_listed(self, row: int) -> None:
+        """Pass the picked row to its content owner."""
+        self.content.show_listed_spectrogram(row)
 
     def _draw_trace(self, trace: Trace) -> None:
         """One curve on screen -- primary axis via plot_widget.plot, an
         incompatible unit onto the secondary ViewBox with its own range sync."""
         pen = self._curve_pen(trace)
-
-        # connect='finite' breaks the line at NaN instead of drawing through it.
-        # Order cuts use NaN to mark speeds where the order sits above Nyquist or
-        # below the frequency resolution, and those must read as gaps.
-        x = self.drawn_x(trace.x)
-        if trace.axis != "secondary":
-            item = self.plot_widget.plot(
-                x, trace.y,
-                name=trace.label if self._legend_shown else None, pen=pen,
-                autoDownsample=False, clipToView=False, connect='finite',
-            )
-        else:
-            self.secondary_axis.ensure(
-                format_display_unit(trace.unit), quantity=resolve_ordinate_quantity(trace)
-            )
-            item = self.secondary_axis.add(
-                trace, pen, in_legend=self._legend_shown, x=x,
-                x_rule=self.x_screen_rule(), y_rule=self.y_screen_rule(),
-            )
+        item = draw_graph_curve(self._canvas, trace, pen, x_axis=self._x_axis, in_legend=self._legend_shown,
+                                x_rule=self.x_screen_rule(), y_rule=self.y_screen_rule(),
+                                axis_frame=self.content.axis_frame)
         if item is not None:
-            self.remember_highlight_item(trace, item, pen)
-            # Only a legend sample click shows or hides a drawn item (#1098).
-            item.visibleChanged.connect(self._follow_legend_toggle)
+            self._drawn_graph.curves.append((trace, item, pen))
+            self._remember_drawn(trace, item, pen)
+
+    def _remember_drawn(self, trace: Trace, item: Any, pen: Any) -> None:
+        """What the dock layers on a drawn curve: Highlight, and following a
+        legend sample click -- the only thing that shows or hides a drawn item (#1098)."""
+        self.remember_highlight_item(trace, item, pen)
+        item.visibleChanged.connect(self._follow_legend_toggle)
 
     def _curve_pen(self, trace: Trace) -> Any:
         """The Qt pen ``trace`` is drawn with in the dock's rendering mode."""
-        look = resolve_curve_look(trace.pen, self._rendering_mode, GRAPH_TOKENS.curve_palette)
-        pen = pg.mkPen(color=look.color, width=look.width)
-        if look.style == "longdash":
-            pen.setDashPattern(_LONG_DASH_PATTERN)
-        else:
-            pen.setStyle(_QT_LINE_STYLES[look.style])
-        return pen
+        return build_curve_pen(trace, self._rendering_mode)
 
     def _apply_rendering_mode(self, mode: RenderingMode) -> None:
         """Switch the viewport to ``mode``. Rebuilds the viewport
@@ -460,142 +614,24 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         self.plot_widget.useOpenGL(mode is RenderingMode.OPENGL)
         self._install_hover_viewport_filter()
 
-    def _resolve_x_axis(self) -> XAxisDisplay:
-        """The bottom axis as drawn: read off the dock's X domain rather than
-        whatever the first-plotted curve happened to set, in the global X
-        axis unit (issue #459). A model with no X domain keeps its own labels."""
-        model = self.curves.model
-        if model.x_domain:
-            return resolve_x_axis_display(model.x_domain, self._unit_preferences().x_axis_unit)
-        return XAxisDisplay(model.view.x_label, model.view.x_unit)
-
-    def drawn_x(self, x: np.ndarray) -> np.ndarray:
-        """``x`` (a curve's X in its quantity's own unit) as drawn on screen.
-        The model never holds the rescaled values: the X domain, the Band RMS
-        integration and the Evaluation all keep working in the native unit."""
-        scale = self._x_axis.scale
-        return x if scale == 1.0 else x * scale
-
-    def apply_unit_preferences(self) -> None:
-        """
-        Follow changed global unit preferences: the axes' display prefixes,
-        the curves themselves whatever this dock's Analysis kind,
-        and the Cursor Box.
-
-        The rebuild re-scales from the untouched ``y_raw``
-        (``GraphCurves.rebuild_units``) -- no disk, no DSP, and the frame
-        (title, axes) is preserved rather than reset (a time-record
-        replacement would relabel a spectrum / order-cut dock as a time
-        record while the curve stays put, audit 02/9.1).
-        """
-        # All three are DisplayPrefixAxisItems (init_ui); the secondary Y axis
-        # draws on the "right" one, so it follows here too.
-        for axis_name in ("bottom", "left", "right"):
-            self.plot_widget.getAxis(axis_name).update_display_prefix()
-        self._rebuild_units()
-        self.refresh_cursor_box()
-        self.refresh_track_cursor()
-
-    def _rebuild_units(self) -> None:
-        model = self.curves.model
-        if model is None:
-            return
-        # The model's own analysis_kind has to agree with the dock's: a dock
-        # tagged e.g. "spectrum" over a plain time-built model (no real
-        # spectrum draw ever landed yet) is left alone rather than routed into
-        # a redraw whose view (title, axis labels) belongs to a different
-        # analysis kind.
-        if model.analysis_kind != self.analysis_kind:
-            return
-        self.curves.rebuild_units(self._unit_preferences())
-
-    def apply_x_axis_unit(self) -> None:
-        """Redraw for a changed global X axis unit and let the view range
-        follow the new numbers -- a display rescale, the curves stay put."""
-        if self.curves.model is None:
-            return
-        self.plot_widget.enableAutoRange()
-        self._draw_all(is_first_trace=False)
-
     def _show_title(self) -> None:
         """Put the graph's title up: the one the curves give (view.title) and,
         when something is hidden, why -- after a full draw and after an append,
         whose new curve can change what the title names (#1072)."""
-        model = self.curves.model
-        visible = self.curves.visible
-        view = model.view
-        # Never silently show nothing -- the title is the cheapest
-        # spot to say why. resolve_visible_traces decided *which* reason; the
-        # wording stays here because it needs view.title and the domain name.
-        title = view.title
-        reason = visible.hidden_reason
-        if reason is HiddenReason.MASK:
-            n = visible.total
-            title = f"{view.title} — Filter hid {n} of {n} curves"
-        elif reason is HiddenReason.X_DOMAIN:
-            n = visible.total
-            title = (
-                f"{view.title} — {n} of {n} curves can't be "
-                f"shown against the {model.x_domain or 'current'} axis"
-            )
-        elif reason is HiddenReason.FORMAT:
-            hidden = visible.format_dropped
-            plural = "s" if hidden != 1 else ""
-            title = (
-                f"{view.title} — {hidden} curve{plural} hidden: "
-                f"{'; '.join(visible.format_reasons)}"
-            )
-        elif reason is HiddenReason.THIRD_AXIS:
-            dropped = visible.third_axis_dropped
-            plural = "s" if dropped != 1 else ""
-            title = (
-                f"{view.title} — {dropped} curve{plural} hidden: "
-                f"a third Y-axis unit isn't supported"
-            )
-        if not self._legend_shown:
-            # Worded against the limit, not the count, so it holds as curves are appended.
-            title = f"{title} — legend hidden above {self._LEGEND_CURVE_LIMIT} curves"
-        set_plot_title(self.plot_widget, title)
-
-    def _draw_appended(self, trace: Trace, outcome: AcceptOutcome) -> None:
-        """
-        Draw the one curve self.curves just appended, without redrawing the
-        rest -- order cuts and a channel drop both add curves one at a time in
-        a loop, and a full draw per curve would be O(N^2).
-
-        The curve is held either way (a hidden curve stays in the recipe,
-        §1.28). One the mask hides while others still show is silently
-        skipped; anything that needs the "why hidden" title (mask hid the last
-        one, X domain, third secondary unit) was already re-resolved by
-        self.curves and is drawn in full.
-        """
-        if outcome is AcceptOutcome.HIDDEN_MASK:
-            self._show_title()
-            return
-        # Crossing the legend limit redraws in full, so the legend goes
-        # away whole instead of stopping half-filled; so does a large curve
-        # landing on a raster graph, which must switch it to OpenGL.
-        if (outcome is AcceptOutcome.NEEDS_RENDER
-                or len(self.curves.visible.draw) == self._LEGEND_CURVE_LIMIT + 1
-                or (self._rendering_mode is RenderingMode.RASTER
-                    and resolve_rendering_mode([trace]) is RenderingMode.OPENGL)):
-            self._draw_all(is_first_trace=False)
-            return
-
-        self._draw_trace(trace)
-        self._show_title()
-        # Curves arrive one at a time in a loop; the Track cursor reads every
-        # drawn curve, so it is refreshed once after the loop, not per curve.
-        self._track_cursor_refresh.start()
-
-        if self._geometry_initialized:
-            self.apply_viewport_clipping()
+        set_plot_title(self.plot_widget, build_graph_title(self.content, self._LEGEND_CURVE_LIMIT))
+        title = self.content.spectrogram_title
+        if self.drawn_spectrogram is not None and self.drawn_spectrogram.title != title:
+            self._drawn_graph = replace(
+                self._drawn_graph, spectrogram=replace(self.drawn_spectrogram, title=title))
 
     def _adopt_kind_of(self, block: Optional[Any]) -> None:
         """A spectrum block onto an empty dock makes it a spectrum dock (#454),
         set before drawing so the signals and _display_settings() already see
-        it: the first curve's block decides."""
-        if getattr(block, "kind", None) == KIND_SPECTRUM:
+        it: the first curve's block decides, by the rule its graph's kind is
+        decided by (rebuild_with_first_curve_axes). A graph holding spectrograms keeps
+        its kind: a curve over them never makes it another tab (#1204)."""
+        if (resolve_curve_analysis_kind(getattr(block, "kind", None)) == ANALYSIS_SPECTRUM
+                and not self.content.spectrograms):
             self.analysis_kind = ANALYSIS_SPECTRUM
 
     def clear_plot(self, title: str = ""):
@@ -606,17 +642,8 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         than in plot_widget.items, so clear() alone
         would leave its curves behind.
         """
-        self.curves.clear()
+        self.content.clear()
         set_plot_title(self.plot_widget, title)
-
-    def _draw_cleared(self) -> None:
-        self.secondary_axis.teardown()
-        self.plot_widget.clear()
-        self.forget_highlight_items()
-
-        self._remove_band_rms_cursors()
-        self._clear_cursor()
-        self.refresh_track_cursor()
 
     def add_curve(
         self,
@@ -631,16 +658,16 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         x_quantity: str = "",
         result_set_id: str = "",
     ) -> Trace:
-        """Adds one curve to this dock via self.curves.add_curve (#276).
+        """Adds one curve to this dock via self.content.add_curve (#276).
 
         When empty, the curve puts up the graph's axes and grid; when not
         empty, it is appended. A loop adding
-        many curves wraps itself in self.curves.coalesce_changes(), so the batch draws and
+        many curves wraps itself in self.content.coalesce_changes(), so the batch draws and
         sweeps viewport clipping once.
         """
-        if self.curves.is_empty:
+        if not self.content.has_curves:
             self._adopt_kind_of(block)
-        return self.curves.add_curve(
+        return self.content.add_curve(
             x=x,
             y=y,
             source_label=source_label,
@@ -653,47 +680,15 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
             settings=self._display_settings(),
         )
 
-    def _display_settings(self) -> DisplaySettings:
-        """The one place a dock reads app_context for how its curves are shown;
-        which ribbon config belongs to which kind is resolve_display_settings'
-        (#833). The order cut / Overall Level amplitude is this dock's own
-        View/Amplitude."""
-        ctx = self.app_context
-        return resolve_display_settings(
-            self.analysis_kind,
-            prefs=self._unit_preferences(),
-            spectrum=getattr(ctx, "spectrum_settings", None),
-            order_tracking=getattr(ctx, "order_tracking_settings", None),
-            overall_level=getattr(ctx, "overall_level_settings", None),
-        )
-
-    def rebuild_with_display_settings(
-        self,
-        spectrum_format: Optional[str] = None,
-        amplitude_mode: Optional[str] = None,
-        decibel_scale: Optional[bool] = None,
-    ) -> None:
-        """
-        Re-scales the current PlotModel on the fly from canonical data.
-        Runs synchronously in < 1 ms without re-running FFT or background jobs.
-        The settings are this dock's own (_display_settings); an argument only
-        overrides one of them.
-        """
-        if self.curves.model is None:
-            return
-        analysis_kind = self.analysis_kind
-        settings = self._display_settings()
-        if analysis_kind == ANALYSIS_SPECTRUM:
-            # The caller's amplitude_mode is the spectrum's own here.
-            overrides = {"spectrum_format": spectrum_format,
-                         "spectrum_amplitude_mode": amplitude_mode,
-                         "decibel_scale": decibel_scale}
-            self.curves.rebuild_spectrum_display(replace(
-                settings, **{k: v for k, v in overrides.items() if v is not None}))
-        elif analysis_kind in (ANALYSIS_ORDERS, ANALYSIS_OVERALL_LEVEL):
-            if amplitude_mode is not None:
-                settings = replace(settings, amplitude_mode=amplitude_mode)
-            self.curves.rebuild_amplitude_display(settings)
+    def land_channel(self, descriptor: dict, block: NVHDataBlock, tacho_block=None, *,
+                     only_if_held: bool = False, location=None) -> bool:
+        """The computed waterfall of a dropped channel, in this dock's display
+        settings (``GraphContent.land_spectrogram``); True when it landed.
+        ``location`` is where a reference found in a result set reads its values."""
+        self._clear_cursor()
+        return self.content.land_spectrogram(descriptor, block, self._display_settings(),
+                                             location=location, tacho_block=tacho_block,
+                                             only_if_held=only_if_held) is not None
 
     def iter_all_plot_items(self) -> List[Any]:
         """Every plot item on this dock -- primary axis plus the secondary one.
@@ -750,7 +745,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if not (event.buttons() & Qt.MouseButton.LeftButton) or self.curves.is_empty:
+        if not (event.buttons() & Qt.MouseButton.LeftButton) or not self.content.has_curves:
             super().mouseMoveEvent(event)
             return
 
@@ -758,7 +753,7 @@ class GraphDock(ChannelDropTargetMixin, BandRmsCursorsMixin, TrackCursorMixin, C
             super().mouseMoveEvent(event)
             return
 
-        payload_list = self.curves.channel_drop_descriptors()
+        payload_list = self.content.channel_drop_descriptors()
 
         if not payload_list:
             super().mouseMoveEvent(event)

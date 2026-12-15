@@ -95,13 +95,85 @@ def swap_in_overwrite(final_folder: str, draft_folder: str) -> None:
     same way, so the swap stays reversible until the very last step and no
     reader loses its file mid-read.
     """
+    retire_result_set(final_folder)
+    rename_with_retry(draft_folder, final_folder)
+
+
+def _without_h5(final_folder: str) -> str:
+    """A set's path as its `ResultSetRef.file` names it, without the `.h5` of a format-1 file."""
+    return final_folder[:-len(".h5")] if final_folder.lower().endswith(".h5") else final_folder
+
+
+def retire_result_set(final_folder: str) -> None:
+    """
+    Renames the result set at `final_folder` aside (`<label>.retired`), the
+    first step of both an overwrite and a deletion: the set leaves its name
+    but stays recoverable until the project save that follows has succeeded.
+
+    `final_folder` is a format-2 folder or a format-1 single `.h5` file, with
+    or without the extension. A retired set an earlier crash left behind is
+    cleared first, so a restore can never bring it back in this one's place.
+    Nothing on disk is nothing to retire. Raises OSError when the rename
+    fails -- on Windows, a shard another reader still holds -- with nothing
+    moved.
+    """
+    final_folder = _without_h5(final_folder)
     retired = final_folder + _RETIRED_SUFFIX
-    remove_tree(retired)
+    discard_retired(final_folder)
     if os.path.exists(final_folder):
         rename_with_retry(final_folder, retired)
     elif os.path.exists(final_folder + ".h5"):
         rename_with_retry(final_folder + ".h5", retired + ".h5")
+
+
+def restore_retired_result_set(final_folder: str) -> None:
+    """
+    Renames a set `retire_result_set` moved aside back to `final_folder`,
+    after the save that was to follow failed. Only when nothing occupies
+    `final_folder`, so an unrelated leftover `.retired` never replaces a set
+    that was never moved. Never raises: it runs while the caller is already
+    handling a failure, and a rename that still fails leaves the retired set
+    on disk, not gone.
+    """
+    final_folder = _without_h5(final_folder)
+    retired = final_folder + _RETIRED_SUFFIX
+    try:
+        if label_folder_exists(final_folder):
+            return
+        if os.path.exists(retired):
+            rename_with_retry(retired, final_folder)
+        elif os.path.exists(retired + ".h5"):
+            rename_with_retry(retired + ".h5", final_folder + ".h5")
+    except OSError:
+        pass
+
+
+def move_into_place(final_folder: str, draft_folder: str) -> None:
+    """
+    Renames a staged new set to its own name -- the moment it takes that name.
+
+    Refuses, with FileExistsError, when something already holds the name in
+    either format: another writer (a second Spectra process, the MCP server)
+    may have committed a set of the same label in the meantime, and a new set
+    must never replace one.
+    """
+    if label_folder_exists(final_folder):
+        raise FileExistsError(f"'{final_folder}' already exists; refusing to replace it.")
     rename_with_retry(draft_folder, final_folder)
+
+
+def move_out_of_place(final_folder: str, draft_folder: str) -> None:
+    """
+    Undoes `move_into_place` after the commit that followed it failed, so the
+    name is free again. Touches `final_folder` only when the draft was moved
+    there -- not when the move itself was refused over someone else's set.
+    Never raises.
+    """
+    try:
+        if not os.path.exists(draft_folder) and os.path.isdir(final_folder):
+            rename_with_retry(final_folder, draft_folder)
+    except OSError:
+        pass
 
 
 def restore_retired(final_folder: str, draft_folder: str) -> None:
@@ -118,23 +190,17 @@ def restore_retired(final_folder: str, draft_folder: str) -> None:
     Never raises: it runs while the caller is already handling a failure, and
     a rename that still fails leaves the retired set on disk, not gone.
     """
-    retired = final_folder + _RETIRED_SUFFIX
     try:
         if not os.path.exists(draft_folder) and os.path.isdir(final_folder):
             rename_with_retry(final_folder, draft_folder)
-        if os.path.exists(final_folder) or os.path.exists(final_folder + ".h5"):
-            return
-        if os.path.exists(retired):
-            rename_with_retry(retired, final_folder)
-        elif os.path.exists(retired + ".h5"):
-            rename_with_retry(retired + ".h5", final_folder + ".h5")
     except OSError:
-        pass
+        return
+    restore_retired_result_set(final_folder)
 
 
 def discard_retired(final_folder: str) -> None:
-    """Removes the folder `swap_in_overwrite` retired, once the commit that replaced it has succeeded."""
-    retired = final_folder + _RETIRED_SUFFIX
+    """Removes the set `retire_result_set` moved aside, once the save that followed has succeeded. Never raises."""
+    retired = _without_h5(final_folder) + _RETIRED_SUFFIX
     remove_tree(retired)
     if os.path.exists(retired + ".h5"):
         try:

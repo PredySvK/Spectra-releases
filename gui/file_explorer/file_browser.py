@@ -22,7 +22,7 @@ in English.
 
 import os
 
-from PySide6.QtCore import QDir, QModelIndex, Qt, QPoint
+from PySide6.QtCore import QDir, QModelIndex, QPersistentModelIndex, Qt, QPoint
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -34,7 +34,8 @@ from PySide6.QtWidgets import (
 )
 
 from io_modules.measurement_files import SUPPORTED_EXTENSIONS, canonical_path, has_measurement_suffix
-from io_modules.import_template import read_builtin_templates, read_library_templates
+from io_modules.project_store import project_identity
+from io_modules.import_template import read_offered_templates
 from gui.appearance import APP_TOKENS
 
 
@@ -64,7 +65,7 @@ class BrowserFileSystemModel(QFileSystemModel):
         super().__init__(parent)
         self.app_context = app_context
         self._pool_paths: set = set()
-        self._project_folder: str = ""
+        self._project_folder_spellings: frozenset = frozenset()
 
     def refresh_project_state(self):
         """
@@ -77,7 +78,12 @@ class BrowserFileSystemModel(QFileSystemModel):
         self._pool_paths = set(self.app_context.pool.source_lookup())
 
         session = self.app_context.project_session
-        self._project_folder = canonical_path(os.path.dirname(session.path)) if session.path else ""
+        # The folder as the project was opened (Z:\...) and where it really is
+        # (\\server\...), resolved once here: data() runs on every repaint and
+        # must not ask a network share per row (#1144).
+        folder = os.path.dirname(os.path.abspath(session.path)) if session.path else ""
+        self._project_folder_spellings = (
+            frozenset({canonical_path(folder), project_identity(folder)}) if folder else frozenset())
         # Repainting the rows is the panel's job (refresh -> viewport().update()):
         # QFileSystemModel fills rows lazily, so there is no valid range to name
         # here -- the old dataChanged(index(0,0), ...) pointed at the first drive.
@@ -85,13 +91,25 @@ class BrowserFileSystemModel(QFileSystemModel):
     def is_in_pool(self, path: str) -> bool:
         return canonical_path(path) in self._pool_paths
 
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+    def is_project_folder(self, path: str) -> bool:
+        """
+        Whether `path` is the open project's folder, reached either the way the
+        project was opened or by where it really is -- a mapped drive and its
+        UNC path, a symlink and its target (#1144).
+        """
+        return canonical_path(path) in self._project_folder_spellings
+
+    def data(
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ):
         if role == Qt.ItemDataRole.ForegroundRole and index.isValid():
             path = canonical_path(self.filePath(index))
 
             if path in self._pool_paths:
                 return QBrush(QColor(APP_TOKENS.pool_in))
-            if self._project_folder and path == self._project_folder:
+            if self.is_project_folder(path):
                 return QBrush(QColor(APP_TOKENS.pool_project_folder))
             if os.path.basename(path).lower() in METADATA_FILE_NAMES:
                 return QBrush(QColor(APP_TOKENS.pool_metadata))
@@ -100,7 +118,7 @@ class BrowserFileSystemModel(QFileSystemModel):
             path = canonical_path(self.filePath(index))
             if path in self._pool_paths:
                 return "Already in the Data Pool"
-            if self._project_folder and path == self._project_folder:
+            if self.is_project_folder(path):
                 return "This project's folder"
 
         return super().data(index, role)
@@ -219,7 +237,7 @@ class FileBrowserPanel(QWidget):
         template_actions = {}
         template_menu = menu.addMenu("🧩 Add with template…")
         # The library is a handful of small files the user just asked to choose from (§1.137).
-        templates = read_builtin_templates() + read_library_templates()
+        templates = read_offered_templates()
         for template in templates:
             template_actions[template_menu.addAction(template.name)] = template
         template_menu.addSeparator()
@@ -278,7 +296,7 @@ class FileBrowserPanel(QWidget):
             if not samples:
                 return
         from gui.dialogs.import_template_wizard import TemplateWizardDialog
-        dialog = TemplateWizardDialog(self, samples, self.data_pool.job_runner)
+        dialog = TemplateWizardDialog(self, samples, self.data_pool.project_jobs.current)
         if dialog.exec() == TemplateWizardDialog.DialogCode.Accepted and dialog.saved_template:
             self._add_paths(directories + measurements, import_templates=(dialog.saved_template,))
 

@@ -39,10 +39,10 @@ class UnvChannelExplorer(QWidget):
     def __init__(self, app_context, data_pool, parent=None, *,
                  filter_panel=None, focused_dock=None,
                  result_content_handler=None,
-                 refresh_and_apply_for_focused_dock=None, job_runner):
+                 refresh_and_apply_for_focused_dock=None, project_jobs):
         super().__init__(parent)
         self.app_context = app_context
-        self.job_runner = job_runner
+        self.project_jobs = project_jobs
         # The one owner of what the pool holds (#240). Built by the composition
         # root before this panel, because all three tabs below call it.
         self.data_pool = data_pool
@@ -77,7 +77,8 @@ class UnvChannelExplorer(QWidget):
             result_content_handler=self.result_content_handler,
             refresh_and_apply_for_focused_dock=self._refresh_and_apply_for_focused_dock,
         )
-        self.selections_panel = MeasurementSelectionsPanel(self.app_context, self.job_runner, self)
+        self.selections_panel = MeasurementSelectionsPanel(
+            self.app_context, self.project_jobs, self)
 
         # The block palette. Built here so it is tabbed alongside the two data
         # views, but only shown while the ribbon's Workflow tab is active

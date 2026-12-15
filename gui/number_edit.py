@@ -59,6 +59,10 @@ class NumberEdit(QLineEdit):
         typed = parse_number_text(text)
         return self._number if typed is None else typed
 
+    def has_typed_text(self) -> bool:
+        """Whether the text is not the number last shown: typed and not yet committed."""
+        return self.text().strip() != self._shown
+
     def _on_editing_finished(self) -> None:
         typed = self.number()
         if typed != self._number or self.text() != self._shown:

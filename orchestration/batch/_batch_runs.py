@@ -7,7 +7,7 @@ the caller asks the user first and says `wait` or not:
 
 - `wait` while a Batch run computes or waits: the new one goes to the end of
   the line, whole;
-- otherwise the running one is interrupted (its job ends SUPERSEDED and writes
+- otherwise the running one is superseded (its job ends SUPERSEDED and writes
   nothing), every waiting one is dropped, and the new one starts at once.
 
 This is not a second job runner: it holds only what has not been handed to the
@@ -37,13 +37,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, Optional, Sequence, TYPE_CHECKING
 
 from core.jobs import CancelToken, JobState
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner
 from ._chains import (
-    _PROJECT_CHANGED_WHY, _SUPERSEDED_WHY, WorkflowChainBatch, _ProjectStamp, _report_unstarted,
+    _PROJECT_CHANGED_WHY, WorkflowChainBatch, _ProjectStamp, _report_unstarted,
     build_upcoming_result_sets, resolve_upcoming_overwrites, run_chain_batches,
 )
 from ._overwrite import NOTE_COMPUTING, NOTE_WAITING, UpcomingResultSet, UpcomingTarget
-from ._workflow_run import BatchOutcome, supersede_running_batch
+from ._workflow_run import STOPPED_WHY, BatchOutcome, stop_running_batch
 
 #: Why a waiting run never started when the user cancelled it in the Jobs panel.
 _CANCELLED_WHY = "cancelled while it waited"
@@ -59,12 +59,15 @@ class _Series:
     session: "ProjectSession"
     started_under: _ProjectStamp
     compression: Any
+    cache_lookup: bool
     on_started: Optional[Callable[[], None]]
     on_finished: Optional[Callable[[BatchOutcome], None]]
     key: int = 0
     cancel: CancelToken = field(default_factory=CancelToken)
     unended: Deque[int] = field(default_factory=deque)
     ended: set = field(default_factory=set)
+    stopped_as: JobState = JobState.SUPERSEDED     # how its runs end once its token is cancelled
+    owner: Optional[JobOwner] = None    # the project's Job owner when it started; its runs run under it
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -113,11 +116,13 @@ class BatchRuns:
     hears every change of `waiting`.
     """
 
-    def __init__(self, job_runner: JobRunner, *,
+    def __init__(self, project_owner: Callable[[], JobOwner], *,
                  on_message: Optional[Callable[[str], None]] = None,
                  on_finished: Optional[Callable[[BatchOutcome], None]] = None,
                  on_waiting_changed: Optional[Callable[[], None]] = None):
-        self._job_runner = job_runner
+        # The Job owner of the project open now (background-work §1.412): a
+        # series runs under the one open when it starts.
+        self._project_owner = project_owner
         self._on_message = on_message
         self._on_finished = on_finished
         self._on_waiting_changed = on_waiting_changed
@@ -194,10 +199,11 @@ class BatchRuns:
         """
         if self.busy:
             self._say("SYSTEM: Batch runs interrupted.")
-        self._interrupt()
+        self._interrupt(JobState.INTERRUPTED)
 
     def start(self, chains: Sequence[WorkflowChainBatch], session: "ProjectSession", *, wait: bool,
-              compression=None, on_started: Optional[Callable[[], None]] = None,
+              compression=None, cache_lookup: bool = False,
+              on_started: Optional[Callable[[], None]] = None,
               on_finished: Optional[Callable[[BatchOutcome], None]] = None) -> None:
         """
         Start a planned Batch run: at once, or behind the others when `wait` and
@@ -210,13 +216,15 @@ class BatchRuns:
 
         A series with nothing runnable reports its runs at once and touches
         neither the running Batch run nor the waiting ones (§1.264).
+        `cache_lookup` is the `use_result_cache_lookup` setting at the click
+        (`run_chain_batches`).
         """
-        series = _Series(tuple(chains), session, _ProjectStamp.of(session), compression,
+        series = _Series(tuple(chains), session, _ProjectStamp.of(session), compression, cache_lookup,
                          on_started, on_finished, key=next(self._keys))
         if not any(chain.batch.runnable for chain in series.chains):
             if on_started is not None:
                 on_started()
-            run_chain_batches(series.chains, session, self._job_runner, compression=compression,
+            run_chain_batches(series.chains, session, self._project_owner(), compression=compression,
                               on_message=self._on_message,
                               on_finished=lambda outcome: self._report(series, outcome))
             return
@@ -228,8 +236,13 @@ class BatchRuns:
         self._interrupt()
         self._submit(series)
 
-    def _interrupt(self) -> None:
-        """Stop the running Batch run and drop every waiting one, and the action waiting for them."""
+    def _interrupt(self, state: JobState = JobState.SUPERSEDED) -> None:
+        """
+        Stop the running Batch run and drop every waiting one, and the action
+        waiting for them. `state` is how each of their runs ends, in the Jobs
+        panel and the log alike: SUPERSEDED by a newer run, or INTERRUPTED by
+        the user (#1294).
+        """
         if self._when_idle is not None:
             self._when_idle = None
             self._say("SYSTEM: The action that waited for the Batch runs was dropped -- they were interrupted.")
@@ -242,10 +255,11 @@ class BatchRuns:
             # The token keeps its chains not yet submitted from starting; the
             # slot stops its job. `run_batch` empties the slot again before the
             # new run opens a draft (§1.71).
+            running.stopped_as = state
             running.cancel.cancel()
-            supersede_running_batch(self._job_runner)
+            stop_running_batch(running.owner, state)
         for series in dropped:
-            _report_unstarted(series.chains, JobState.SUPERSEDED, _SUPERSEDED_WHY,
+            _report_unstarted(series.chains, state, STOPPED_WHY[state],
                               lambda outcome, series=series: self._report(series, outcome))
 
     def _submit(self, series: _Series) -> None:
@@ -258,9 +272,10 @@ class BatchRuns:
         series.plan_report_order()
         if series.on_started is not None:
             series.on_started()
-        run_chain_batches(series.chains, series.session, self._job_runner, compression=series.compression,
-                          on_message=self._on_message, on_finished=lambda outcome: self._finished(series, outcome),
-                          cancel=series.cancel)
+        series.owner = self._project_owner()
+        run_chain_batches(series.chains, series.session, series.owner, compression=series.compression,
+                          cache_lookup=series.cache_lookup, on_message=self._on_message, on_finished=lambda outcome: self._finished(series, outcome),
+                          cancel=series.cancel, cancelled_as=lambda: series.stopped_as)
 
     def _finished(self, series: _Series, outcome: BatchOutcome) -> None:
         index = series.take_ended()

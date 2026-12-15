@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.import_template import ImportTemplate
+from gui.dialogs.import_template_dialog import ask_replace_in_library
 from gui.dialogs.import_template_wizard import TemplateWizardDialog
 from io_modules.import_template import (
     delete_library_template,
@@ -41,7 +42,7 @@ from io_modules.import_template import (
     resolve_library_file,
     write_template_file,
 )
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner
 
 _BUILTIN_MARK = "built-in"
 _PROJECT_MARK = "this project"
@@ -57,13 +58,13 @@ class ImportTemplateLibraryDialog(QDialog):
     so a copy edited while it is open is listed and exported as edited (#1092).
     """
 
-    def __init__(self, parent, job_runner: JobRunner, *, library_folder=None,
+    def __init__(self, parent, owner: JobOwner, *, library_folder=None,
                  resolve_project_templates: Optional[Callable[[], Mapping[str, ImportTemplate]]] = None,
                  edit_project_template: Optional[Callable[[str], None]] = None):
         super().__init__(parent)
         self.setWindowTitle("Import templates")
         self.resize(560, 420)
-        self.job_runner = job_runner
+        self._owner = owner      # the wizards opened from here live below it
         self.library_folder = library_folder
         self.edit_project_template = edit_project_template
         self.resolve_project_templates: Callable[[], Mapping[str, ImportTemplate]] = (
@@ -151,12 +152,12 @@ class ImportTemplateLibraryDialog(QDialog):
     def edit_template(self, sample_paths: Sequence[str]) -> TemplateWizardDialog:
         """Opens the wizard on the samples with the selected template loaded (not yet shown)."""
         return TemplateWizardDialog(
-            self, sample_paths, self.job_runner, library_folder=self.library_folder,
+            self, sample_paths, self._owner, library_folder=self.library_folder,
             builtin_names=self._builtin_names, template=self.selected_template())
 
     def new_template(self, sample_paths: Sequence[str]) -> TemplateWizardDialog:
         """Opens the wizard on the samples with no template loaded (not yet shown)."""
-        return TemplateWizardDialog(self, sample_paths, self.job_runner, library_folder=self.library_folder,
+        return TemplateWizardDialog(self, sample_paths, self._owner, library_folder=self.library_folder,
                                   builtin_names=self._builtin_names)
 
     def export_template(self, path) -> str:
@@ -244,11 +245,8 @@ class ImportTemplateLibraryDialog(QDialog):
         except ValueError as error:
             self._report(str(error))
             return
-        if resolve_library_file(name, self.library_folder).exists():
-            answer = QMessageBox.question(
-                self, "Import templates", f"Your library already has a template '{name}'. Replace it?")
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+        if not ask_replace_in_library(self, "Import templates", name, self.library_folder):
+            return
         self._report(self.import_template(path), "Imported into your library.")
 
     def _ask_delete(self) -> None:

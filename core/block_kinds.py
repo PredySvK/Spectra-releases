@@ -173,6 +173,12 @@ def spec_for(kind: str) -> KindSpec:
         ) from None
 
 
+def is_map_kind(kind: str) -> bool:
+    """Whether `kind` is a map over two axes -- a spectrogram -- not a curve
+    (results §1.379); ValueError for a kind not registered."""
+    return len(spec_for(kind).axis_quantities) == 2
+
+
 def validate(block: Any) -> None:
     """
     Raises ValueError unless `block` is a coherent member of its own kind.

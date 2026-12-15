@@ -3,24 +3,18 @@
 # =====================================================================
 """
 Every command that changes which project is open (ARCHITECTURE_DECISIONS
-§1.78).
-
-`ProjectDocumentHandler` owns what were four modules until #236:
-
-  * `project_actions.py` -- New / Open / Save / Save As / Open recent, plus the
-    unsaved-work prompt and the window refresh they all end with;
-  * `app_startup.py` -- which of the two views the window opens on;
-  * `open_metadata_editor.py` -- the metadata schema editor, which needs a
-    project file to store the schema in;
-  * `select_data_directory.py` -- the Project tab's "add a measurement folder"
-    browser.
+§1.79, §1.410): New / Open / Save / Save As / Open recent with the unsaved-work
+prompt, which view the window opens on and the Project tab's "add a
+measurement folder" browser.
 
 They are one handler because all of it changes the same one thing -- which
 project is open and what is in it -- and every one of those changes has to
 bring the same window back in line afterwards: the title, the recent list, the
-Result Pool, the Workflow panel. That tail is `refresh_project_ui`, and a cut
-between a "document" handler and a "schema" handler would have run straight
-through it.
+Result Pool, the Workflow panel. That tail is `refresh_project_ui`. The
+metadata schema editor and the Import template library change what the open
+project says about its measurements, not which project is open; they are
+`MetadataSchemaHandler` (`gui/handlers/metadata_schema.py`), which gets
+`refresh_project_ui` as a callable.
 
 `ask_for_project_path` stays a module function (#227, spec #148): it takes an
 app context and a Qt parent, and three other areas (filter routing, batch runs,
@@ -35,24 +29,37 @@ rather than as the objects behind them: their owners (`welcome_page`,
 there is no object to hand over at construction time. Data Pool restoration is
 owned directly by this handler because all of its dependencies already exist.
 
-All internal documentation strings and variable labels are standardly written
-in English.
+Where things are, in file order (the class sections are `# ====` banners):
+
+- Module functions -- `ask_for_project_path`, `ensure_project_saved`, Save As
+  helpers.
+- `ProjectDocumentHandler`:
+  - THE SHARED TAIL -- `confirm_discarding_unsaved`, `refresh_title`,
+    `refresh_project_ui`, `bind_project_session` (what every write calls back),
+    `bind_run_finished`, `load_project_pool`, `try_open_dropped_path`.
+  - DOCUMENT COMMANDS -- `new_project`, `open_project` (both through
+    `orchestration.project_swap.run_project_swap`).
+  - PROJECT SWAP STEPS -- this window's `ProjectSwapSteps` (documented on the
+    protocol); then `save_project`, `save_project_as` and this window's
+    `SaveAsSteps` (progress dialogs, result-set question); `open_recent_project`.
+  - STARTUP -- `run_startup`.
+  - DATA FOLDERS -- `select_data_directory`.
 """
 
 import os
-from typing import Optional
+from contextlib import nullcontext
+from typing import Callable, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
 
-from core.jobs import job_step
 from core.project_model import PROJECT_EXTENSION, PROJECT_FORMAT_VERSION, NVHProject
 from gui.project_claim import ProjectClaim, activate_holder
-from gui.dialogs.metadata_editor_dialog import MetadataEditorDialog
-from gui.handlers.batch_run import confirm_leaving_batch_runs
+from gui.handlers.batch_run import ask_leaving_batch_runs
+from gui.job_owner import QtDialogPort
 from io_modules.measurement_files import SUPPORTED_EXTENSIONS, holds_measurement_suffix
-from io_modules.channel_pairing import read_project_channel_pairing
-from orchestration.data_pool import save_metadata_schema
+from orchestration.channel_pairing import run_channel_pairing_read
+from orchestration.job_owner import ProjectJobOwner, WorkKind
 from orchestration.project_swap import run_project_swap
 from orchestration.recent_projects import run_recent_project_check
 from orchestration.project_folder import run_save_as
@@ -63,11 +70,10 @@ PROJECT_FILTER = f"NVH Project (*{PROJECT_EXTENSION});;All Files (*.*)"
 # the moment it is added there, instead of staying hidden behind a stale string.
 _NAME_FILTER = f"Supported NVH Files ({' '.join(SUPPORTED_EXTENSIONS)});;All Files (*.*)"
 
-# One read of channel_pairing.xlsx per purpose ("open", "editor"): a
-# newer job for the same purpose supersedes the older, the other purposes' stay.
-_PAIRING_SLOT = "project_document.channel_pairing"
-# The ribbon's recent-project check; a refresh supersedes the one still running.
-_RIBBON_RECENT_SLOT = "project_document.recent_check"
+# The ribbon's recent-project check; a refresh replaces the one still running.
+# It runs under the open project's owner: every New or Open re-populates the
+# list and starts a new check, so the outgoing one is not wanted anyway.
+_RIBBON_RECENT_CHECK = WorkKind("ribbon recent check", replaces=True)
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +140,11 @@ def ensure_project_saved(app_context, parent_widget) -> bool:
         return False
 
 
+def _nothing_to_keep() -> bool:
+    """Leaving keeps nothing: no unsaved work, or the user chose Discard."""
+    return True
+
+
 def _format_size(size_bytes: int) -> str:
     """A byte count the way the Save As question shows it ("3.2 GB")."""
     size = float(size_bytes)
@@ -162,15 +173,17 @@ def _default_directory(app_context) -> str:
 class ProjectDocumentHandler:
     """
     The one owner of "which project is open": the Project ribbon tab's document
-    commands, the startup view, the metadata schema editor and the data-folder
-    browser. See the module docstring for why they are
+    commands, the startup view and the data-folder browser (ADR §1.79, §1.410,
+    ticket #236). See the module docstring for why they are
     one class.
     """
 
     def __init__(self, app_context, project_ribbon_tab, workspace, explorer_panel,
                  filter_panel, filter_routing, workflow_view,
                  log_panel, data_pool, parent_widget, *, show_welcome, show_workspace,
-                 set_titlebar_text, job_runner, show_x_axis_unit=None, batch_runs=None):
+                 set_titlebar_text, job_runner, show_x_axis_unit=None, batch_runs=None,
+                 project_jobs: ProjectJobOwner,
+                 dialogs: Optional[QtDialogPort] = None):
         self.app_context = app_context
         # The window's Batch runs (`WorkflowRunBridge`): New / Open / Save As
         # ask Wait / Interrupt / Cancel while one computes or waits (#968).
@@ -193,12 +206,24 @@ class ProjectDocumentHandler:
         # The Settings window's Units/X axis unit choice, re-synced to whichever
         # project is open (issue #459); None for a caller with no Settings window.
         self.show_x_axis_unit = show_x_axis_unit
-        # Reads channel_pairing.xlsx off the GUI thread.
+        # What the Save As progress watches move (`job_changed`); its jobs
+        # run under the project's Job owner.
         self.job_runner = job_runner
+        # The Job owner of the project as opened: the channel_pairing.xlsx
+        # read and the recent-list check are its work, and the project swap
+        # replaces it (background-work §1.412 b.3). The window shares one.
+        self.project_jobs = project_jobs
+        # The window's DialogPort (gui/job_owner.py): Save As holds it while it
+        # waits for the Tab cache, so nothing deferred runs meanwhile. None
+        # for a caller with no window.
+        self.dialogs = dialogs
         # The Save As progress dialogs while they run (show_listing_progress,
         # show_copy_progress).
         self._listing_progress = None
         self._copy_progress = None
+        # The project's owner at the Save As click: what its listing asks
+        # after waits for open dialogs and is dropped once that project ends.
+        self._save_as_owner = self.project_jobs.current
         # Marks the open project as taken for other Spectra processes (#546).
         self.claim = ProjectClaim()
         self.claim.activation_requested.connect(self._raise_window)
@@ -209,11 +234,25 @@ class ProjectDocumentHandler:
 
     def confirm_discarding_unsaved(self, action_label: str) -> bool:
         """
-        Offers to save before an action that would drop the current project.
+        Offers to save before an action that would drop the current project,
+        and saves at once if asked to.
 
         Returns False only when the user backs out entirely. A failed save also
         returns False, so nothing is discarded on the strength of a save that did
         not actually happen.
+        """
+        keep = self.ask_discarding_unsaved(action_label)
+        return keep is not None and keep()
+
+    def ask_discarding_unsaved(self, action_label: str) -> Optional[Callable[[], bool]]:
+        """
+        Offers to save before an action that would drop the current project.
+
+        Returns the step that keeps the work -- the save, or nothing -- for the
+        action to run once its last question is answered, so Cancel on a
+        later one leaves everything as it was (background-work §1.412 b.9).
+        The step returns False when the save did not happen. None: the user
+        backed out.
         """
         context = self.app_context
         session = context.project_session
@@ -231,7 +270,7 @@ class ProjectDocumentHandler:
                 f"Save it as a project file before {action_label}?"
             )
         else:
-            return True
+            return _nothing_to_keep
 
         answer = QMessageBox.question(
             self.parent_widget,
@@ -244,10 +283,20 @@ class ProjectDocumentHandler:
         )
 
         if answer == QMessageBox.StandardButton.Cancel:
-            return False
+            return None
         if answer == QMessageBox.StandardButton.Discard:
-            return True
-        return self.save_project()
+            return _nothing_to_keep
+        return self._save_before_leaving
+
+    def _save_before_leaving(self) -> bool:
+        """
+        Save, before New or Open: an Untitled project asks where, but not about
+        the Batch runs -- New and Open asked that already.
+        """
+        if self.app_context.project_session.has_file:
+            return self.save_project()
+        chosen = ask_for_project_path(self.app_context, self.parent_widget)
+        return bool(chosen) and self._run_save_as(chosen)
 
     def _raise_window(self) -> None:
         """Brings this window to the front when another launch asks for its project."""
@@ -280,7 +329,7 @@ class ProjectDocumentHandler:
             recent = context.recent_projects()
             self.project_ribbon_tab.populate_recent(recent)
             run_recent_project_check(
-                self.job_runner, recent, slot_key=_RIBBON_RECENT_SLOT,
+                self.project_jobs.current, _RIBBON_RECENT_CHECK, recent,
                 on_checked=self.project_ribbon_tab.mark_recent_checked,
             )
 
@@ -358,8 +407,7 @@ class ProjectDocumentHandler:
     def load_project_pool(self) -> None:
         """Restore the stored pool snapshot, then refresh its roots in the background."""
         context = self.app_context
-        recovered = context.restore_pool_from_project()
-        self.explorer_panel.rebuild_tree_view()
+        recovered = self.data_pool.restore_from_project()
         if recovered:
             context.log(f"POOL: Restored {recovered} measurement(s) from the project.")
 
@@ -383,16 +431,23 @@ class ProjectDocumentHandler:
     # =========================================================================
 
     def new_project(self) -> bool:
+        """Replaces the open project by a new Untitled one, after the unsaved-work and batch-run questions."""
         # No parameters: a button's clicked(bool) would otherwise land in one.
         return self._start_untitled_project()
 
     def _start_untitled_project(self, data_folder: Optional[str] = None) -> bool:
-        """New, or a dropped `data_folder` that joins the new project's Data Pool (#772)."""
-        if not self._confirm_leaving_batch_runs(
-                "start a new project", lambda: self._start_untitled_project(data_folder=data_folder)):
+        """
+        New, or a dropped `data_folder` that joins the new project's Data Pool
+        (#772). Every question is answered before anything is done (NEW-5).
+        """
+        leave = self._ask_leaving_batch_runs(
+            "start a new project", lambda: self._start_untitled_project(data_folder=data_folder))
+        if leave is None:
             return False
-        if not self.confirm_discarding_unsaved("starting a new project"):
+        keep = self.ask_discarding_unsaved("starting a new project")
+        if keep is None or not keep():
             return False
+        leave()
         return run_project_swap(self, data_folder=data_folder)
 
     def open_project(self, project_path: str = "") -> bool:
@@ -401,12 +456,15 @@ class ProjectDocumentHandler:
 
         The data folders are re-indexed on open, so anything added, renamed or
         removed while the project was closed is reported rather than discovered
-        later as a missing file.
+        later as a missing file. Every question -- Wait / Interrupt, "Save
+        changes?", which file -- is answered before anything is done: the save
+        and the Interrupt run after the last one (NEW-5).
         """
-        if not self._confirm_leaving_batch_runs(
-                "open another project", lambda: self.open_project(project_path)):
+        leave = self._ask_leaving_batch_runs("open another project", lambda: self.open_project(project_path))
+        if leave is None:
             return False
-        if not self.confirm_discarding_unsaved("opening another project"):
+        keep = self.ask_discarding_unsaved("opening another project")
+        if keep is None:
             return False
 
         context = self.app_context
@@ -422,6 +480,9 @@ class ProjectDocumentHandler:
             context.log(f"PROJECT: {os.path.basename(project_path)} is already open in another "
                         f"Spectra window; switched to it.")
             return False
+        if not keep():
+            return False
+        leave()
 
         # Only the stored project is read here; the data folders are re-read in
         # the background by load_project_pool (audit 02, S6/6.1 -- indexing them
@@ -443,10 +504,16 @@ class ProjectDocumentHandler:
         )
         self.app_context.log(f"PROJECT: Failed to open {project_path}: {error}")
 
-    def cancel_scan(self) -> None:
-        # Any running scan belongs to the outgoing project. A restored pool's
-        # refresh would supersede it, but there may be no roots to refresh.
-        self.data_pool.cancel()
+    def end_project_jobs(self) -> None:
+        # Everything the outgoing project runs ends with its Job owner, and
+        # nothing of it lands in the incoming one -- the same file opened
+        # again included (AS06). Every New or Open is a new owner.
+        self.project_jobs.replace()
+        self.data_pool.start_project()
+        # The watcher follows the incoming pool once it is restored (NEW-1).
+        watcher = getattr(self.explorer_panel, "watcher", None)
+        if watcher is not None:
+            watcher.stop()
 
     def close_analysis_tabs(self) -> None:
         # Never marks the project dirty (#640): the tabs belong to the outgoing one.
@@ -454,12 +521,7 @@ class ProjectDocumentHandler:
             self.workspace.close_all_tabs()
 
     def empty_data_pool(self) -> None:
-        # The pool is the open project's working set, so it goes with the project.
-        # Left standing, it showed the previous project's measurements against a
-        # project that has no entry for any of them -- no test setup, no metadata,
-        # no unit corrections -- and a Save As would have written that empty
-        # project beside a full-looking tree.
-        self.app_context.pool.clear_pool()
+        self.data_pool.empty()
 
     def install_project(self, project_path: Optional[str], project: Optional[NVHProject]) -> None:
         context = self.app_context
@@ -468,13 +530,20 @@ class ProjectDocumentHandler:
             session.new_project()
             context.log("PROJECT: Started a new untitled project.")
             return
-        session.install_project_file(project_path, project)
+        # open_project made sure no other window holds the project, so this
+        # window is its writer (mcp-gui-host §1.360 b.6).
+        session.install_project_file(project_path, project, may_write=True)
         context.remember_project(project_path)
-        self._read_channel_pairing("open", self._keep_channel_pairs)
+        run_channel_pairing_read(session, self.project_jobs.current, "open", self._keep_channel_pairs)
         context.log(
             f"PROJECT: Opened '{session.project.name}' "
             f"({len(session.project.sources)} measurements)."
         )
+
+    def _keep_channel_pairs(self, pairs, warnings) -> None:
+        self.app_context.project_session.set_channel_pairs(pairs)
+        for warning in warnings:
+            self.app_context.log(f"WARNING: Channel pairing: {warning}")
 
     def restore_data_pool(self) -> None:
         # Every folder, not just the first one: the pool spans as many as the
@@ -490,15 +559,23 @@ class ProjectDocumentHandler:
             self.filter_routing.restore_filter_state()
 
     def restore_open_tabs(self) -> None:
-        if self.workspace is None:
-            return
-        self.workspace.restore_open_tabs()
-        # A restored dock takes back its saved id (§1.94), so a custom Local
-        # filter card whose owner did not come back -- its recipe was
-        # skipped -- is orphaned;
-        # discard it now that every restored shell is up (§1.37).
-        if self.filter_panel is not None:
-            self.filter_panel.prune_orphan_dock_cards(self.workspace.open_dock_ids())
+        if self.workspace is not None:
+            self.workspace.restore_open_tabs()
+            # A restored dock takes back its saved id (§1.94), so a custom Local
+            # filter card whose owner did not come back -- its recipe was
+            # skipped -- is orphaned; discard it now that every restored shell is
+            # up (§1.37). The project then forgets those cards and every
+            # configuration no card owns -- an older project still carries them (#1153).
+            if self.filter_panel is not None:
+                self.filter_panel.prune_orphan_dock_cards(self.workspace.open_dock_ids())
+        # One real round of the facets for the incoming project: its pool and
+        # its filter state are in place, while the restore switched "Filter Data
+        # Pool" on without a signal and replayed the previous project's facets
+        # (S69-1). Not before the tabs: a reopened tab still landing makes the
+        # round provisional (§1.343), an earlier round would record an offering
+        # without the values only the tabs bring (§1.414).
+        if self.filter_routing is not None:
+            self.filter_routing.refresh_filter_panel()
 
     def add_data_folder(self, folder: str) -> None:
         # The new project's pool is empty, so the folder is all of it.
@@ -558,27 +635,45 @@ class ProjectDocumentHandler:
         copy still running returns False and reports through the log and the
         window when it ends.
         """
-        if not self._confirm_leaving_batch_runs("save the project as", self.save_project_as):
+        leave = self._ask_leaving_batch_runs("save the project as", self.save_project_as)
+        if leave is None:
             return False
         chosen = ask_for_project_path(self.app_context, self.parent_widget)
         if not chosen:
             return False
-        return run_save_as(self, self.app_context.project_session, self.job_runner, chosen)
+        leave()
+        return self._run_save_as(chosen)
 
-    def _confirm_leaving_batch_runs(self, action_label: str, retry) -> bool:
+    def _run_save_as(self, chosen: str) -> bool:
+        # One owner for the whole Save As: its jobs, its progress and its questions.
+        self._save_as_owner = self.project_jobs.current
+        return run_save_as(self, self.app_context.project_session, self._save_as_owner, chosen)
+
+    def _ask_leaving_batch_runs(self, action_label: str, retry) -> Optional[Callable[[], None]]:
         """
         Asked before the action's own questions (#968): a project change makes
         a running Batch run write nothing (#329), so the user decides first.
+        A Wait retry belongs to the project open now.
         """
-        return confirm_leaving_batch_runs(self.batch_runs, self.parent_widget, action_label, retry)
+        return ask_leaving_batch_runs(self.batch_runs, self.parent_widget, action_label, retry,
+                                      self.project_jobs.current)
 
     # ---- the window's side of a Save As (SaveAsSteps) ----------------------
 
-    def finish_tab_cache_writes(self) -> None:
+    def finish_tab_cache_writes(self) -> bool:
         # A Tab cache write still running would be named by the new project
-        # but missed by the copy: let them land first.
+        # but missed by the copy: let them land first. The window
+        # is blocked meanwhile, as for a Save (§1.137): no click lands and
+        # nothing deferred runs, so the project saved is the one open at the
+        # click -- checked again after the wait all the same (NEW-3).
+        clicked_under = self._save_as_owner
         if self.workspace is not None:
-            self.workspace.finish_tab_cache_writes()
+            with self._hold_dialogs():
+                self.workspace.finish_tab_cache_writes()
+        return clicked_under is self.project_jobs.current and not clicked_under.is_ended
+
+    def _hold_dialogs(self):
+        return self.dialogs.hold() if self.dialogs is not None else nullcontext()
 
     def ask_keep_result_sets(self, plan) -> Optional[bool]:
         """True to copy the result sets, False to leave them out, None to cancel."""
@@ -610,6 +705,10 @@ class ProjectDocumentHandler:
         self._listing_progress = self._show_save_as_progress(
             job_id, "Preparing Save As…", count_percent=False)
 
+    def when_no_dialog(self, action) -> None:
+        """Runs what the Save As listing's end asks once no dialog is open, while the project of the click lives."""
+        self._save_as_owner.when_no_dialog(action)
+
     def close_listing_progress(self) -> None:
         progress, self._listing_progress = self._listing_progress, None
         _close_save_as_progress(progress)
@@ -639,14 +738,14 @@ class ProjectDocumentHandler:
         def changed(changed_id):
             if changed_id != job_id:
                 return
-            record = self.job_runner.record(job_id)
+            record = self._save_as_owner.record(job_id)
             if record is not None:
                 dialog.setValue(record.percent)
 
         job_changed = getattr(self.job_runner, "job_changed", None) if count_percent else None
         if job_changed is not None:
             job_changed.connect(changed)
-        dialog.canceled.connect(lambda: self.job_runner.cancel(job_id))
+        dialog.canceled.connect(lambda: self._save_as_owner.cancel_job(job_id))
         dialog.show()
         return dialog, job_changed, changed
 
@@ -695,149 +794,6 @@ class ProjectDocumentHandler:
         # as it is -- it still seeds file dialogs and the first data folder.
         self.show_welcome()
         self.refresh_project_ui()
-
-    # =========================================================================
-    # METADATA SCHEMA
-    # =========================================================================
-
-    def open_import_template_library(self) -> None:
-        """Opens the Import template library (built-ins, the user's library and the project's own copies)."""
-        from gui.dialogs.import_template_library import ImportTemplateLibraryDialog
-        ImportTemplateLibraryDialog(
-            self.parent_widget, self.job_runner,
-            resolve_project_templates=self.app_context.project_session.resolve_import_templates,
-            edit_project_template=self.data_pool.edit_project_template).exec()
-
-    def open_metadata_editor(self) -> None:
-        """
-        Opens the dynamic Metadata Schema Editor dashboard.
-
-        The schema -- which metadata fields are shown and what they are called --
-        is a user decision, so it is stored in the project rather than in the
-        folder cache, which is derived from the measurement files and may be
-        deleted to force a re-scan. Editing therefore requires a project with
-        somewhere to live, which is what ensure_saved asks for.
-        """
-        context = self.app_context
-        if not context.pool.has_data():
-            self.log_panel.log_message(
-                "WARNING: Metadata and Filter Settings skipped. Workspace empty.")
-            return
-
-        # A schema edit is worth keeping, so it needs a project file to be kept in.
-        # Asking before the dialog rather than after means the user is not offered a
-        # save prompt for work they have not done yet.
-        if not ensure_project_saved(context, self.parent_widget):
-            self.log_panel.log_message(
-                "SYSTEM: Metadata and Filter Settings cancelled -- the schema needs a saved project to live in."
-            )
-            return
-
-        # Read again on every opening, so a hand edit made meanwhile shows (#511).
-        self._read_channel_pairing("editor", self._show_metadata_editor)
-
-    def _show_metadata_editor(self, channel_pairs, pairing_warnings) -> None:
-        context = self.app_context
-        session = context.project_session
-        # The workbook is the truth; a hand edit counts even if the dialog is cancelled.
-        session.set_channel_pairs(channel_pairs)
-        schema = context.pool.schema()
-        dialog = MetadataEditorDialog(
-            schema.master,
-            self.parent_widget,
-            settings=context.settings,
-            baseline_schema=getattr(schema, "baseline", None),
-            project=session.project,
-            project_path=session.path,
-            channel_pairs=channel_pairs,
-            pairing_warnings=pairing_warnings,
-        )
-        accepted = dialog.exec()
-        finalized_schema = dialog.get_finalized_schema() if accepted else None
-        # Parented to the main window, so nothing else would ever destroy it.
-        dialog.deleteLater()
-
-        if not accepted:
-            return
-
-        # Stored and saved in one step; a project that already holds other
-        # unsaved edits is only marked unsaved, so the schema cannot commit
-        # edits the user may still discard at close (#424). A failed save --
-        # a share that dropped, a full disk -- leaves the schema safely in
-        # memory and marked unsaved rather than reaching the crash handler.
-        session.set_channel_pairs(dialog.channel_pairs)
-        errors = save_metadata_schema(context.pool, finalized_schema)
-        # Which fields are filterable, and what their values now parse to, both
-        # just moved -- so did the facets on offer, and with them every open
-        # graph's mask (§1.29). Done whether or not the save went through, so
-        # a failed save does not leave the panel describing the old schema.
-        self.refresh_filters_after_schema_change()
-        if errors:
-            for message in errors:
-                self.log_panel.log_message(f"ERROR: {message}")
-            self.refresh_project_ui()
-            return
-
-        if session.is_dirty:
-            self.log_panel.log_message(
-                "SYSTEM: Metadata schema updated; it will be stored with the "
-                "project's other unsaved changes."
-            )
-        else:
-            self.log_panel.log_message(
-                "SYSTEM: Metadata schema updated and stored in the project."
-            )
-
-        self.explorer_panel.rebuild_tree_view()
-        self.refresh_project_ui()
-
-    # =========================================================================
-    # CHANNEL PAIRING
-    # =========================================================================
-
-    def _read_channel_pairing(self, purpose: str, on_read) -> None:
-        """Read the open project's channel_pairing.xlsx on the job runner (#513).
-
-        `on_read(pairs, warnings)` runs on the GUI thread, and only while the
-        same project is still open (a New or Close meanwhile drops it).
-        """
-        session = self.app_context.project_session
-        project_path = session.path
-
-        def deliver(result, _index):
-            if session.path == project_path:
-                on_read(*result)
-
-        self.job_runner.submit(
-            "Read channel pairing",
-            [job_step("Read", read_project_channel_pairing, project_path)],
-            lane="interactive", slot_key=f"{_PAIRING_SLOT}.{purpose}", quiet=True, on_step=deliver,
-        )
-
-    def _keep_channel_pairs(self, pairs, warnings) -> None:
-        self.app_context.project_session.set_channel_pairs(pairs)
-        for warning in warnings:
-            self.app_context.log(f"WARNING: Channel pairing: {warning}")
-
-    def refresh_filters_after_schema_change(self) -> None:
-        """
-        Rebuilds the Filter panel's facets and every open dock's mask against the
-        schema that was just saved -- by the Metadata Editor here, or by the
-        schema conflict dialog's Exclude (DataPoolHandler's schema-changed
-        listener).
-
-        Forced rather than left to the ordinary staleness gate: a mask closes over
-        the schema and source lookup it was built with, and nothing about that is
-        visible in the (profile, selection, offering) key a dock compares against
-        (FilterRoutingHandler.reapply_active_filter_everywhere). A window with no
-        Filter routing handler (a spawned view-only workspace, a test frame) is
-        skipped.
-        """
-        if self.filter_routing is None:
-            return
-
-        self.filter_routing.refresh_filter_panel()
-        self.filter_routing.reapply_active_filter_everywhere()
 
     # =========================================================================
     # DATA FOLDERS

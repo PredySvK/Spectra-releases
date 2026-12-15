@@ -33,18 +33,21 @@ from PySide6.QtWidgets import (
 from core.evaluation import EvaluationConfig, EvaluationTable
 from core.units import UnitPreferences
 from view_models.evaluation import (
-    COLUMNS, NO_DOCK_MESSAGE, EvaluationCardState, EvaluationTableView, build_table_view,
-    build_xlsx_bytes, parse_orders_text, to_clipboard_string,
+    COLUMNS, DEFAULT_AMPLITUDE_MODE, DEFAULT_SPECTRUM_FORMAT, NO_DOCK_MESSAGE, EvaluationCardState,
+    EvaluationTableView, build_table_view,
+    build_xlsx_bytes, resolve_evaluation_curves, to_clipboard_string,
 )
+from view_models.number_text import parse_orders_text
 from gui.dialogs.evaluation_column_selection_dialog import EvaluationColumnSelectionDialog
-from gui.workspace.evaluation_adapter import curves_for_evaluation
-from gui.workspace.workspace_dock import WorkspaceDock
+from gui.workspace.graph_dock import GraphDock
 from orchestration.dock_tasks import PURPOSE_EVALUATION
+from orchestration.trace_filter import build_identity_context
 from signal_processing.evaluation import (
     DEFAULT_DOMINANT_N, DEFAULT_MIN_ORDER_DISTANCE, DEFAULT_MIN_PROMINENCE_DB, DEFAULT_N, DEFAULT_ORDER_MAX,
     DEFAULT_ORDER_MIN, DEFAULT_ORDER_RESOLUTION, DEFAULT_ORDER_WIDTH, EVALUATIONS, evaluate,
 )
 from gui.appearance import APP_TOKENS
+from io_modules.atomic_write import write_bytes_atomic
 
 
 # The view row a screen row shows, kept on the row's first item.
@@ -110,7 +113,7 @@ class EvaluationCard(QWidget):
         self.setObjectName("EvaluationCard")
         self.app_context = app_context
         self.workspace = workspace
-        self._focused_dock = None
+        self._focused_dock: Optional[GraphDock] = None
         # What the card shows and when it runs, without Qt.
         self._state = EvaluationCardState()
         # What the table widget shows, shaped once for screen and export alike;
@@ -306,7 +309,7 @@ class EvaluationCard(QWidget):
         self.combo_amplitude = QComboBox()
         self.combo_amplitude.addItem("RMS", "rms")
         self.combo_amplitude.addItem("Peak", "peak")
-        self.combo_amplitude.setCurrentIndex(0)
+        self.combo_amplitude.setCurrentIndex(self.combo_amplitude.findData(DEFAULT_AMPLITUDE_MODE))
         self.combo_amplitude.currentIndexChanged.connect(self._on_display_setting_changed)
         header.addWidget(self.combo_amplitude)
 
@@ -317,7 +320,7 @@ class EvaluationCard(QWidget):
         self.combo_format.addItem("Linear", "linear")
         self.combo_format.addItem("Power", "power")
         self.combo_format.addItem("PSD", "psd")
-        self.combo_format.setCurrentIndex(0)
+        self.combo_format.setCurrentIndex(self.combo_format.findData(DEFAULT_SPECTRUM_FORMAT))
         self.combo_format.setEnabled(False)
         self.lbl_format.setEnabled(False)
         self.combo_format.currentIndexChanged.connect(self._on_display_setting_changed)
@@ -388,13 +391,20 @@ class EvaluationCard(QWidget):
         self._body.addWidget(self.message_label)
         self._body.setCurrentWidget(self.message_label)
         layout.addLayout(self._body)
+
+        # From which speed the table's order cuts were evaluated.
+        self.resolved_range_label = QLabel()
+        self.resolved_range_label.setObjectName("EvaluationResolvedRangeNote")
+        self.resolved_range_label.setWordWrap(True)
+        self.resolved_range_label.setVisible(False)
+        layout.addWidget(self.resolved_range_label)
         self._set_export_enabled(False)
 
     # ---- events ------------------------------------------------------------
 
     def on_dock_focus_changed(self, dock) -> None:
         """Wired to workspace_tabs.currentChanged."""
-        if not isinstance(dock, WorkspaceDock):  # the Home tab, or no tab at all
+        if not isinstance(dock, GraphDock):  # the Home tab, or no tab at all
             dock = None
         self._focused_dock = dock
         wants_run = self._state.focus(
@@ -472,7 +482,12 @@ class EvaluationCard(QWidget):
         return pool.schema().master if pool is not None else {}
 
     def _open_columns_dialog(self) -> None:
-        """Opens the evaluation column selection dialog and updates table view."""
+        """Opens the evaluation column selection dialog and updates table view.
+
+        The choice belongs to the dock focused at the click: when that dock is
+        no longer the focused one after the dialog (closed meanwhile), the
+        choice is dropped, never carried to another tab (AS14)."""
+        target = self._focused_dock
         schema = self._merged_schema()
         settings = getattr(self.app_context, "settings", None)
         cfg = self._state.config or EvaluationConfig()
@@ -482,7 +497,7 @@ class EvaluationCard(QWidget):
             parent=self,
             settings=settings,
         )
-        if dlg.exec():
+        if dlg.exec() and self._focused_dock is target:
             new_cols = dlg.selected_columns()
             if new_cols != cfg.metadata_columns:
                 self._state.set_metadata_columns(new_cols)
@@ -636,13 +651,19 @@ class EvaluationCard(QWidget):
 
     # ---- run & draw ----------------------------------------------------------
 
+    def _evaluation_curves(self, dock: GraphDock, respect_trace_filter: bool) -> list:
+        """The focused graph's Evaluation input, named through the open
+        project's lookups and the Data Pool's merged schema (`_merged_schema`)."""
+        identity_context = build_identity_context(getattr(self.app_context, "project_session", None))
+        return resolve_evaluation_curves(
+            dock.content, identity_context.sources_by_path, identity_context.result_set_labels,
+            self._merged_schema(), respect_trace_filter=respect_trace_filter)
+
     def _run(self) -> None:
         dock = self._focused_dock
         curves = []
         if dock is not None and self._state.config is not None:
-            curves = curves_for_evaluation(
-                dock, self.app_context, respect_trace_filter=self._state.config.respect_trace_filter,
-            )
+            curves = self._evaluation_curves(dock, self._state.config.respect_trace_filter)
         run = self._state.resolve_run(block.kind for block, _ in curves)
         self._render()
         if run is None:
@@ -670,7 +691,7 @@ class EvaluationCard(QWidget):
 
     def _render(self) -> None:
         """Draws what the card shows: its table, or the message in its place."""
-        amp_mode = self.combo_amplitude.currentData() or "rms"
+        amp_mode = self.combo_amplitude.currentData() or DEFAULT_AMPLITUDE_MODE
         message = self._state.message_for(amp_mode)
         table = self._state.table
         if message is not None or table is None:
@@ -683,7 +704,7 @@ class EvaluationCard(QWidget):
         cfg = self._state.config
         view = build_table_view(
             table,
-            self.combo_format.currentData() or "linear",
+            self.combo_format.currentData() or DEFAULT_SPECTRUM_FORMAT,
             amp_mode,
             prefs,
             cfg.metadata_columns if cfg is not None else (),
@@ -714,6 +735,8 @@ class EvaluationCard(QWidget):
         self._table_view = view
         self._set_export_enabled(True)
         self._body.setCurrentWidget(self.table)
+        self.resolved_range_label.setText(view.resolved_range_note)
+        self.resolved_range_label.setVisible(bool(view.resolved_range_note))
 
     def _show_message(self, text: str) -> None:
         """Shows `text` instead of the table and drops what the table held,
@@ -721,6 +744,7 @@ class EvaluationCard(QWidget):
         self._table_view = None
         self.table.setRowCount(0)
         self._set_export_enabled(False)
+        self.resolved_range_label.setVisible(False)
         self.message_label.setText(text)
         self._body.setCurrentWidget(self.message_label)
 
@@ -756,19 +780,22 @@ class EvaluationCard(QWidget):
 
     def export_xlsx(self, file_path: Optional[str] = None) -> Optional[str]:
         """Exports the whole table, in the order shown, to an XLSX file (synchronous:
-        one small file the user asked for, ADR §1.137)."""
+        one small file the user asked for, ADR §1.137).
+
+        The workbook is built at the click, before the Save dialog: a result
+        landing while the dialog waits never changes what is written (AS14)."""
         if self._table_view is None:
             return None
+        data = build_xlsx_bytes(self._table_view, self._export_row_order())
         if not file_path:
             file_path, _ = QFileDialog.getSaveFileName(
                 self, "Export Evaluation Table to XLSX", "evaluation.xlsx", "Excel Files (*.xlsx);;All Files (*)"
             )
         if not file_path:
             return None
-        data = build_xlsx_bytes(self._table_view, self._export_row_order())
         try:
-            with open(file_path, "wb") as f:
-                f.write(data)
+            # Atomic: a write that dies or fails leaves the previous file whole, never half a workbook (#1148).
+            write_bytes_atomic(file_path, lambda handle: handle.write(data))
         except OSError as error:
             QMessageBox.warning(
                 self,

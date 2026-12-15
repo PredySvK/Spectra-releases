@@ -9,7 +9,7 @@ run is submitted, before it opens a draft.
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, TYPE_CHECKING
 
-from core.jobs import CancelToken, JobState
+from core.jobs import STOPPED_STATES, CancelToken, JobState
 from core.measurement_selection import MeasurementSelection
 from core.tacho_cleaning import TachoCleaning
 from core.workflow_graph import Workflow, resolve_workflow_chains
@@ -19,8 +19,8 @@ from ._overwrite import (
 )
 from ._plan import CALCULATE_AND_SAVE_WHAT, CalculateAndSavePlan, WorkflowRunPlan, plan_workflow_run
 from ._batch_plan import BatchPlan, plan_batch
-from ._workflow_run import BatchOutcome, run_batch
-from orchestration.jobs import JobRunner
+from ._workflow_run import BATCH_RUN, STOPPED_WHY, BatchOutcome, run_batch
+from orchestration.job_owner import JobOwner, WorkKind
 from signal_processing.workflow import build_workflow_with_tacho_cleaning
 
 if TYPE_CHECKING:
@@ -214,7 +214,6 @@ def _report_each(on_finished: Optional[Callable[[BatchOutcome], None]],
 
 
 #: Why a run never started, as its "not started -- ..." log line says it.
-_SUPERSEDED_WHY = "superseded by a newer run"
 _PROJECT_CHANGED_WHY = "the project changed"
 
 
@@ -256,11 +255,19 @@ def _report_unstarted(chains: Sequence[WorkflowChainBatch], state: JobState, why
     ])
 
 
-def run_chain_batches(chains: tuple[WorkflowChainBatch, ...], session: "ProjectSession", job_runner: JobRunner, *,
+def run_chain_batches(chains: tuple[WorkflowChainBatch, ...], session: "ProjectSession", owner: JobOwner, *,
+                      kind: WorkKind = BATCH_RUN,
                       compression=None, on_message: Optional[Callable[[str], None]] = None,
                       on_finished: Optional[Callable[[BatchOutcome], None]] = None,
-                      cancel: Optional[CancelToken] = None) -> None:
+                      cancel: Optional[CancelToken] = None,
+                      cancelled_as: Callable[[], JobState] = lambda: JobState.SUPERSEDED,
+                      before_commit: Optional[Callable[[], str]] = None,
+                      cache_lookup: bool = False) -> None:
     """Submit the next chain only after the previous chain has finished.
+
+    `cache_lookup` is the `use_result_cache_lookup` setting: every run takes
+    curves from Cache hits instead of computing them, except into a set that
+    overwrites one (results §1.406, `run_batch`).
 
     `on_finished` hears exactly one outcome per chain, so a listener
     waiting for a run never has to infer its end from the state of another:
@@ -269,8 +276,12 @@ def run_chain_batches(chains: tuple[WorkflowChainBatch, ...], session: "ProjectS
       of its own -- the plan's messages were for whoever planned it to log;
     - a chain that ran reports what `run_batch` reports;
     - a chain never started reports the cause that stopped the sequence, with
-      `written=False` and a log line: `SUPERSEDED` (token, or a superseded
-      predecessor) or `CANCELLED` (a cancelled predecessor, a project change).
+      `written=False` and a log line: `SUPERSEDED` or `INTERRUPTED` (a
+      predecessor stopped so, or the token -- `cancelled_as()` says which)
+      or `CANCELLED` (a cancelled predecessor, a project change).
+
+    `before_commit` is asked before each run commits (`run_batch`); `kind`
+    is the owner's work each run is (`run_batch`).
 
     Immediate callbacks are supported without recursive growth of the call stack.
     Owners replacing a sequence cancel its token before starting the new sequence;
@@ -286,8 +297,11 @@ def run_chain_batches(chains: tuple[WorkflowChainBatch, ...], session: "ProjectS
     stopped_by: Optional[JobState] = None
 
     def resolve_stop() -> Optional[tuple[JobState, str]]:
-        if cancel.is_cancelled or stopped_by is JobState.SUPERSEDED:
-            return JobState.SUPERSEDED, _SUPERSEDED_WHY
+        if stopped_by in STOPPED_WHY:
+            return stopped_by, STOPPED_WHY[stopped_by]
+        if cancel.is_cancelled:
+            state = cancelled_as()
+            return state, STOPPED_WHY[state]
         if stopped_by is JobState.CANCELLED:
             return JobState.CANCELLED, "the run before it was cancelled"
         if started_under.changed_in(session):
@@ -311,8 +325,9 @@ def run_chain_batches(chains: tuple[WorkflowChainBatch, ...], session: "ProjectS
                     break
                 waiting = True
                 try:
-                    run_batch(chain.batch, chain.workflow, session, job_runner,
-                              compression=compression, on_message=on_message, on_finished=finished)
+                    run_batch(chain.batch, chain.workflow, session, owner, kind=kind,
+                              compression=compression, on_message=on_message, on_finished=finished,
+                              before_commit=before_commit, cache_lookup=cache_lookup)
                 except Exception as error:
                     if waiting:  # run_batch itself failed: no outcome was reported.
                         raise
@@ -326,7 +341,7 @@ def run_chain_batches(chains: tuple[WorkflowChainBatch, ...], session: "ProjectS
     def finished(outcome: BatchOutcome) -> None:
         nonlocal waiting, stopped_by
         waiting = False
-        stopped_by = outcome.state if outcome.state in (JobState.CANCELLED, JobState.SUPERSEDED) else None
+        stopped_by = outcome.state if outcome.state in STOPPED_STATES else None
         try:
             _report_each(on_finished, [outcome])
         finally:

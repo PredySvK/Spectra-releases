@@ -8,7 +8,7 @@ A draggable band over a spectrum that reports Band RMS (CONTEXT.md) within
 its span. Mixed into GraphDock rather than built as a separate collaborator:
 this code reaches directly into the dock's own plot_widget. Whether the band
 shows is the app-level AppContext.band_rms_cursors_enabled, which curve it
-measures and the span the user dragged are GraphCurves', and where it stands
+measures and the span the user dragged are GraphContent', and where it stands
 and what the readout says are decided in view_models.plot; only the two
 pyqtgraph widgets live here (_band_rms_region, _band_rms_label), declared in
 _init_band_rms_cursors.
@@ -52,10 +52,10 @@ class BandRmsCursorsMixin:
         switch is off or this graph holds no spectrum."""
         self._remove_band_rms_cursors()
 
-        curve = self.curves.band_rms_curve
+        curve = self.content.band_rms_curve
         if curve is None or not getattr(self.app_context, "band_rms_cursors_enabled", False):
             return
-        span = resolve_band_rms_span(self.curves.band_rms_band, curve.x)
+        span = resolve_band_rms_span(self.content.band_rms_band, curve.x)
         if span is None:
             return
 
@@ -103,9 +103,9 @@ class BandRmsCursorsMixin:
         return to_native(float(start)), to_native(float(stop))
 
     def _on_band_rms_dragged(self) -> None:
-        self.curves.move_band_rms_band(*self._band_rms_region_hz())
+        self.content.move_band_rms_band(*self._band_rms_region_hz())
 
     def _show_band_rms_readout(self) -> None:
         start, stop = self._band_rms_region_hz()
         self._band_rms_label.setText(build_band_rms_readout(
-            self.curves.band_rms_curve, start, stop, self._x_axis, self._unit_preferences()))
+            self.content.band_rms_curve, start, stop, self._x_axis, self._unit_preferences()))

@@ -211,7 +211,7 @@ class FacetGrid(QWidget):
         """
         What the current (card, dock) was last offered for real -- the mask
         the remembered picks are read through so nothing invisible can filter
-        (§1.29). Read-through onto FilterSelectionStore._offered;
+        (§1.56). Read-through onto FilterSelectionStore._offered;
         empty until populate_facets has run for real for this combo, which is
         what lets a freshly opened dock draw its own curves.
         """
@@ -229,29 +229,27 @@ class FacetGrid(QWidget):
         the positional facet tuple this used to take. The field notes below
         describe what each part carries.
 
-        `metadata_facets` is selection.source_facets.build_metadata_facets's
-        output (field key -> sorted distinct values); `channel_facet` is
-        build_channel_facet's output; `schema` supplies each field's
+        Every part is the offer of the card's Facet universe
+        (selection.trace_filter.FacetUniverse, filter-card §1.371): the whole
+        Data Pool for a Global card, the focused dock's curves for a Local one.
+
+        `metadata_facets` is field key -> sorted distinct values;
+        `channel_facet` the channel identities; `schema` supplies each field's
         custom_label so the group box titles match the Metadata Editor.
-        `parameter_sets` is io_modules.parameter_sets.build_parameter_sets's
-        output for a Global profile, or selection.trace_filter.
-        facets_from_traces's dock-local one for a Local profile (plan F4) --
-        drawn as a plain mask facet like any other card column (§1.56, the
-        "primary" radio is gone). `order_facet` and
-        `kind_facet` (plan F4, "Result Kind") are facets_from_traces's output
-        for a Local profile and selection.trace_filter.global_calculated_facets's (open
-        docks unioned with the Result Pool, ADR §1.36) for a Global one.
-        `range_facets`
-        is build_range_facets's output (field key -> (lo, hi) spanning the
-        current pool/dock) for the opted-in numeric/date fields
+        `parameter_sets` is the project's sets plus the open docks' own for a
+        Global card, the dock-local ones for a Local card (plan F4) -- drawn
+        as a plain mask facet like any other card column (§1.56, the "primary"
+        radio is gone). `order_facet` and `kind_facet` (plan F4, "Result
+        Kind") read the open docks unioned with the Result Pool for a Global
+        card. `range_facets` is field key -> (lo, hi) spanning the
+        current pool/dock for the opted-in numeric/date fields
         -- a field the user has already moved
         (self._sel.checked_ranges) keeps its own bounds instead of the freshly
         computed span. `identity_facets` is the built-in Identity
         facets other than Channel -- column key (core.filter_card_config
         COLUMN_*) -> sorted distinct values -- from the pool for a Global card
-        (selection.source_facets.build_identity_facets_from_sources) or the
-        dock's traces for a Local one (trace_filter.identity_facets_from_traces),
-        gated the same §1.29 way as Channel.
+        or the dock's traces for a Local one, gated the same §1.56 way as
+        Channel.
 
         `card` (ticket #50) is the active profile's own
         `core.filter_card_config.FilterCardConfig`, resolved by

@@ -9,6 +9,7 @@ from core.block_kinds import KIND_ORDER_CUT, STEP_READ
 from core.data_block import Acquisition, NVHDataBlock, Provenance
 from core.models import FUNC_TYPE_ORDER_FUNCTION, ChannelMetadata, MeasurementRunIndex
 from core.units import determine_channel_type
+from io_modules.number_pairs import build_lost_rows_part, read_filled_rows
 
 
 _CHANNEL_HEADER = re.compile(r"^\s*(.+?)\s+\(([^()]+)\)\s*$")
@@ -54,22 +55,27 @@ class AccReaderProcessedMeasurement:
         self.file_path = file_path
 
     def read_run_index(self) -> MeasurementRunIndex:
-        """The file's channels and Lost parts, read from its header (MeasurementReader)."""
+        """The file's channels and Lost parts (MeasurementReader)."""
         run_index = MeasurementRunIndex(os.path.basename(self.file_path), self.file_path)
         self._read_channels(run_index)
         return run_index
 
     def _read_columns(self):
+        """(channels, matrix of the filled rows, count of blank rows with data below them)."""
         with open(self.file_path, encoding="utf-8-sig") as stream:
             channels = _read_header(stream)
-            rows = [line.split("\t") for line in stream if line.strip()]
+            rows, lost_rows = read_filled_rows(line.split("\t") for line in stream)
         if any(len(row) != len(channels) + 1 for row in rows):
             raise ValueError("Data column count does not match the processed-measurement header.")
         matrix = np.asarray(rows, dtype=np.float64).reshape(-1, len(channels) + 1)
-        return channels, matrix
+        return channels, matrix, lost_rows
 
     def _read_channels(self, run_index: MeasurementRunIndex) -> None:
-        channels, matrix = self._read_columns()
+        channels, matrix, lost_rows = self._read_columns()
+        # A blank row cuts every channel at once, so the loss names the file, not a dataset.
+        lost_part = build_lost_rows_part(None, lost_rows, "blank inside the data")
+        if lost_part is not None:
+            run_index.lost_parts.append(lost_part)
         for index, (name, recorded_unit) in enumerate(channels):
             unit = _resolve_value_unit(recorded_unit)
             meta = ChannelMetadata(index, name, determine_channel_type(unit, name), unit)
@@ -80,7 +86,7 @@ class AccReaderProcessedMeasurement:
             run_index.add_channel_metadata(f"Col #{index}: {name}", meta)
 
     def read_single_channel_data(self, dataset_index: int) -> NVHDataBlock:
-        channels, matrix = self._read_columns()
+        channels, matrix, _ = self._read_columns()
         if not 0 <= dataset_index < len(channels):
             raise IndexError(f"Channel index {dataset_index} is not a processed-measurement channel.")
         name, unit = channels[dataset_index]

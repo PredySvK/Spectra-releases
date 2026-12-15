@@ -268,24 +268,6 @@ def determine_channel_type(unit_str: str, channel_name: str) -> str:
     return CHANNEL_TYPE_GENERAL_DYNAMIC
 
 
-# Reader bookkeeping prefixes that pollute a channel name for display. UNV
-# channels arrive as "Time for Inverter_Cover:+X"; the graph/spectrogram dock
-# titles and the legend all want the bare sensor name, and used to each carry
-# their own copy of this list.
-_CHANNEL_NAME_DISPLAY_PREFIXES = ("Time for ", "time for ", "Signal for ", "signal for ")
-
-
-def strip_channel_name_prefix(raw_name: str) -> str:
-    """Drop a reader's leading "Time for "/"Signal for " label from a channel name."""
-    if not raw_name:
-        return ""
-    clean_name = str(raw_name).strip()
-    for prefix in _CHANNEL_NAME_DISPLAY_PREFIXES:
-        if clean_name.startswith(prefix):
-            return clean_name[len(prefix):]
-    return clean_name
-
-
 def is_squared_format(spectrum_format) -> bool:
     """The single rule for "this spectrum format is a squared quantity" (needs 10*log10, not 20*log10).
 

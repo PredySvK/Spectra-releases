@@ -8,8 +8,9 @@ from typing import Any, Callable, Iterable, Mapping
 
 from core.block_kinds import resolve_clipped_f_stop
 from core.channel_drop import PLACE_KEY, RECIPE_KEY, TAB_CACHE_KEY, TACHO_KEY
-from core.channel_types import CHANNEL_TYPE_TACHO
-from session.data_pool import find_dropped_channel
+from selection.tacho import is_tacho_channel
+from session.open_tabs import GraphRecipe, build_recipe_channel
+from session.trace_resolution import find_dropped_channel
 from view_models.analysis_kinds import (
     ANALYSIS_ORDERS,
     ANALYSIS_OVERALL_LEVEL,
@@ -56,7 +57,7 @@ class _Run:
     A descriptor the plan marked a recompute (``RECOMPUTE_KEY``) is a channel
     the graph already holds: it obeys the ribbon, never what the dock would
     fit a new channel to, and its curves replace the held ones in place (ADR
-    §1.240, §1.324, #1058). ``what`` names what the drop draws in its job label
+    §1.239, §1.324, #1058). ``what`` names what the drop draws in its job label
     (``_job_label``), None for "N channels".
     """
 
@@ -64,6 +65,8 @@ class _Run:
     pending_drops: PendingDrops
     workers: Any
     what: str | None = None
+    # The tab's Graph recipe: what a lane takes to serve joins it at once (dock §1.413).
+    graph_recipe: GraphRecipe | None = None
     # Files already refused in this drop: it may run as several tasks, and a
     # file gets one error all the same.
     refused_paths: set = dataclasses.field(default_factory=set)
@@ -106,7 +109,7 @@ class _Landing:
 
 def run_channel_drop(target: DropTarget, descriptors: Iterable[dict], *,
                      pending_drops: PendingDrops, workers,
-                     what: str | None = None) -> DropOutcome:
+                     what: str | None = None, graph_recipe: GraphRecipe | None = None) -> DropOutcome:
     """Serve a drop on ``target``; what it accepted, true once anything was.
 
     ``pending_drops`` is the dock's record of drops in flight; ``workers`` is
@@ -114,6 +117,12 @@ def run_channel_drop(target: DropTarget, descriptors: Iterable[dict], *,
     cache-hit line builders (same floor, so the caller hands it in).
     ``what`` names what the drop draws, e.g. "Selection 'X'", in the job
     label the run composes from the tab's Analysis kind.
+
+    ``graph_recipe`` is the tab's Graph recipe: every channel a lane takes to
+    serve joins it the moment the drop is accepted, before anything lands,
+    so a Save meanwhile writes it; one new to it whose compute fails or is
+    cancelled before it ever landed leaves it again (dock §1.413 b.5), one it
+    held before stays, missing (b.4).
 
     A channel the graph already holds is a recompute, whoever asks for it --
     Refresh, Refresh Last N, Auto Refresh or a drop of it again: it obeys the
@@ -134,7 +143,7 @@ def run_channel_drop(target: DropTarget, descriptors: Iterable[dict], *,
     )
     if plan.is_empty:
         return DropOutcome()
-    run = _Run(target, pending_drops, workers, what=what)
+    run = _Run(target, pending_drops, workers, what=what, graph_recipe=graph_recipe)
     routing = plan.routing
 
     if plan.count > 1:
@@ -214,6 +223,13 @@ def _run_claimed(run: _Run, descriptors, worker, *args, render, **run_kwargs) ->
     run.pending_drops.claim(descriptors)
     run.added.update(drop_key(desc) for desc in descriptors
                      if not run.is_recompute(desc) and not run.is_restore(desc))
+    # A channel the Graph recipe did not hold before this drop is new to the tab.
+    fresh = frozenset()
+    if run.graph_recipe is not None:
+        served = [desc for desc in descriptors if not run.is_recompute(desc)]
+        fresh = frozenset(drop_key(desc) for desc in served
+                          if not run.graph_recipe.holds(build_recipe_channel(desc)))
+        run.graph_recipe.add_channels(build_recipe_channel(desc) for desc in served)
 
     def _current(desc, superseded) -> bool:
         return superseded.isdisjoint(_channel_order_keys(desc))
@@ -227,17 +243,44 @@ def _run_claimed(run: _Run, descriptors, worker, *args, render, **run_kwargs) ->
         if any(drop_key(desc) not in landed and _current(desc, superseded) for desc in descriptors):
             target.note_failure()
         render([row for row in rendered if _current(row[0], superseded)])
+        _settle_recipe(run, descriptors, fresh, _COMPUTE_FAILED)
 
     def _on_error(message, superseded):
         run.pending_drops.release(descriptors)
         if any(_current(desc, superseded) for desc in descriptors):
             target.log(f"ERROR: Dropped channel processing failed: {message}")
+        _settle_recipe(run, descriptors, fresh, _COMPUTE_FAILED)
+
+    def _on_cancelled():
+        run.pending_drops.release(descriptors)
+        _settle_recipe(run, descriptors, fresh, "loading cancelled")
 
     target.run_task(worker, *args, on_success=_on_success, on_error=_on_error,
-                    on_cancelled=lambda: run.pending_drops.release(descriptors),
+                    on_cancelled=_on_cancelled,
                     channels=channels,
                     job_label=_job_label(run, len(descriptors)), progress_units=len(descriptors),
                     **run_kwargs)
+
+
+# Why a channel whose task ended without it landing is missing (its legend row).
+_COMPUTE_FAILED = "could not be read or computed (see the log)"
+
+
+def _settle_recipe(run: _Run, descriptors, fresh: frozenset, reason: str) -> None:
+    """The task of ``descriptors`` has ended: a channel it served that the tab
+    does not hold and no other task computes never landed -- it failed or was
+    cancelled. One new to the tab (``fresh``) leaves the Graph recipe (dock
+    §1.413 b.5); one the recipe held before -- a reopened tab's, one whose
+    file came back -- stays, missing for ``reason`` (b.4)."""
+    recipe = run.graph_recipe
+    if recipe is None:
+        return
+    held = run.target.held_channels()
+    computing = run.pending_drops.computing_channels()
+    failed = {key for key in {drop_key(desc) for desc in descriptors if not run.is_recompute(desc)}
+              if key not in held and key not in computing}
+    recipe.discard_channels(failed & fresh)
+    recipe.mark_missing(failed - fresh, reason)
 
 
 def _task_channels(run: _Run, descriptors) -> frozenset:
@@ -346,9 +389,6 @@ def _land(run: _Run, landings: Iterable[_Landing], *, what: str = "FFT settings"
             if result.from_tab_cache:
                 target.log(build_tab_cache_hit_line(subject))
             target.keep(landing.descriptor, result)
-            # A tacho the user dropped is the channel's own, held with it; never its file's.
-            if result.tacho_block is not None and not landing.descriptor.get(TACHO_KEY):
-                target.hold_tacho(result.tacho_block)
     target.refresh_tab_label()
 
 
@@ -510,7 +550,7 @@ def _result_content_orders(run: _Run) -> Callable[[Mapping, bool], Any]:
     taken."""
     target = run.target
     read_config = functools.cache(lambda recompute: _drop_config(
-        target, target.drop_inputs(), recompute, fits_result_sets=True))
+        target, target.drop_inputs(), recompute, fits_result_sets=_RESULT_CONTENT.fits_result_sets))
 
     def read_orders(descriptor: Mapping, recompute: bool):
         recipe = descriptor.get(RECIPE_KEY)
@@ -565,7 +605,7 @@ def _run_tracked_group(run: _Run, lane: _TrackedLane, channels, config, inputs, 
     file whose tacho the tab already read is neither searched nor read again."""
     target = run.target
     if not lane.against_time(config):
-        channels, refused = resolve_tacho_per_file(channels, inputs.held_tachos)
+        channels, refused = resolve_tacho_per_file(channels)
         for channel in refused:
             _refuse_without_tacho(run, lane.analysis_kind, channel)
     prepared = [(c.descriptor, c.descriptor["channel_name"], c.run_index, c.channel_meta, c.tacho_meta)
@@ -575,7 +615,7 @@ def _run_tracked_group(run: _Run, lane: _TrackedLane, channels, config, inputs, 
 
     _run_claimed(
         run, [c.descriptor for c in channels], _with_restore(lane.worker(run.workers, inputs), restore),
-        prepared, target.cache_finder(), config, inputs.held_tachos, inputs.tracking_scratch,
+        prepared, target.cache_finder(), config, inputs.tracking_scratch,
         render=functools.partial(lane.land, run),
     )
     return len(prepared)
@@ -586,10 +626,9 @@ def _run_spectrogram(run: _Run, descriptors) -> int:
     task -- one per saved recipe (#1063); how many channels are served.
 
     ``plan_spectrogram_drop`` decides which: the channels it holds computed
-    again, at most its limit of new ones, a dropped tacho riding on the
-    channel it tracks. A channel is tracked against its file's own tacho,
-    found and held as on every tracked lane, or against the tacho the user
-    dropped onto it; a file without one is refused once in rpm mode.
+    again, every new one, a dropped tacho riding on the channel it tracks.
+    A channel is tracked against its file's own tacho, found and held as on
+    every tracked lane, or against the tacho the user dropped onto it; a file without one is refused once in rpm mode.
     """
     target = run.target
     channels = run.resolve(descriptors)
@@ -598,8 +637,8 @@ def _run_spectrogram(run: _Run, descriptors) -> int:
     inputs = target.drop_inputs()
     kind = resolve_analysis_kind(target.facts.analysis_kind)
     plan = plan_spectrogram_drop(
-        [(channel.descriptor, channel.channel_meta.type == CHANNEL_TYPE_TACHO) for channel in channels],
-        inputs.held, kind.max_channels, kind_name=kind.display_name)
+        [(channel.descriptor, is_tacho_channel(channel.channel_meta)) for channel in channels],
+        inputs.held, inputs.shown, kind_name=kind.display_name)
     for line in plan.messages:
         target.log(line)
     served = 0
@@ -611,7 +650,7 @@ def _run_spectrogram(run: _Run, descriptors) -> int:
             continue
         _run_claimed(
             run, [row[0] for row in rows], _with_restore(run.workers.run_spectrogram_drops, restore),
-            rows, target.cache_finder(), config, inputs.held_tachos, inputs.tracking_scratch,
+            rows, target.cache_finder(), config, inputs.tracking_scratch,
             render=functools.partial(_land_spectrogram, run, plan.of_held),
         )
         served += len(rows)
@@ -640,7 +679,7 @@ def _spectrogram_rows(run: _Run, channels, config, inputs: DropInputs) -> list[t
             continue
         dropped_tacho[drop_key(desc)] = dataclasses.replace(channel, tacho_meta=tacho_meta)
     if config.tracking_mode != "time":
-        own, refused = resolve_tacho_per_file(own, inputs.held_tachos)
+        own, refused = resolve_tacho_per_file(own)
         for channel in refused:
             _refuse_without_tacho(run, ANALYSIS_SPECTROGRAM, channel)
     served = {drop_key(channel.descriptor): channel for channel in own} | dropped_tacho
@@ -663,6 +702,6 @@ def _land_spectrogram(run: _Run, of_held: frozenset, rendered) -> None:
     _land(run, [
         _Landing(desc, ch_name, result, functools.partial(
             target.draw_spectrogram, desc, result.blocks[0], result.tacho_block,
-            only_if_held=drop_key(desc) in of_held))
+            only_if_held=drop_key(desc) in of_held, location=result.location))
         for desc, ch_name, result in rendered
     ])

@@ -409,10 +409,12 @@ _BUILDERS = {
 
 
 def list_datasets() -> list:
+    """The keys of the predefined datasets, sorted."""
     return sorted(_BUILDERS)
 
 
 def build_dataset(key: str) -> DatasetSpec:
+    """The predefined dataset `key`; an unknown key raises KeyError."""
     if key not in _BUILDERS:
         raise KeyError(f"unknown dataset {key!r}; have {list_datasets()}")
     return _BUILDERS[key]()

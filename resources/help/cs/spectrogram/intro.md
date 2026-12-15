@@ -4,6 +4,10 @@ Tento modul vytváří časově-frekvenční nebo RPM-frekvenční mapu signálu
 
 ![Záložka Spectrogram 2D s nastavením a spektrogramem](module_spectrogram.cs.png)
 
+## Více spektrogramů v jednom grafu
+
+Jeden graf může obsahovat více spektrogramů, stejně jako křivek. Kanál přetažený na graf přidá svůj spektrogram a zobrazí ho; načtená [sada výsledků](topic:results/intro) přidá své spektrogramy a zobrazený nezmění. Seznam vedle barevné škály je pojmenuje, zobrazený označí ◉ a řídí se [panelem filtrů](topic:filtering/intro). Kliknutím na řádek nebo klávesami **Nahoru** / **Dolů** zobrazíte jiný; vykreslí se vždy jen jeden. ⚙ v záhlaví seznamu otevře [Legend Settings](topic:graphs/legend_settings). Projekt si pamatuje, který spektrogram graf zobrazoval.
+
 ## Kde se bloky řežou
 
 Blok o $N$ vzorcích je umístěn **se středem v každém triggeru**; neexistuje nastavení překryvu ani průměrování. Rozestup triggerů (*Step*) rozhoduje, zda se sousední bloky překrývají, nebo mezi nimi zůstanou mezery. Triggery vznikají podle [Tacho trackingu](topic:shared/tracking) (viz též [Order Tracking](topic:order_tracking/intro) pro tatáž data čtená jako řády):

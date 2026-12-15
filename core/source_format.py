@@ -2,7 +2,7 @@
 Source format: what an imported spectrum in an Imported result file holds --
 Linear, Power or PSD (CONTEXT.md). An Import template states it, one answer for
 the whole template; the reader hands it to the block as the Format the
-pre-scaled spectrum is stored in (dsp §1.320). Not the spectrum Format, which
+pre-scaled spectrum is stored in (dsp §1.256). Not the spectrum Format, which
 is how a curve is displayed.
 
 The heading's unit may state it ("g²" Power, "g²/Hz" PSD); the wizard proposes

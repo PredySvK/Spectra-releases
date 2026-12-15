@@ -130,23 +130,29 @@ class MainApplicationShell(FramelessWindow):
         if hasattr(self, 'workspace_frame') and self.workspace_frame:
             # Asked first (#968): closing stops every Batch run, and a stopped
             # one writes nothing. Wait closes by itself once the line has
-            # finished -- the update included, if this close installs one.
-            # A Batch run saves the project as it writes, so the
-            # unsaved-changes question below asks only about other edits.
-            from gui.handlers.batch_run import confirm_leaving_batch_runs
+            # finished and no dialog is open -- the update included, if this
+            # close installs one. A Batch run saves the project as it writes,
+            # so the unsaved-changes question below asks only about other
+            # edits. Interrupt and the save run only after the last question:
+            # Cancel on it leaves the Batch runs computing (NEW-5).
+            from gui.handlers.batch_run import ask_leaving_batch_runs
+            frame = self.workspace_frame
             installer = getattr(self, "_update_installer", None)
             retry = self.close if installer is None else (lambda: self.run_update(installer))
-            if not confirm_leaving_batch_runs(getattr(self.workspace_frame, "workflow_run_bridge", None),
-                                              self, "close Spectra", retry):
+            leave = ask_leaving_batch_runs(getattr(frame, "workflow_run_bridge", None),
+                                           self, "close Spectra", retry, frame.project_jobs.application)
+            if leave is None:
                 event.ignore()
                 return
 
             # Metadata edits and unit corrections live only in the project, so
             # closing with them unsaved would discard them silently. Browsing a
             # folder never reaches here: it does not mark the project unsaved.
-            if not self.workspace_frame.project_document.confirm_discarding_unsaved("closing"):
+            keep = frame.project_document.ask_discarding_unsaved("closing")
+            if keep is None or not keep():
                 event.ignore()
                 return
+            leave()
 
             from gui.help import close_help
             from app_context import STARTUP_DIRECTORY_KEY
@@ -311,7 +317,7 @@ if __name__ == "__main__":
     else:
         app = QApplication(sys.argv)
 
-    from app_context import build_settings_store
+    from gui.settings_storage import build_settings_store
     apply_saved_appearance(app.styleHints(), build_settings_store())
 
     from core.app_metadata import APP_NAME, APP_USER_MODEL_ID, APP_VERSION

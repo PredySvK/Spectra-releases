@@ -24,6 +24,7 @@ from core.jobs import CancelToken, JobCancelled
 
 
 class StepOutcomeKind(Enum):
+    """How one job step ended."""
     RESULT = "result"
     CANCELLED = "cancelled"
     FAILED = "failed"

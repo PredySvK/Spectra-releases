@@ -9,7 +9,7 @@ It answers one question in three parts before a batch runs:
 
   * Input -- either the whole Data Pool, narrowed by a sensor-type combo
     (All / Accelerometer / Microphone), or saved Selections ticked in a list,
-    one result set each (§1.219). Each comes with the
+    one result set each (§1.218). Each comes with the
     count the planner gives for it.
   * Orders -- one extra line, Order Tracking only, handed in by the tab.
   * Name -- optional; only for the Data Pool or a single Selection.
@@ -49,7 +49,7 @@ from view_models.batch import (
 from view_models.result_sets import build_label_preview
 
 from gui.dialogs.dialog_state import remember_dialog_geometry
-from view_models.evaluation import parse_orders_text
+from view_models.number_text import parse_orders_text
 from gui.appearance import APP_TOKENS
 
 INPUT_DATA_POOL = "data_pool"
@@ -73,16 +73,19 @@ class ComputeResultSetDialog(QDialog):
                  data_pool_scopes: Optional[Mapping[str, DataPoolScope]] = None,
                  selection_scopes: Sequence[SelectionScope] = (),
                  extra_orders: bool = False, folder_count: int = 0,
+                 ribbon_orders: str = "",
                  parent: Optional[QWidget] = None):
         """
         `data_pool_scopes` is what each Data Pool combo label covers;
-        `selection_scopes` every saved Selection, in the project's order.
+        `selection_scopes` every saved Selection, in the project's order;
+        `ribbon_orders` the ribbon's Target Orders (Current DSP parameters).
         """
         super().__init__(parent)
         self.setWindowTitle("Compute Result Set")
         self.setMinimumWidth(440)
         self._prefix = settings_prefix
         self._settings = settings
+        self._ribbon_orders = ribbon_orders
         self._data_pool_scopes = dict(data_pool_scopes or {})
         self._selection_scopes = tuple(selection_scopes)
 
@@ -336,16 +339,13 @@ class ComputeResultSetDialog(QDialog):
         """
         What to show in the Orders field: the batch orders asked for last time
         (`order_save_targets`, written only by this dialog), else the ribbon's
-        live-plot orders (`order_targets`, TabAccOrderTracking's key) as the
-        first-time seed, so the field is not stuck at a fixed default while the
-        user dials orders into the ribbon.
+        Target Orders as the first-time seed, so the field is not stuck at a
+        fixed default while the user dials orders into the ribbon.
         """
-        if not self._settings:
-            return "1, 2"
-        saved = self._settings.value("order_save_targets", None)
+        saved = self._settings.value("order_save_targets", None) if self._settings else None
         if saved not in (None, ""):
             return str(saved)
-        return str(self._settings.value("order_targets", "1, 2"))
+        return self._ribbon_orders
 
     def _remembered_selections(self) -> Tuple[str, ...]:
         """The Selections ticked last time; a name no longer saved simply matches no row."""

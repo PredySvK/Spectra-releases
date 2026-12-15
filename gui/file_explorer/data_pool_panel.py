@@ -461,7 +461,8 @@ class DataPoolPanel(QWidget):
         if locate_action is not None and selected_action == locate_action:
             execute_locate_missing_file(self.app_context, self, missing[0], self.data_pool)
         elif selected_action == assign_action:
-            execute_assign_test_setup(self.app_context, self, [run.file_path for run in runs])
+            execute_assign_test_setup(self.app_context, self, self.data_pool,
+                                      [run.file_path for run in runs])
         elif reveal_action is not None and selected_action == reveal_action:
             from gui.file_explorer.reveal import show_in_file_manager
             show_in_file_manager(runs[0].file_path)

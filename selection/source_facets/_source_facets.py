@@ -28,10 +28,10 @@ from selection.parameter_sets import orders_equal
 # The "(Empty)" bucket row: a gating facet offers this value when at
 # least one trace / source carries no value for it, and a value-less trace is
 # gated through it like any other value. Defined here rather than in
-# gui/filter_panel/trace_filter.py because the value builders that append it
-# span both layers (build_metadata_facets / build_identity_facets_from_sources
-# here, facets_from_traces there); trace_filter re-exports it so panel code and
-# tests still import it from one place.
+# gui/filter_panel/trace_filter.py because the offers that append it span both
+# layers (the Data Pool here, the Facet universe in selection.trace_filter);
+# trace_filter re-exports it so panel code and tests still import it from one
+# place.
 EMPTY_FACET_VALUE = "(Empty)"
 POOL_IDENTITY_COLUMNS = frozenset(IDENTITY_BUILTIN_ORDER) - {COLUMN_RESULT_SET}
 
@@ -50,6 +50,7 @@ def with_empty_row(sorted_values: List[Any], has_missing: bool) -> List[Any]:
 
 
 def field_kind(config: Dict[str, Any]) -> str:
+    """The value kind a metadata schema field declares; "str" when it declares none."""
     return config.get("kind", "str")
 
 
@@ -106,59 +107,6 @@ def field_cardinality(values: Iterable[Any], *, per_measurement: bool = True,
     return FieldCardinality(count, None)
 
 
-def schema_field_cardinality(sources: Iterable[SourceEntry], key: str,
-                             config: Dict[str, Any], *, pool_label: str = "the pool"
-                             ) -> FieldCardinality:
-    """`field_cardinality` for a metadata schema field -- one value per source,
-    one per channel for a channel-layer field. Channel values are not one per
-    measurement, so a channel field is never "unique per measurement"."""
-    per_channel = is_channel_layer(config)
-    if per_channel:
-        values = [value for source in sources for value in _channel_values(source, key)]
-    else:
-        values = [_field_value(source, key, config) for source in sources]
-    return field_cardinality((str(value) if value is not None else value for value in values),
-                             per_measurement=not per_channel, pool_label=pool_label)
-
-
-def filter_field_unusable_reason(sources: Iterable[SourceEntry], key: str,
-                                 config: Dict[str, Any]) -> Optional[str]:
-    """Why `key` cannot narrow anything down across `sources` right now, or None when it can."""
-    return schema_field_cardinality(sources, key, config).reason
-
-
-def filter_field_cardinalities(sources: Iterable[SourceEntry],
-                               schema: Dict[str, Dict[str, Any]], *, pool_label: str = "the pool"
-                               ) -> Dict[str, FieldCardinality]:
-    """`schema_field_cardinality` for every `is_active` schema field, keyed by field."""
-    sources = list(sources)
-    return {
-        key: schema_field_cardinality(sources, key, config, pool_label=pool_label)
-        for key, config in active_schema_fields(schema).items()
-    }
-
-
-def filter_field_unusable_reasons(sources: Iterable[SourceEntry],
-                                  schema: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
-    """`filter_field_unusable_reason` for every `is_active` schema field, keyed by field."""
-    return {
-        key: cardinality.reason
-        for key, cardinality in filter_field_cardinalities(sources, schema).items()
-        if cardinality.reason is not None
-    }
-
-
-def _narrowed_to(fields: Dict[str, Dict[str, Any]],
-                 allowed_keys: Optional[Iterable[str]]) -> Dict[str, Dict[str, Any]]:
-    """`fields` restricted to `allowed_keys`, or unchanged when it is None --
-    the Filter card's column list narrowing the offering on top of the
-    is_active gate."""
-    if allowed_keys is None:
-        return fields
-    allowed = set(allowed_keys)
-    return {key: config for key, config in fields.items() if key in allowed}
-
-
 def categorical_schema_fields(schema: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """Opted-in fields whose values are picked from a list (str / enum kinds)."""
     return {
@@ -184,12 +132,6 @@ def _typed_value(raw: Any, config: Dict[str, Any]) -> Optional[Any]:
 def _is_blank(value: Any) -> bool:
     """Whether `value` is no value at all: missing, or an empty cell."""
     return value in (None, "")
-
-
-def _channel_values(source: SourceEntry, key: str) -> List[Any]:
-    """Every channel's own value of a channel-layer field, blanks left out."""
-    values = (facts.get(key) for facts in source.channels.values())
-    return [value for value in values if not _is_blank(value)]
 
 
 def _own_channel_value(source: Optional[SourceEntry], key: str, identity: ChannelIdentity,
@@ -265,54 +207,6 @@ def all_pool_sources(project: NVHProject) -> List[SourceEntry]:
     return [entry for entry in project.sources if entry.in_pool]
 
 
-def build_metadata_facets(sources: Iterable[SourceEntry],
-                          schema: Dict[str, Dict[str, Any]],
-                          allowed_keys: Optional[Iterable[str]] = None) -> Dict[str, List[str]]:
-    """
-    One entry per opted-in categorical (str/enum) schema field -> sorted
-    distinct values found across `sources`. A source missing the field
-    contributes nothing for it, and a field with no values found across any
-    source is left out entirely -- an empty facet is not a choice worth
-    offering. Numeric and date fields are filtered by range instead; see
-    build_range_facets.
-
-    A channel-layer field offers "(Empty)" as soon as one channel is blank,
-    not only when the whole file is: the mask judges every curve by its own
-    channel, so a blank channel beside filled ones needs the row to be hidden
-   . This is the Global offer -- a Local card reads its own
-    curves instead (selection.trace_filter.facets_from_traces).
-
-    `allowed_keys`, when given, narrows the offering to those keys on top of
-    the `is_active` gate -- the Filter card's own column list
-   : `is_active` decides what *may*
-    appear, the card decides what is *on it*. None keeps the pre-§1.32
-    behaviour (every opted-in field), which the batch resolver still relies on.
-    """
-    fields = _narrowed_to(categorical_schema_fields(schema), allowed_keys)
-    facets: Dict[str, set] = {key: set() for key in fields}
-    missing: Dict[str, bool] = {key: False for key in fields}
-
-    for source in sources:
-        for key, config in fields.items():
-            if is_channel_layer(config):
-                # Every channel's own value is on offer: a curve is judged by
-                # its channel (curve_field_value), not the file's first one.
-                raw = [facts.get(key) for facts in source.channels.values()]
-                values = {str(value) for value in raw if not _is_blank(value)}
-                blank = not values or any(_is_blank(value) for value in raw)
-            else:
-                value = _text_or_none(_field_value(source, key, config))
-                values = {value} if value is not None else set()
-                blank = not values
-            facets[key] |= values
-            missing[key] = missing[key] or blank
-
-    return {
-        key: with_empty_row(sorted(values), missing[key])
-        for key, values in facets.items() if values
-    }
-
-
 def curve_field_value(source: SourceEntry, schema: Mapping[str, Dict[str, Any]], key: str,
                       identity: ChannelIdentity, channel_index: Optional[int] = None) -> Optional[Any]:
     """
@@ -351,51 +245,90 @@ def channel_identity_sort_key(identity: ChannelIdentity) -> Tuple[str, bool, str
     return (identity[0], identity[1] is None, identity[1] or "")
 
 
-def build_identity_facets_from_sources(sources: Iterable[SourceEntry],
-                                      result_sets: Iterable[ResultSetRef],
-                                      keys: Iterable[str]) -> Dict[str, List[str]]:
+@dataclass(frozen=True)
+class ColumnValues:
     """
-    The built-in Identity facets (Direction, Channel type, File name, Data Pool
-    label, Result set) a Global Filter card offers -- every distinct value each
-    carries across the whole Data Pool, sorted, empty facets left out (same
-    rule as build_metadata_facets). `keys` is the card's own Identity column
-    list (core.filter_card_config COLUMN_*); a key not in it is not built.
+    One Filter card column's values across a Facet universe (filter-card
+    §1.371): one entry per measurement, channel, curve or result set the column
+    is read from, None where it has no value -- the "(Empty)" bucket. The offer
+    and the "(N)" count are both read off these.
 
-    The Local counterpart reads the same values off a dock's own traces
-    instead -- selection.trace_filter.identity_facets_from_traces
-   .
+    `per_measurement`: there is exactly one entry per measurement, so a value
+    unique to every one of them cannot narrow (`field_cardinality`, §1.32).
     """
+    values: Tuple[Any, ...]
+    per_measurement: bool = False
+
+
+def _pool_identity_values(sources: List[SourceEntry], result_sets: Iterable[ResultSetRef],
+                          key: str) -> Optional[ColumnValues]:
+    """A built-in Identity column across the Data Pool, None for any other key."""
     from core.filter_card_config import (
-        COLUMN_CHANNEL_TYPE, COLUMN_DATA_POOL_LABEL, COLUMN_DIRECTION,
-        COLUMN_FILE_NAME, COLUMN_RESULT_SET,
+        COLUMN_CHANNEL, COLUMN_CHANNEL_TYPE, COLUMN_DATA_POOL_LABEL, COLUMN_DIRECTION,
+        COLUMN_FILE_NAME,
     )
-    wanted = set(keys)
+    if key == COLUMN_CHANNEL:
+        return ColumnValues(tuple(split_channel_base_and_direction(label)
+                                  for source in sources for label in source.channels))
+    if key == COLUMN_DIRECTION:
+        return ColumnValues(tuple(_text_or_none(split_channel_base_and_direction(label)[1])
+                                  for source in sources for label in source.channels))
+    if key == COLUMN_CHANNEL_TYPE:
+        return ColumnValues(tuple(_text_or_none(facts.get("type"))
+                                  for source in sources for facts in source.channels.values()))
+    if key == COLUMN_FILE_NAME:
+        return ColumnValues(tuple(_text_or_none(source.relpath) for source in sources),
+                            per_measurement=True)
+    if key == COLUMN_DATA_POOL_LABEL:
+        return ColumnValues(tuple(_text_or_none(source.setup_label) for source in sources),
+                            per_measurement=True)
+    if key == COLUMN_RESULT_SET:
+        return ColumnValues(tuple(_text_or_none(ref.label) for ref in result_sets))
+    return None
+
+
+def _pool_field_values(sources: List[SourceEntry], key: str,
+                       config: Dict[str, Any]) -> ColumnValues:
+    """
+    One schema field across the Data Pool. A file-level field has one value per
+    measurement. A channel-layer field has one per channel -- every channel's
+    own, a blank one included, since the mask judges each curve by its own
+    channel -- and a measurement with no channel at all has none.
+    A ranged field's values are its comparable range values (`_range_value`).
+    """
+    ranged = field_kind(config) in RANGE_KINDS
+    if is_channel_layer(config):
+        values: List[Any] = []
+        for source in sources:
+            raw = [facts.get(key) for facts in source.channels.values()]
+            if ranged:
+                values.extend(_range_value(_typed_value(value, config), config) for value in raw)
+            else:
+                values.extend(_text_or_none(value) for value in raw)
+                if not raw:
+                    values.append(None)
+        return ColumnValues(tuple(values))
+    read = (lambda typed: _range_value(typed, config)) if ranged else _text_or_none
+    return ColumnValues(tuple(read(_field_value(source, key, config)) for source in sources),
+                        per_measurement=True)
+
+
+def pool_column_values(sources: Iterable[SourceEntry], result_sets: Iterable[ResultSetRef],
+                       key: str, schema: Mapping[str, Dict[str, Any]]) -> ColumnValues:
+    """
+    A Global card's values for one measurement column -- a built-in Identity
+    column or a schema field -- read across the whole Data Pool (`sources`) and,
+    for Result set, the project's result sets (filter-card §1.33, §1.371). A key
+    that is neither reads as no values.
+    """
     sources = list(sources)
-    buckets: Dict[str, set] = {}
-
-    if COLUMN_DIRECTION in wanted:
-        buckets[COLUMN_DIRECTION] = {
-            split_channel_base_and_direction(label)[1]
-            for source in sources for label in source.channels
-        }
-    if COLUMN_CHANNEL_TYPE in wanted:
-        buckets[COLUMN_CHANNEL_TYPE] = {
-            facts.get("type")
-            for source in sources for facts in source.channels.values()
-        }
-    if COLUMN_FILE_NAME in wanted:
-        buckets[COLUMN_FILE_NAME] = {source.relpath for source in sources}
-    if COLUMN_DATA_POOL_LABEL in wanted:
-        buckets[COLUMN_DATA_POOL_LABEL] = {source.setup_label for source in sources}
-    if COLUMN_RESULT_SET in wanted:
-        buckets[COLUMN_RESULT_SET] = {ref.label for ref in result_sets}
-
-    result: Dict[str, List[str]] = {}
-    for key, values in buckets.items():
-        real = sorted(str(v) for v in values if v not in (None, ""))
-        if real:
-            result[key] = with_empty_row(real, any(v in (None, "") for v in values))
-    return result
+    identity = _pool_identity_values(sources, result_sets, key)
+    if identity is not None:
+        return identity
+    config = schema.get(key)
+    if config is None:
+        return ColumnValues(())
+    return _pool_field_values(sources, key, config)
 
 
 def build_channel_facet(sources: Iterable[SourceEntry]) -> List[ChannelIdentity]:
@@ -409,29 +342,6 @@ def build_channel_facet(sources: Iterable[SourceEntry]) -> List[ChannelIdentity]
         for label in source.channels:
             identities.add(split_channel_base_and_direction(label))
     return sorted(identities, key=channel_identity_sort_key)
-
-
-def build_range_facets(sources: Iterable[SourceEntry],
-                       schema: Dict[str, Dict[str, Any]],
-                       allowed_keys: Optional[Iterable[str]] = None) -> Dict[str, Tuple[Any, Any]]:
-    """
-    One entry per opted-in numeric/date field -> the (min, max) span its values
-    cover across `sources` -- the bounds a range slider or date picker snaps to.
-
-    Numeric fields yield floats; a date field yields ISO "YYYY-MM-DD" strings,
-    which order chronologically as text. A field with no usable value across any
-    source is left out, same as an empty categorical facet.
-
-    `allowed_keys` narrows the offering to the Filter card's own columns, same
-    as build_metadata_facets.
-    """
-    fields = _narrowed_to(ranged_schema_fields(schema), allowed_keys)
-    spans: Dict[str, Tuple[Any, Any]] = {}
-    for key, config in fields.items():
-        values = [value for source in sources for value in _range_values(source, key, config)]
-        if values:
-            spans[key] = (min(values), max(values))
-    return spans
 
 
 def _range_value(typed: Any, config: Dict[str, Any]) -> Optional[Any]:
@@ -474,7 +384,7 @@ def value_in_range(source: SourceEntry, key: str, config: Dict[str, Any],
     judge, so a caller can decide what "nothing to judge" means: the
     batch resolver's apply_range_facets below drops it (a range is a positive
     assertion), while the mask path's trace_filter.trace_matches lets it pass
-    (ARCHITECTURE_DECISIONS §1.29/§1.32 -- "nemám čo posúdiť" never means
+    (ARCHITECTURE_DECISIONS §1.56/§1.32 -- "nemám čo posúdiť" never means
     "skry").
     """
     lo, hi = bounds

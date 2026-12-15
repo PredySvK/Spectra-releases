@@ -13,6 +13,8 @@ the channels under `resolve_template_field_key`, and
 `build_template_schema_fields` is its Raw metadata schema. Readers consult
 only the registry (`install_project_templates`), never the built-ins or the
 library, so a project reads the same without them.
+A new template never replaces one in the library: `is_library_name_taken` is the
+one check of a name and `resolve_free_library_name` offers a free one like it.
 The wizard reads all its samples whole (`read_samples`, a `SampleRead` each)
 and finds the further files of the first one's kind (`read_more_samples`), both
 on a worker; `resolve_header_unit` and `resolve_source_amplitude` say what a
@@ -29,14 +31,16 @@ copy (session).
 
 from io_modules.import_template._builtin import (
     read_builtin_templates,
-    read_builtin_template,
 )
 from io_modules.import_template._library import (
     delete_library_template,
     write_library_template_from_file,
     read_library_problems,
     read_library_templates,
+    read_offered_templates,
     read_template_file,
+    is_library_name_taken,
+    resolve_free_library_name,
     resolve_library_file,
     resolve_library_folder,
     write_library_template,
@@ -60,7 +64,7 @@ from io_modules.import_template._registry import (
     install_project_templates,
     resolve_installed_templates,
     resolve_installed_signature,
-    resolve_template_cache_key,
+    resolve_template_read_by,
 )
 from io_modules.import_template._table import (
     HZ_PER_UNIT,
@@ -106,7 +110,7 @@ from io_modules.import_template._text_chips import (
     resolve_missing_text_problem,
     resolve_text_source_label,
 )
-from io_modules.import_template._text_table import TextFormat, resolve_text_format
+from io_modules.import_template._text_table import TextFormat
 
 __all__ = [
     "HZ_PER_UNIT",
@@ -133,7 +137,6 @@ __all__ = [
     "build_text_chips",
     "build_chip_roles",
     "build_text_format",
-    "resolve_text_format",
     "delete_library_template",
     "discard_import_template_caches",
     "resolve_installed_template",
@@ -144,9 +147,9 @@ __all__ = [
     "read_template_candidates",
     "read_template_match",
     "resolve_template_name_fit",
-    "read_builtin_template",
     "read_library_problems",
     "read_library_templates",
+    "read_offered_templates",
     "read_template_file",
     "read_workbook",
     "resolve_axis_text",
@@ -165,14 +168,16 @@ __all__ = [
     "resolve_heading_row",
     "resolve_installed_signature",
     "resolve_linear_values",
+    "is_library_name_taken",
+    "resolve_free_library_name",
     "resolve_library_file",
     "resolve_library_folder",
     "resolve_read_sheets",
     "resolve_source_amplitude",
     "resolve_source_cell",
     "resolve_source_text",
-    "resolve_template_cache_key",
     "resolve_template_field_key",
+    "resolve_template_read_by",
     "resolve_x_factor",
     "resolve_x_units",
     "read_template_misfit_reason",

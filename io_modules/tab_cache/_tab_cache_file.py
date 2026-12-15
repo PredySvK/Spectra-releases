@@ -17,14 +17,15 @@ import json
 import os
 import uuid
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import h5py
 
-from core.data_block import NVHDataBlock
+from core.data_block import BlockHeader, NVHDataBlock
 from io_modules.atomic_write import write_file_atomic
 from io_modules.result_cache import (
-    block_from_stored, read_channel_blocks, sanitize_for_filename, write_channel_group,
+    block_from_stored, header_from_stored, read_channel_blocks, sanitize_for_filename,
+    write_channel_group,
 )
 
 TAB_CACHE_FORMAT = "nvh_tab_cache"
@@ -45,8 +46,9 @@ class TabCacheMiss(Exception):
 
 @dataclass(frozen=True)
 class TabCacheContent:
-    """What one Tab cache file holds: the channel's blocks and their recipe."""
-    blocks: Tuple[NVHDataBlock, ...]
+    """What one Tab cache file holds: the channel's blocks (their headers when
+    read without values) and their recipe."""
+    blocks: Tuple[Union[NVHDataBlock, BlockHeader], ...]
     recipe: Optional[Mapping[str, Any]] = None
 
 
@@ -107,9 +109,10 @@ def write_tab_cache_file(path: str, blocks: Sequence[NVHDataBlock],
     return write_file_atomic(path, build)
 
 
-def read_tab_cache_file(path: Optional[str]) -> TabCacheContent:
+def read_tab_cache_file(path: Optional[str], with_values: bool = True) -> TabCacheContent:
     """
-    The blocks and recipe in the Tab cache file at `path`. Raises
+    The blocks and recipe in the Tab cache file at `path`; with
+    `with_values=False` the blocks' headers (results §1.379). Raises
     `TabCacheMiss` -- never anything else -- when the file is missing,
     unreadable, of another format or its blocks do not rebuild: the caller
     then computes the tab from its recipe. Runs on a worker thread.
@@ -120,14 +123,14 @@ def read_tab_cache_file(path: Optional[str]) -> TabCacheContent:
         raise TabCacheMiss("file missing")
     try:
         with h5py.File(path, "r") as handle:
-            return _read_content(handle)
+            return _read_content(handle, with_values)
     except TabCacheMiss:
         raise
     except Exception as error:
         raise TabCacheMiss(f"unreadable: {error}") from error
 
 
-def _read_content(handle) -> TabCacheContent:
+def _read_content(handle, with_values: bool) -> TabCacheContent:
     file_format = _text(handle.attrs.get(_ATTR_FORMAT))
     version = handle.attrs.get(_ATTR_FORMAT_VERSION)
     if file_format != TAB_CACHE_FORMAT:
@@ -142,10 +145,11 @@ def _read_content(handle) -> TabCacheContent:
     for key in sorted(container.keys()):
         group = container[key]
         kind = _text(group.attrs.get(_ATTR_KIND))
-        stored = read_channel_blocks(group)
+        stored = read_channel_blocks(group, with_values)
         if len(stored) != 1:
             raise TabCacheMiss(f"block {key} is incomplete")
-        blocks.append(block_from_stored(stored[0], kind))
+        blocks.append(block_from_stored(stored[0], kind) if with_values
+                      else header_from_stored(stored[0], kind))
 
     recipe = json.loads(_text(handle.attrs.get(_ATTR_RECIPE_JSON)) or "null")
     return TabCacheContent(blocks=tuple(blocks), recipe=recipe if isinstance(recipe, dict) else None)

@@ -6,21 +6,21 @@ Profile/tab lifecycle for FilterPanel: the tab bar above the facets, which
 profile is active app-wide, which dock has focus, and the panel-wide "Show
 all" / "Filter Data Pool" switches. See filter_panel.py's module docstring
 for the full picture -- this mixin
-is the Qt-reacting half of session.trace_filter.FilterProfileRegistry, kept
+is the Qt-reacting half of session.trace_filter.FilterCards, kept
 out of filter_panel.py itself only because it is a large, mostly
 self-contained slice of that class's behaviour (ticket #148 layering pass).
 
 Mixed into FilterPanel rather than built as a collaborator: every method here
 still reaches into the same widgets (`self._tab_bar`, `self.cb_show_all`, ...)
-and the same profile registry that FilterPanel's __init__ sets up -- splitting
+and the same FilterCards that FilterPanel's __init__ is handed -- splitting
 that would cost more indirection than the file-length problem it would solve.
 """
-from typing import Any, Callable, List, Optional, Set
+from typing import List, Optional, Set
 
 from PySide6.QtWidgets import QInputDialog, QMenu
 
 from core.project_model import FilterProfile
-from session.trace_filter import BUILTIN_LOCAL_ID, OWNER_FROM_FOCUS
+from session.trace_filter import BUILTIN_LOCAL_ID, CardChange
 
 _NEW_PROFILE_NAME = "New Filter"
 
@@ -33,28 +33,28 @@ class ProfileTabsMixin:
 
     # ---- profiles: the tab bar's data model --------------------------------
 
-    # Read-only mirrors onto self._profile_registry -- most of this widget's
+    # Read-only mirrors onto self._cards -- most of this widget's
     # existing code reads these three names directly; keeping them as
     # properties (rather than rewriting every call site) means a stray
     # assignment anywhere outside the registry itself now raises instead of
     # silently drifting the two apart.
     @property
     def _profiles(self) -> List[FilterProfile]:
-        return self._profile_registry.profiles
+        return self._cards.profiles
 
     @property
     def _active_profile_id(self) -> Optional[str]:
-        return self._profile_registry.active_profile_id
+        return self._cards.active_profile_id
 
     @property
     def _current_dock_id(self) -> Optional[str]:
-        return self._profile_registry.current_dock_id
+        return self._cards.current_dock_id
 
     def _active_profile(self) -> FilterProfile:
-        return self._profile_registry.active_profile()
+        return self._cards.active_profile()
 
     def _profile_by_id(self, profile_id: Optional[str]) -> Optional[FilterProfile]:
-        return self._profile_registry.profile_by_id(profile_id)
+        return self._cards.profile_by_id(profile_id)
 
     def active_profile_scope(self) -> str:
         """"global" or "local" -- which universe refresh_filter_panel builds the
@@ -62,12 +62,12 @@ class ProfileTabsMixin:
         return self._active_profile().scope
 
     def current_dock_id(self) -> Optional[str]:
-        return self._profile_registry.current_dock_id
+        return self._cards.current_dock_id
 
     def active_profile_id(self) -> Optional[str]:
         """Public accessor for gui.handlers.filter_routing -- which profile's
         selection to read for a dock that may not be the one in focus."""
-        return self._profile_registry.active_profile_id
+        return self._cards.active_profile_id
 
     @property
     def selection_store(self):
@@ -93,7 +93,7 @@ class ProfileTabsMixin:
         §1.37 fallback / restore (see set_current_dock_id), never to track a
         per-dock tab selection.
         """
-        if not self._profile_registry.set_active_profile_id(profile_id):
+        if not self._cards.set_active_profile_id(profile_id):
             return
         self._update_data_pool_checkbox_enabled()
         self._update_profile_scope_checkbox()
@@ -158,9 +158,9 @@ class ProfileTabsMixin:
         brings a different card: the caller runs the one real round for the
         new dock and card itself.
         """
-        if dock_id == self._profile_registry.current_dock_id:
+        if dock_id == self._cards.current_dock_id:
             return
-        self._profile_registry.set_current_dock_id(dock_id)
+        self._cards.set_current_dock_id(dock_id)
 
         self._resolve_active_for_focused_dock()
         # A custom Local card's tab visibility is per dock now (§1.37), so the
@@ -171,51 +171,34 @@ class ProfileTabsMixin:
 
     def _resolve_active_for_focused_dock(self) -> None:
         """Pick the active card for the dock that just gained focus (ADR §1.37,
-        ticket #66) -- session.trace_filter.FilterProfileRegistry.resolve_active_for_focused_dock
+        ticket #66) -- session.trace_filter.FilterCards.resolve_active_for_focused_dock
         decides which; this only reacts if that names a different card."""
-        target = self._profile_registry.resolve_active_for_focused_dock()
+        target = self._cards.resolve_active_for_focused_dock()
         if target is not None:
             self._activate_profile(target, emit=False)
 
-    def _add_profile(self, name: str, scope: str = "local", make_active: bool = False,
-                     builtin: bool = False, profile_id: Optional[str] = None,
-                     owner_dock_id: Any = OWNER_FROM_FOCUS) -> FilterProfile:
-        profile = self._profile_registry.add_profile(
-            name, scope=scope, builtin=builtin, profile_id=profile_id, owner_dock_id=owner_dock_id)
-        # Activate (if applicable) before rebuilding the tab bar, not after --
-        # _rebuild_tab_bar positions the widget's current index from
-        # self._active_profile_id, so rebuilding first would leave the widget
-        # pointing at the old tab while the internal pointer already moved on.
-        if make_active or self._active_profile_id is None:
-            self._activate_profile(profile.id)
-        self._rebuild_tab_bar()
-        return profile
-
-    def set_profile_scope(self, profile_id: str, new_scope: str) -> None:
-        """
-        Flips a custom profile's scope -- the tab bar's context menu's "Make
-        Global"/"Make Local" (not offered for either builtin, see
-        _on_tab_bar_context_menu). session.trace_filter.FilterProfileRegistry
-        carries the profile's current checked state over to its new storage
-        location in the selection store (keyed by the now-focused dock)
-        rather than starting it over empty, so flipping never looks like it
-        discarded a pick.
-        """
-        if not self._profile_registry.set_profile_scope(profile_id, new_scope):
-            if profile_id == self._active_profile_id:
-                self._update_profile_scope_checkbox()
-            return
-        is_active = profile_id == self._active_profile_id
-        if is_active:
+    def _show_card_change(self, change: CardChange, *, announce: bool = True) -> None:
+        """Draws what one FilterCards word did: the tab bar always, the
+        checkboxes and a redraw of the facets when the active card changed,
+        and `profiles_changed` for a user's edit (`announce`) so the handler
+        stores the panel's View half. The project already holds the cards."""
+        if change.active_changed:
             self._update_data_pool_checkbox_enabled()
             self._update_profile_scope_checkbox()
         self._rebuild_tab_bar()
-        if is_active:
-            # The active card's facets now come from the other universe
-            # (Global vs Local), so the focused dock needs the same redraw a
-            # tab click gets.
+        if change.active_changed:
             self.active_profile_focus_changed.emit()
-        self.profiles_changed.emit()
+        if change.changed and announce:
+            self.profiles_changed.emit()
+
+    def set_profile_scope(self, profile_id: str, new_scope: str) -> None:
+        """The tab bar's "Make Global"/"Make Local" and the scope checkbox
+        (neither offered for a builtin) -- FilterCards.set_scope."""
+        change = self._cards.set_scope(profile_id, new_scope)
+        if not change.changed and profile_id == self._active_profile_id:
+            # Refused: put the checkbox back where the card still is.
+            self._update_profile_scope_checkbox()
+        self._show_card_change(change)
 
     def _update_add_profile_enabled(self) -> None:
         """Greys the "+" button out while no graph has focus (§1.37): a fresh
@@ -234,101 +217,53 @@ class ProfileTabsMixin:
         # graph the user is looking at; "Make Global" is one context-menu
         # click (or the cb_profile_scope checkbox) away once they decide it
         # should apply everywhere.
-        profile = self._add_profile(_NEW_PROFILE_NAME, scope="local", make_active=True)
+        change = self._cards.add(_NEW_PROFILE_NAME)
+        self._show_card_change(change)
+        if not change.changed:
+            return
         # Prompt for a name right away -- "New Filter" is a placeholder, not
         # a name anyone wants to keep, and renaming it later means finding
         # the tab's double-click or context menu again.
-        self._on_tab_bar_double_clicked(self._tab_order.index(profile.id))
-        # The new card is an edit even when the name prompt was cancelled.
-        self.profiles_changed.emit()
+        self._on_tab_bar_double_clicked(self._tab_order.index(self._active_profile_id))
 
     def rename_profile(self, profile_id: str, new_name: str) -> None:
-        if not self._profile_registry.rename_profile(profile_id, new_name):
-            return
-        self._rebuild_tab_bar()
-        self.profiles_changed.emit()
+        self._show_card_change(self._cards.rename(profile_id, new_name))
 
     def remove_profile(self, profile_id: str) -> None:
-        """
-        Refuses to remove a builtin -- "Global" and "Local" always exist.
-        Removing the active custom profile falls back to the "Local" builtin
-        specifically (not just "whatever is first"):
-        it is always there to land on, the same way closing a custom view
-        returns you to a default one.
-        """
-        was_active = self._profile_registry.remove_profile(profile_id)
-        if was_active is None:
-            return  # unknown profile or a builtin -- remove_profile() was a no-op
-        if was_active:
-            self._activate_profile(BUILTIN_LOCAL_ID)
-        self._rebuild_tab_bar()
-        self.profiles_changed.emit()
+        """The tab bar's "Delete" -- FilterCards.remove (a builtin is refused;
+        the active card falls back to "Local")."""
+        self._show_card_change(self._cards.remove(profile_id))
 
-    def _drop_owned_local_cards(self, is_orphan: Callable[[Optional[str]], bool]) -> None:
-        """Removes every custom Local card whose `owner_dock_id` satisfies
-        `is_orphan` (and with it, via FilterProfileRegistry.remove_profile,
-        its selections and offerings). The two callers below differ only in
-        that predicate."""
-        if self._profile_registry.drop_owned_local_cards(is_orphan):
-            self._activate_profile(BUILTIN_LOCAL_ID)
-        self._rebuild_tab_bar()
-
-    def forget_dock(self, dock_id: str) -> None:
+    def forget_dock(self, dock_id: str, *, is_change: bool = True) -> None:
         """
         Drops the custom Local cards owned by `dock_id` -- called from
-        gui.workspace.workspace.Workspace.close_specific_tab
-        when a GraphDock closes (§1.37). No open dock carries that id any
-        more, so its cards would otherwise linger forever, invisible.
+        gui.workspace.workspace.Workspace.close_dock when a GraphDock
+        closes (§1.37). A close that is no edit of the user's passes
+        `is_change=False`: a project swap's (those cards belong to the
+        outgoing project, #640) and a tab that never opened (#1061) -- see
+        FilterCards.forget_graph.
         """
-        self._drop_owned_local_cards(lambda owner: owner == dock_id)
-        # The dock is gone, so its restore memory is dead weight -- and
-        # _drop_owned_local_cards already pruned any entries that pointed at
-        # its now-removed cards.
-        self._profile_registry.drop_dock_memory(dock_id)
+        self._show_card_change(self._cards.forget_graph(dock_id, is_change=is_change),
+                               announce=is_change)
 
     def prune_orphan_dock_cards(self, open_dock_ids: Set[str]) -> None:
         """
-        Drops custom Local cards whose owner dock is not among `open_dock_ids`
-        -- called once after a project's workspace has been restored
-        (gui.handlers.project_document.ProjectDocumentHandler.open_project). A
-        restored dock takes back the id it was saved with (§1.94), so only a
-        card whose owner did not come back -- its recipe was skipped -- is
-        silently discarded (§1.37).
+        Drops custom Local cards whose owner dock did not come back -- called
+        once after a project's workspace has been restored
+        (gui.handlers.project_document.ProjectDocumentHandler.open_project).
+        No edit of the user's, so nothing is announced (FilterCards.prune_orphans).
         """
-        open_ids = set(open_dock_ids)
-        self._drop_owned_local_cards(lambda owner: owner not in open_ids)
+        self._show_card_change(self._cards.prune_orphans(open_dock_ids), announce=False)
 
     def duplicate_profile(self, source_profile_id: str) -> Optional[str]:
         """
-        Adds a profile that copies `source_profile_id`'s scope, column
-        configuration and checked state, and makes it active -- the tab bar
-        context menu's "Duplicate" (ticket #47). The copy is never `builtin`,
-        even when the source is: it can be renamed and deleted like any custom
-        profile, while "Global" and "Local" themselves stay protected.
-
-        The column configuration lives in the project, not on this panel, so
-        the copy of that half is left to gui.handlers.filter_routing via
-        `profile_duplicated`; the checked state is cloned here, before the copy
-        is activated, so the redraw the activation triggers reads a whole
-        profile rather than half of one.
+        The tab bar's "Duplicate" (ticket #47) -- FilterCards.duplicate copies
+        the card's scope, checked values and configuration and makes the copy
+        active. Returns the copy's id, or None for an unknown source.
         """
-        # Added inactive, then activated only after profile_duplicated has run:
-        # its handler puts the copied FilterCardConfig into the project, and the
-        # redraw _activate_profile triggers must see that card, not re-derive a
-        # default one.
-        copy = self._profile_registry.duplicate_profile_identity(source_profile_id)
-        if copy is None:
-            return None
-        # Clone the source's FilterSelections and offerings under
-        # the same dock keys before the copy is activated, so the redraw the
-        # activation triggers reads a whole profile rather than half of one
-        #.
-        self._selection_store.copy_selections(source_profile_id, copy.id)
-        self.profile_duplicated.emit(source_profile_id, copy.id)
-
-        self._activate_profile(copy.id)
-        self._rebuild_tab_bar()
-        return copy.id
+        change = self._cards.duplicate(source_profile_id)
+        self._show_card_change(change)
+        return self._active_profile_id if change.changed else None
 
     def _visible_profiles(self) -> List[FilterProfile]:
         """
@@ -338,7 +273,7 @@ class ProfileTabsMixin:
         card whose `owner_dock_id` is some other dock is simply absent from
         the bar until that dock has focus again.
         """
-        return self._profile_registry.visible_profiles()
+        return self._cards.visible_profiles()
 
     def _rebuild_tab_bar(self) -> None:
         """
@@ -448,7 +383,7 @@ class ProfileTabsMixin:
         selection_store.export_global_selections(), a Local one's from whichever
         TabSpec holds it -- see the module docstring.
         """
-        return self._profile_registry.serialize_profile_identities()
+        return self._cards.serialize_profile_identities()
 
     def reset_to_builtins(self) -> None:
         """
@@ -458,7 +393,7 @@ class ProfileTabsMixin:
         gui.handlers.filter_routing.restore_filter_state before it layers a
         saved state on top. Never emits, like the restore calls it precedes.
         """
-        self._profile_registry.reset_to_builtins()
+        self._cards.reset_to_builtins()
         blocked = self.cb_filter_data_pool.blockSignals(True)
         self.cb_filter_data_pool.setChecked(False)
         self.cb_filter_data_pool.blockSignals(blocked)
@@ -477,7 +412,7 @@ class ProfileTabsMixin:
         exist to key into. Signals are not emitted here: the project is still
         being opened, nothing downstream should react yet.
         """
-        self._profile_registry.restore_profile_identities(raw_profiles)
+        self._cards.restore_profile_identities(raw_profiles)
         self._rebuild_tab_bar()
 
     def set_active_profile_id_from_restore(self, profile_id: Optional[str]) -> None:
@@ -489,6 +424,6 @@ class ProfileTabsMixin:
         registered. Never emits (matches restore_profile_identities()): the
         project is still being opened.
         """
-        target = self._profile_registry.resolve_restore_target(profile_id)
+        target = self._cards.resolve_restore_target(profile_id)
         self._activate_profile(target, emit=False)
         self._rebuild_tab_bar()

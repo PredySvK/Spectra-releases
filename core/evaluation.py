@@ -13,10 +13,9 @@ module changing.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 from core.data_block import NVHDataBlock
-from core.units import UnitPreferences, convert_signal_to_global_unit
 
 
 @dataclass(frozen=True)
@@ -56,7 +55,7 @@ class CurveIdentity:
     typed Curve metadata record (`curve_metadata`, ADR §1.184). Its text and
     sort key are made in one place, view_models.evaluation -- never parsed
     back from a string (#793). Built by the dock adapter
-    (gui/workspace/evaluation_adapter.py) from the same identity machinery
+    (view_models.evaluation.resolve_evaluation_curves) from the same identity machinery
     the Filter panel uses -- not re-derived here.
     """
     channel: str
@@ -76,8 +75,9 @@ class SingleValue:
 
     Holds the source block and the sample index into it rather than a scaled
     number: the block already carries everything a later Format/Amplitude
-    switch needs (`NVHDataBlock.to_display_values`, ADR §1.60/§1.61), so
-    `display_value()` re-derives the shown number on demand instead of a
+    switch needs (`NVHDataBlock.to_display_values`, ADR §1.60/§1.61), so the
+    shown number is re-derived on demand by the one chain a curve is shown
+    through (`view_models.evaluation.resolve_single_value`) instead of a
     second copy of the scaling table. `sample_index` is None for a curve with
     no finite sample -- the empty Single value ("--" in the table), never a
     dropped row.
@@ -90,36 +90,6 @@ class SingleValue:
     @property
     def is_empty(self) -> bool:
         return self.sample_index is None
-
-    def display_value(
-        self,
-        spectrum_format: str = "linear",
-        amplitude_mode: str = "rms",
-        prefs: Optional[UnitPreferences] = None,
-    ) -> Tuple[Optional[float], str]:
-        """The Single value in the requested Format x Amplitude view. Format
-        and lin/dB never move a maximum, Amplitude can: read a
-        row from `EvaluationTable.rows_in` of the same `amplitude_mode`."""
-        if self.is_empty:
-            # The unit a valued row of this curve would carry, Amplitude and
-            # Format included: a curve without a value still has a unit.
-            _, empty_unit = self.block.to_display_values(spectrum_format, amplitude_mode)
-            if prefs is not None:
-                _, empty_unit = convert_signal_to_global_unit(
-                    None, empty_unit, self.block.channel_type, prefs
-                )
-            if empty_unit.endswith(" PEAK"):
-                empty_unit = empty_unit[:-5] + " Peak"
-            return None, empty_unit
-
-        values, unit = self.block.to_display_values(spectrum_format, amplitude_mode)
-        if prefs is not None:
-            values, unit = convert_signal_to_global_unit(
-                values, unit, self.block.channel_type, prefs
-            )
-        if unit.endswith(" PEAK"):
-            unit = unit[:-5] + " Peak"
-        return float(values[self.sample_index]), unit
 
     @property
     def x_value(self) -> Optional[float]:
@@ -158,6 +128,15 @@ class EvaluationTable:
         if amplitude_mode == "peak" and self.peak_rows is not None:
             return self.peak_rows
         return self.rows
+
+    def joined(self, others: Sequence["EvaluationTable"]) -> "EvaluationTable":
+        """This table with the rows of `others` after its own: the same Evaluation
+        over more curves, run in parts (one spectrogram at a time)."""
+        return replace(
+            self,
+            rows=self.rows + tuple(row for other in others for row in other.rows),
+            peak_rows=(None if self.peak_rows is None else
+                       self.peak_rows + tuple(row for other in others for row in other.rows_in("peak"))))
 
 
 @dataclass(frozen=True)

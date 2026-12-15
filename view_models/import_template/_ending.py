@@ -89,11 +89,8 @@ class WizardEnding:
         `name`, blank when it can: not blank, not a built-in's, not one of the
         project's templates, not the original.
         """
-        name = name.strip()
         taken = {other.strip().lower() for other in self.taken_names} | {original_name.strip().lower()}
-        if name and name.lower() in taken:
-            return f"A template '{name}' exists already; save the new one under another name."
-        return resolve_library_save_problem(name, self.builtin_names)
+        return resolve_library_save_problem(name, self.builtin_names, taken=name.strip().lower() in taken)
 
     def resolve_saved_as(self, action: str) -> str:
         """How a wizard that ended in `action` saved: `SAVED_APPLIED` wrote nowhere, `SAVED_NEW` is in the library."""

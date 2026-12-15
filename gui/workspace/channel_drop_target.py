@@ -4,16 +4,12 @@
 """
 Accepts an internal channel drag and forwards its payload upward.
 
-Mixed into GraphDock and SpectrogramDock. Both used to carry a
-byte-for-byte copy of dragEnterEvent/dropEvent plus the MIME type name --
-a contract shared across two files, so a typo in one copy of
-"application/x-nvh-channels" would have made a drop silently do nothing
-with nothing to flag it. One home now owns the name and the payload shape.
+Mixed into GraphDock. One home owns the MIME type name
+"application/x-nvh-channels" and the payload shape, so a typo cannot make a
+drop silently do nothing in one place only.
 
-A plain mixin (like BandRmsCursorsMixin): the concrete dock is the
-WorkspaceDock, which declares the signals, so it must come before
-WorkspaceDock in the bases and it is responsible for calling
-setAcceptDrops(True).
+A plain mixin (like BandRmsCursorsMixin), placed before QWidget in
+GraphDock's bases. GraphDock declares the signals and calls setAcceptDrops(True).
 """
 
 import json
@@ -28,7 +24,7 @@ SELECTION_DRAG_MIME = "application/x-nvh-selection"
 
 
 class ChannelDropTargetMixin:
-    # Emits WorkspaceDock.sig_channels_dropped / sig_selection_dropped, which
+    # Emits GraphDock.sig_channels_dropped / sig_selection_dropped, which
     # decouple the dock from the routing logic in Workspace.
 
     def dragEnterEvent(self, event):

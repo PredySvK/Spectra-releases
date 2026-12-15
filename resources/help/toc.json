@@ -117,7 +117,11 @@
   },
   {
    "id": "workflow/intro",
-   "children": [{"id": "workflow/canvas"}]
+   "children": [
+    {
+     "id": "workflow/canvas"
+    }
+   ]
   },
   {
    "id": "evaluation/intro",
@@ -179,6 +183,17 @@
     },
     {
      "id": "updates/intro"
+    }
+   ]
+  },
+  {
+   "id": "ai_agents/intro",
+   "children": [
+    {
+     "id": "ai_agents/connect"
+    },
+    {
+     "id": "ai_agents/using"
     }
    ]
   }

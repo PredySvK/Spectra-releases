@@ -56,8 +56,10 @@ def _ascending(values: np.ndarray, matrix: np.ndarray, axis: int) -> Tuple[np.nd
     return values, matrix
 
 
-def build_drawn_spectrogram(model: SpectrogramModel, x_axis_unit: str = X_AXIS_NATIVE) -> DrawnSpectrogram:
-    """``model`` as it is drawn under the global X axis unit ``x_axis_unit``."""
+def build_drawn_spectrogram(model: SpectrogramModel, x_axis_unit: str = X_AXIS_NATIVE,
+                            title: str = "") -> DrawnSpectrogram:
+    """``model`` as it is drawn under the global X axis unit ``x_axis_unit``,
+    under ``title`` (``GraphContent.spectrogram_title``)."""
     frequency_axis = resolve_x_axis_display("frequency", x_axis_unit)
     bottom_axis = resolve_x_axis_display(model.x_quantity, x_axis_unit)
 
@@ -81,5 +83,5 @@ def build_drawn_spectrogram(model: SpectrogramModel, x_axis_unit: str = X_AXIS_N
         y_unit=frequency_axis.unit,
         z_unit="dB" if decibel else format_display_unit(model.z_unit),
         decibel=decibel,
-        title=model.title,
+        title=title,
     )

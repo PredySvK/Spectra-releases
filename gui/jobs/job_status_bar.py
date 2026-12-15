@@ -57,6 +57,7 @@ _OUTCOME_TEXT = {
     JobState.FAILED: "Failed",
     JobState.CANCELLED: "Cancelled",
     JobState.SUPERSEDED: "Superseded",
+    JobState.INTERRUPTED: "Interrupted",
 }
 
 
@@ -69,7 +70,6 @@ class JobStatusBar(QWidget):
         super().__init__(parent)
         self.job_runner = job_runner
         self._job_id = None
-        self._cancelling_job_id = None
         self._full_text = ""
         self._note = None
 
@@ -123,13 +123,9 @@ class JobStatusBar(QWidget):
     def _cancel_current(self):
         if self._job_id is not None:
             self.job_runner.cancel(self._job_id)
-            # cancel() only sets the token; a job with a step in flight stays
-            # RUNNING until it returns, so the button has to disable itself to
-            # show the click registered. The old `state is not CANCELLED` guard
-            # never fired -- _pick_job only ever returns running jobs (audit 02,
-            # finding S3/3.11).
-            self._cancelling_job_id = self._job_id
-            self.btn_cancel.setEnabled(False)
+            # A job with a step in flight stays RUNNING until it returns; the
+            # button reads `is_stopping` from the runner (`job_changed`
+            # refreshes it), so a cancel from the Jobs dock disables it too.
 
     def _pick_job(self):
         """Newest loud running job, or None."""
@@ -185,7 +181,7 @@ class JobStatusBar(QWidget):
 
         running = len(self.job_runner.running_jobs())
         self.others.setText(f"+{running - 1} more" if running > 1 else "")
-        self.btn_cancel.setEnabled(record.job_id != self._cancelling_job_id)
+        self.btn_cancel.setEnabled(not self.job_runner.is_stopping(record.job_id))
 
     def _show_finished(self, record):
         outcome = _OUTCOME_TEXT.get(record.state, record.state.value)

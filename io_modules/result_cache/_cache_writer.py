@@ -21,7 +21,7 @@ committing the set around them is ProjectSession's job, on the GUI thread.
 """
 import os
 from dataclasses import dataclass, field
-from typing import AbstractSet, Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import h5py
 
@@ -43,19 +43,6 @@ class ChannelBlocks:
     blocks: List[NVHDataBlock]
 
 
-def shard_channel_name(name: str, index: int, clashing: AbstractSet[str]) -> str:
-    """
-    The name a shard files one channel under: its own name, or the name plus
-    its channel index when another channel of the same file shares the name
-    (`clashing`). Neither twin claims the bare name, so a lookup by that name
-    misses rather than guessing which one it meant (#320).
-
-    The one rule for both sides -- the batch that files a channel and Load
-    Result Sets that looks it up again (#1085).
-    """
-    return f"{name} #{index}" if name in clashing else name
-
-
 @dataclass
 class SourceResult:
     """Everything computed for one measurement file, identified the same
@@ -70,6 +57,11 @@ class SourceResult:
     # result set so it explains itself even when handed over without its
     # project (see core.project_model.SourceEntry.excel_metadata).
     excel_metadata: Dict[str, Any] = field(default_factory=dict)
+    # How the file was read: its Import template with a fingerprint of the
+    # copy (io_modules.import_template.resolve_template_read_by), blank for a
+    # file read without one. Cache lookup compares it, so results read by an
+    # edited or reassigned template are a miss (results §1.405).
+    read_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -82,15 +74,18 @@ class ResultSetDraft:
     across threads. ProjectSession creates it (begin_result_set) and finishes
     it (commit_result_set / abort_result_set), through _cache_draft.
     """
-    folder: str                 # absolute; may be a staging folder on overwrite
+    folder: str                 # absolute; the staging folder the shards go to
     kind: str
     label: str
     params: Dict[str, Any]
     params_hash: str
     created_utc: str
     compression: Optional[str] = None
-    # The set an overwrite replaces; "" when `folder` already is the final one.
+    # The folder the set takes at commit. create_draft always sets it; "" is a
+    # draft built by hand (tests) that writes straight into its final folder.
     final_folder: str = ""
+    # Whether a set already holds `final_folder` and is replaced at commit.
+    replaces: bool = False
 
 
 def write_result_shard(draft: ResultSetDraft, source: SourceResult) -> Dict[str, Any]:
@@ -149,6 +144,7 @@ def manifest_entry_for(source: SourceResult) -> Dict[str, Any]:
         "size_bytes": source.size_bytes,
         "mtime_ns": source.mtime_ns,
         "excel_metadata": dict(source.excel_metadata),
+        "read_by": source.read_by,
         "channels": [
             {
                 "channel_name": channel.channel_name,

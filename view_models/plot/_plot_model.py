@@ -47,7 +47,7 @@ class Trace:
 
     ``y`` is in the display unit (``unit``); ``y_raw`` is the untouched source
     array in ``source_unit``. Keeping both means a global-unit change is
-    ``rebuild_with_units(model, settings)`` with no I/O. ``channel_type`` drives
+    ``rebuild_in_display_settings(model, settings)`` with no I/O. ``channel_type`` drives
     the ordinate label and the display-unit choice.
     """
 
@@ -60,7 +60,7 @@ class Trace:
     # builder has been taught to stamp yet. Undeclared draws unconditionally
     # regardless of the dock's x_domain: the
     # alternative default -- hide unless it matches -- would blank out every
-    # existing dock that doesn't set it, the same class of mistake as §1.29's
+    # existing dock that doesn't set it, the same class of mistake as §1.56's
     # "Global branch offered an empty Channel facet".
     x_quantity: str = ""
     source_unit: str = ""
@@ -95,7 +95,7 @@ class Trace:
     compute_spec: Optional[Dict[str, Any]] = None
     # The Spectrum format and Amplitude the curve's values are shown in
     # -- "" for what it is not in; recorded only by
-    # build_trace_shown_as, whichever way the curve arrived (§1.258). A cursor
+    # build_trace_shown_as, whichever way the curve arrived (§1.257). A cursor
     # readout names the amplitude, a dropped spectrum can take both over
     # (channel_drop).
     spectrum_format: str = ""
@@ -120,11 +120,10 @@ class Trace:
 
 @dataclass
 class ViewSpec:
-    """Axes, title and background -- everything about the frame around the curves."""
+    """Title, ordinate and background -- everything about the frame around the
+    curves but the bottom axis, which is the X domain's (``resolve_graph_x_axis``)."""
 
     title: str = ""
-    x_label: str = ""
-    x_unit: str = ""
     y_label: str = ""
     y_unit: str = ""
     # The ordinate's quantity ("rpm" for a speed channel, else ""): it puts a
@@ -161,7 +160,7 @@ class PlotModel:
     # decided" -- every trace draws regardless of its own x_quantity, which is
     # also what an empty model defaults to before its first trace lands.
     x_domain: str = ""
-    # Which parts every trace's Curve name (Trace.label) is made of; GraphCurves
+    # Which parts every trace's Curve name (Trace.label) is made of; GraphContent
     # stamps its graph's own on every model it holds (plot §1.296).
     legend_config: LegendConfig = LegendConfig()
 
@@ -189,7 +188,6 @@ class SpectrogramModel:
     # (issue #459) knows whether it rescales; the left axis is always frequency.
     x_quantity: str = "time"
     color_scale: str = "linear"
-    title: str = ""
     z_unit: str = ""
     block: Optional[Any] = None
     # The recipe the waterfall was computed and shown with -- what a saved tab

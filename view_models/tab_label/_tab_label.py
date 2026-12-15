@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional, Sequence, Union
 
-from core.units import strip_channel_name_prefix
+from selection.channel_identity import format_channel_name
 from view_models.analysis_kinds import resolve_analysis_kind
 
 MAX_TAB_LABEL_LENGTH: int = 25
@@ -73,7 +73,7 @@ def _deduplicate_sources(sources: Sequence[Union[TabSource, Mapping[str, Any]]])
         if source.result_set_id:
             deduped.append(source)
         else:
-            clean_chan = strip_channel_name_prefix(source.channel_name)
+            clean_chan = format_channel_name(source.channel_name)
             key = (source.file_name, clean_chan)
             if key not in seen_measurement_keys:
                 seen_measurement_keys.add(key)
@@ -87,7 +87,7 @@ def _subject_of(deduped: Sequence[TabSource]) -> str:
     n = len(deduped)
     if n == 0:
         return ""
-    cleaned_channels = [strip_channel_name_prefix(s.channel_name) for s in deduped]
+    cleaned_channels = [format_channel_name(s.channel_name) for s in deduped]
     if n == 1:
         return cleaned_channels[0]
     files = [s.file_name for s in deduped if s.file_name]
@@ -142,7 +142,7 @@ def build_tab_label(
     n = len(deduped)
 
     # Build sources tooltip lines
-    cleaned_channels = [strip_channel_name_prefix(s.channel_name) for s in deduped]
+    cleaned_channels = [format_channel_name(s.channel_name) for s in deduped]
     source_lines: List[str] = []
     for s, ch in zip(deduped, cleaned_channels, strict=True):
         if s.file_name and ch:

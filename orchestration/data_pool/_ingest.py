@@ -15,10 +15,11 @@ Two properties of the run are the reason it is written the way it is:
   including the token that says which run it is, is complete before `submit`,
   and `submit` is the last statement that touches it.
 * **Per-run state lives in the state dict captured by the callbacks, not on
-  self.** A second Add supersedes the first through `slot_key`, but the
-  superseded run's folder read is still in flight and its `on_done` lands
-  afterwards; holding its state anywhere shared would let it write into the
-  run that replaced it (audit 02, S3/3.1).
+  self.** A run is the project's work of the one replacing kind `INGEST`: a
+  second Add replaces the first, and its Job owner delivers nothing of the
+  replaced run any more (background-work §1.412), so what lands is always
+  the newest run's. A New or Open ends the owner, and nothing of the old
+  project's run lands at all (NEW-1).
 
 All internal documentation strings and variable labels are standardly written
 in English.
@@ -35,7 +36,7 @@ from core.import_template import ImportTemplate
 from io_modules.import_template import (
     resolve_installed_template, resolve_installed_templates, read_template_candidates, resolve_template_name_fit,
 )
-from io_modules.pool_ingest_plan import discover_selection_tree
+from io_modules.pool_ingest_plan import FolderSpellings, discover_selection_tree
 from io_modules.measurement_files import (
     canonical_path, discover_measurement_files, resolve_imported_result_reader, is_measurement_file,
 )
@@ -58,13 +59,14 @@ from io_modules.project_store import DirectoryIndex, read_root_directories
 from orchestration.data_pool._source_amplitude import (
     SourceAmplitudeAsker, plan_source_amplitude_questions, resolve_file_amplitudes,
 )
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner, WorkKind
 from io_modules.scan_cache import ScannedDirectory, read_pool_folder
 from session.data_pool import Admission, IntegrateResult
 from session.source_entries import apply_setup_label
 from session.source_location import build_source_location
 
-INGEST_SLOT_KEY = "pool_ingest"
+# Planning and reading are one kind: a second run replaces the first wherever it is.
+INGEST = WorkKind("Data Pool ingest", replaces=True)
 
 
 @dataclass(frozen=True)
@@ -102,14 +104,10 @@ class IngestPlan:
         return bool(self.directories)
 
 
-def plan_pool_ingest(paths, folder_files: Optional[dict] = None, project_path=None,
-                     roots=(), sources=(), templates: Sequence[ImportTemplate] = ()) -> IngestPlan:
+def plan_pool_ingest(paths, project_path=None, roots=(), sources=(),
+                     templates: Sequence[ImportTemplate] = ()) -> IngestPlan:
     """
-    Turns a path selection into the plan one ingest runs on.
-
-    `folder_files` is the explicit form used by a folder re-scan, which names
-    its folders and passes no paths: it re-tags nothing and inherits no parent
-    sheet, so both maps come out empty.
+    Turns the path selection of an Add into the plan its run reads.
 
     Walks each selected folder tree once and reads the headers of generic-suffix
     files, so for a path selection it runs on a worker (`plan_ingest_run`).
@@ -123,9 +121,13 @@ def plan_pool_ingest(paths, folder_files: Optional[dict] = None, project_path=No
     """
     recognising = (tuple({**resolve_installed_templates(), **{template.name: template for template in templates}}
                          .values()) if templates else None)
-    tree = discover_selection_tree(paths, recognising)
-    known = build_source_location(roots, sources, read_root_directories(project_path, roots))
-    folder_files = folder_files if folder_files is not None else build_ingest_folder_map(tree)
+    root_directories = read_root_directories(project_path, roots)
+    # A folder the project knows keeps its spelling however it was picked, so
+    # a file reached by two paths is one measurement (#1145). Only roots found
+    # on disk just now are resolved, so no unreachable share is asked.
+    tree = discover_selection_tree(paths, recognising, FolderSpellings(root_directories.values()))
+    known = build_source_location(roots, sources, root_directories)
+    folder_files = build_ingest_folder_map(tree)
     candidates = {canonical_path(path): path for directory in tree.walked
                   for path in read_template_candidates(directory, templates)}
     candidates.update({canonical_path(path): path for path in tree.selected_files
@@ -328,7 +330,7 @@ def plan_ingest_run(kind: IngestKind, paths, project_path, roots, sources,
     if kind is IngestKind.REFRESH:
         plan = plan_pool_refresh(tuple(paths), project_path, roots, sources)
     elif kind is IngestKind.ADD:
-        plan = plan_pool_ingest(list(paths), None, project_path, roots, sources, templates)
+        plan = plan_pool_ingest(list(paths), project_path, roots, sources, templates)
     else:
         plan = IngestPlan()
     for name in replaced:
@@ -355,11 +357,11 @@ class PoolIngestUseCase:
     """
     Runs one ingest at a time: an `IngestRequest` in, reports out.
 
-    Knows the pool, the project session and a `JobRunner`, and nothing else --
-    no `app_context`, no window, no Qt. `start()` returns the job id the shell
-    needs in order to follow the run's progress and to cancel it; cancelling is
-    not this object's business, because the only cancel it would ever decide on
-    its own is the supersede that `slot_key` already performs.
+    Knows the pool, the project session and the Job owner of the project as
+    opened, and nothing else -- no `app_context`, no window, no Qt. One use
+    case serves one owner: a project swap builds the next one. `start()`
+    returns the job id the shell follows the run's progress by; `cancel()` is
+    the user's Cancel.
 
     Every run is planned on a worker first, then asks its questions, then reads
     its folders. The project is not changed until the reading starts: a
@@ -367,26 +369,33 @@ class PoolIngestUseCase:
     leaves the project as it was.
     """
 
-    def __init__(self, pool, session, runner: JobRunner, *,
+    def __init__(self, pool, session, owner: JobOwner, *,
                  missing_check: Optional[MissingMeasurementCheck] = None,
                  read_folder: Optional[Callable[..., ScannedDirectory]] = None):
         self._pool = pool
         self._session = session
-        self._runner = runner
+        self._owner = owner
         # What each step runs on a worker: the folder read itself. A test hands
         # in its own so the run can be followed without a disk.
         self._read_folder = read_folder or read_pool_folder
         # Started after every ingest that finished, so a file deleted while the
         # application runs is marked once the next scan of its folder lands.
         self._missing_check = missing_check
-        self._runs = 0
-        self._active_run: Optional[int] = None
+        self._active_run: Optional[dict] = None     # the newest run's state, until it ends
         self._job_id: Optional[int] = None
 
     @property
     def is_running(self) -> bool:
         """Whether a run this use case started is still going."""
         return self._active_run is not None
+
+    def cancel(self) -> None:
+        """The user's Cancel: the run stops, and its end still reports, CANCELLED."""
+        run = self._active_run
+        if run is not None and "cancel_question" in run:
+            run.pop("cancel_question")()        # its questions wait: nothing runs to cancel
+            return
+        self._owner.cancel(INGEST)
 
     @property
     def job_id(self) -> Optional[int]:
@@ -408,8 +417,8 @@ class PoolIngestUseCase:
 
         Planning walks trees, lists folders and reads the headers of `.xlsx` /
         `.txt` files, which is disk work the calling (GUI) thread must not do
-        (#507). It is a job of its own under the same `slot_key`, so a second
-        run supersedes one still planning exactly as one already reading.
+        (#507). It is a job of its own of the same kind `INGEST`, so a second
+        run replaces one still planning exactly as one already reading.
 
         An Add with a template that differs from the project's copy of its
         name asks `askers.library_change` first, before planning, because the
@@ -432,8 +441,7 @@ class PoolIngestUseCase:
         if templates is None:
             self._finish({"on_finished": on_finished}, IngestOutcome(state=JobState.CANCELLED, declined=True))
             return None
-        self._runs += 1
-        run = self._runs
+        run: Dict[str, Any] = {}
         planned: Dict[str, Any] = {"plan": None, "failures": []}
         # One snapshot of the project for the worker, taken here.
         inputs = self._pool.prepare_scan_inputs()
@@ -441,21 +449,36 @@ class PoolIngestUseCase:
         replaced = tuple(template.name for template in templates.replacements)
         label = label.format(name=", ".join(replaced))
 
-        def _on_planned(record) -> None:
-            if run != self._active_run:
+        def _declined(state: JobState = JobState.CANCELLED) -> None:
+            self._active_run = None
+            self._job_id = None
+            self._finish({"on_finished": on_finished}, IngestOutcome(state=state, declined=True))
+
+        def _answer_and_begin(plan: IngestPlan) -> None:
+            run.pop("cancel_question", None)
+            if self._active_run is not run:     # cancelled while the question waited
                 return
+            plan, amplitudes = self._ask(request, plan, askers)
+            if amplitudes is None:
+                _declined()
+                return
+            self._write_templates(templates)
+            self._begin(request, plan, source_amplitudes=amplitudes,
+                        on_folder=on_folder, on_finished=on_finished)
+
+        def _on_planned(record) -> None:
             plan = planned["plan"]
             if record.state is JobState.DONE and plan is not None:
-                plan, amplitudes = self._ask(request, plan, askers)
-                if amplitudes is None:
-                    self._active_run = None
-                    self._job_id = None
-                    self._finish({"on_finished": on_finished},
-                                 IngestOutcome(state=JobState.CANCELLED, declined=True))
+                if not (request.asks and self._has_questions(plan, askers)):
+                    _answer_and_begin(plan)
                     return
-                self._write_templates(templates)
-                self._begin(request, plan, source_amplitudes=amplitudes,
-                            on_folder=on_folder, on_finished=on_finished)
+                # The questions go through the owner, not from this callback:
+                # never under another dialog, and not at all once the
+                # project is replaced (background-work §1.412 b.9). Cancel
+                # meanwhile ends the run without them. A plan with nothing
+                # to ask reads at once.
+                run["cancel_question"] = _declined
+                self._owner.when_no_dialog(lambda: _answer_and_begin(plan))
                 return
             self._active_run = None
             self._job_id = None
@@ -471,19 +494,21 @@ class PoolIngestUseCase:
         # The run exists before submit, which may finish the whole run --
         # planning and folders -- before it returns.
         self._active_run = run
-        job_id = self._runner.submit(
-            label,
+        job_id = self._owner.run(
+            INGEST, label,
             [job_step(step_label, plan_ingest_run, request.kind, request.paths,
                       inputs["project_path"], inputs["roots"], inputs["sources"],
                       templates.reading, replaced, tuple(self._pool.pool_directories))],
-            lane="batch", slot_key=INGEST_SLOT_KEY, max_parallel=1, quiet=request.quiet,
+            lane="batch", max_parallel=1, quiet=request.quiet,
             on_step=lambda plan, _index: planned.update(plan=plan),
             on_error=lambda message, _index: planned["failures"].append(
                 (step_label, message.splitlines()[0])),
             on_done=_on_planned,
         )
-        if self._active_run == run:
+        if self._active_run is run:
             self._job_id = job_id
+            if job_id is None:                  # an ended owner starts nothing
+                self._active_run = None
         return job_id
 
     def plan_follow_up(self, outcome: IngestOutcome, askers: IngestAskers) -> Optional[IngestRequest]:
@@ -550,6 +575,14 @@ class PoolIngestUseCase:
         return (plan, amplitudes) if amplitudes is not None else (None, None)
 
     @staticmethod
+    def _has_questions(plan: IngestPlan, askers: IngestAskers) -> bool:
+        """Whether `_ask` would put a question to the user for this plan."""
+        if plan.ambiguous and askers.import_template is not None:
+            return True
+        return bool(askers.source_amplitude is not None
+                     and plan_source_amplitude_questions(plan.imported_files))
+
+    @staticmethod
     def _resolve_ambiguous(plan: IngestPlan, ask: Optional[ImportTemplateAsker]) -> Optional[IngestPlan]:
         """
         The plan with every file that fits several Import templates put to the
@@ -583,11 +616,9 @@ class PoolIngestUseCase:
         return resolve_file_amplitudes(plan.imported_files, answers)
 
     def _begin(self, request: IngestRequest, plan: IngestPlan, *, source_amplitudes: Dict[str, str],
-               on_folder, on_finished) -> int:
-        self._runs += 1
+               on_folder, on_finished) -> Optional[int]:
         quiet = request.quiet
         state = {
-            "run": self._runs,
             "request": request,
             "plan": plan,
             "quiet": quiet,
@@ -613,17 +644,19 @@ class PoolIngestUseCase:
 
         # Last statement that touches the run: submit() may report the whole
         # job finished before it returns.
-        self._active_run = state["run"]
-        job_id = self._runner.submit(
-            f"Add to Data Pool - {len(steps)} folder(s)", steps,
-            lane="batch", slot_key=INGEST_SLOT_KEY, max_parallel=1, quiet=quiet,
-            progress_keyword="progress_fn",
+        self._active_run = state
+        job_id = self._owner.run(
+            INGEST, f"Add to Data Pool - {len(steps)} folder(s)", steps,
+            lane="batch", max_parallel=1, quiet=quiet,
+            progress_keyword="progress_fn", cancel_token_keyword="cancel_token",
             on_step=lambda scanned, index: self._on_scanned(state, scanned, index),
             on_error=lambda message, index: self._on_failed(state, message, index),
             on_done=lambda record: self._on_finished(state, record),
         )
-        if self._active_run == state["run"]:
+        if self._active_run is state:
             self._job_id = job_id
+            if job_id is None:                  # an ended owner starts nothing
+                self._active_run = None
         return job_id
 
     @staticmethod
@@ -693,10 +726,6 @@ class PoolIngestUseCase:
         ))
 
     def _on_finished(self, state: dict, record) -> None:
-        # A superseded run's late on_done: the run that replaced it owns the
-        # screen now, and this one has nothing left to say (audit 02, S3/3.1).
-        if state["run"] != self._active_run:
-            return
         self._active_run = None
         self._job_id = None
 

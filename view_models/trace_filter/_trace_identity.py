@@ -2,8 +2,9 @@
 # FILE: view_models/trace_filter/_trace_identity.py
 # =====================================================================
 """
-Turning one already-drawn Trace into the TraceIdentity a filter facet is
-built from (`selection.trace_filter.TraceIdentity`), plus the parameter-set
+Turning one graph item -- a drawn Trace, or the header of a spectrogram or a
+stored curve -- into the TraceIdentity a filter facet, adoption and
+Evaluation are built from (`selection.trace_filter.TraceIdentity`), plus the parameter-set
 signature reading straight off a Trace's own compute_spec.
 
 Lives in ``view_models/trace_filter`` (Floor 3: presentation state, no Qt).
@@ -12,17 +13,23 @@ Qt-free, unit-testable without a QApplication.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from core.block_kinds import KIND_ORDER_RESIDUAL, KINDS, PARAM_ORDER, STEP_READ
 from core.curve_recipe import resolve_curve_recipe
+from core.data_block import BlockHeader, NVHDataBlock
 from core.project_model import SourceEntry
 from view_models.plot import Trace, build_compute_spec
+from io_modules.item_location import ResultSetItem
 from io_modules.measurement_files import canonical_path
 from selection.channel_identity import split_channel_base_and_direction
 from selection.parameter_sets import parameter_signature
 from selection.source_facets import resolve_channel_type
 from selection.trace_filter import Signature, TraceIdentity, identities_match
+
+# A graph item's block: with values, or only its header (results §1.379).
+ItemBlock = Union[NVHDataBlock, BlockHeader]
 
 # x_quantity -> kind, for the one-axis (curve-shaped) kinds with an
 # unambiguous (single) axis quantity -- a spectrogram's two axes never reach a
@@ -42,99 +49,138 @@ KIND_BY_X_QUANTITY: Dict[str, str] = {
 }
 
 
-def identity_for_trace(trace: Trace, sources_by_path: Dict[str, SourceEntry],
-                       result_set_labels: Optional[Dict[str, str]] = None) -> TraceIdentity:
+@dataclass(frozen=True)
+class ItemHeader:
     """
-    Builds a TraceIdentity from one Trace.
+    What a graph item's identity is read from when no Trace carries it -- a
+    spectrogram, a curve read off a Result set: its block, with or without
+    values (an NVHDataBlock or a BlockHeader), the Result set holding it and
+    its metadata reference. The fields are the ones a Trace carries under
+    the same names, so `identity_for_item` reads either (dock §1.378 b.8).
+    """
+    block: ItemBlock
+    channel_name: str
+    channel_type: str
+    file_name: str
+    x_quantity: str
+    compute_spec: Optional[Dict[str, Any]]
+    result_set_id: str = ""
+    meta_ref: Optional[Mapping[str, Any]] = None
 
-    `source` is None both for a trace with no meta_ref (a manually dropped
+
+def build_item_header(block: ItemBlock, result_set_id: str = "",
+                      meta_ref: Optional[Mapping[str, Any]] = None,
+                      channel_name: str = "") -> ItemHeader:
+    """
+    The header of the item `block` is, its values read or not. Without a
+    `meta_ref` the block's own source names its measurement and channel
+    index; without a `channel_name` its source names the channel.
+    """
+    if meta_ref is None:
+        own: Dict[str, Any] = {}
+        if block.source.file_path:
+            own["file_path"] = block.source.file_path
+        if block.source.channel_index >= 0:
+            own["channel_index"] = block.source.channel_index
+        meta_ref = own
+    return ItemHeader(
+        block=block, channel_name=channel_name or block.source.channel_name,
+        channel_type=block.channel_type, file_name=block.source.file_name,
+        x_quantity=block.axes[0].quantity if block.axes else "",
+        compute_spec=build_compute_spec(block), result_set_id=result_set_id,
+        meta_ref=meta_ref or None,
+    )
+
+
+def build_stored_curve_header(curve: ResultSetItem) -> ItemHeader:
+    """
+    The header of a curve read off a result set (io_modules.item_location's
+    read_result_set_items, its ``source_path`` already filled in by
+    orchestration.result_sets.resolve_stored_item) -- what lets it be
+    compared against the curves a graph already holds (#116).
+    """
+    return build_item_header(curve.block, result_set_id=curve.result_set_id,
+                             meta_ref=curve.meta, channel_name=curve.channel_name)
+
+
+def identity_for_item(item: Union[Trace, ItemHeader], sources_by_path: Dict[str, SourceEntry],
+                      result_set_labels: Optional[Dict[str, str]] = None) -> TraceIdentity:
+    """
+    The TraceIdentity of one graph item -- a drawn Trace, or the ItemHeader of
+    a spectrogram or a stored curve, held with its values or as a reference
+    only: the one identity the Trace filter, adoption and Evaluation key on
+    (dock §1.378 b.8).
+
+    `source` is None both for an item with no meta_ref (a manually dropped
     live channel never wrote one) and for one whose meta_ref names a file the
     project no longer knows -- trace_matches treats the two the same way.
 
     `result_set_labels` (id -> display label) resolves the Result set Identity
-    facet's value; without it (or for a curve with no result-set origin) that
-    value is None and the facet never gates the trace (§1.33).
+    facet's value; without it (or for a curve with no result-set origin) the
+    label is None and the curve reads `Live` (`resolve_curve_value`, §1.374).
     """
-    channel_identity = split_channel_base_and_direction(trace.channel_name)
+    channel_identity = split_channel_base_and_direction(item.channel_name)
 
-    order = _order_from(trace.compute_spec)
+    order = _order_from(item.compute_spec)
 
     source: Optional[SourceEntry] = None
-    meta_ref = trace.meta_ref or {}
+    meta_ref = item.meta_ref or {}
     # `source_path`: a result-set curve's measurement, which never says `file_path`.
     file_path = meta_ref.get("file_path") or meta_ref.get("source_path")
     if file_path:
         source = sources_by_path.get(canonical_path(file_path))
 
-    block = trace.block
+    block = item.block
     block_kind = getattr(block, "kind", None) if block is not None else None
     result_kind = block_kind if block_kind is not None else (
-        KIND_BY_X_QUANTITY.get(trace.x_quantity) if trace.x_quantity else None
+        KIND_BY_X_QUANTITY.get(item.x_quantity) if item.x_quantity else None
     )
-    parameter_sig = _parameter_signature_of(block, result_kind, trace.compute_spec)
+    parameter_sig = _parameter_signature_of(block, result_kind, item.compute_spec)
 
     direction = channel_identity[1] or None
-    channel_index = _channel_index_from((trace.meta_ref or {}).get("channel_index"))
-    channel_type = resolve_channel_type(source, channel_identity, trace.channel_type, channel_index)
-    file_name = source.relpath if source is not None else None
+    channel_index = _channel_index_from(meta_ref.get("channel_index"))
+    channel_type = resolve_channel_type(source, channel_identity, item.channel_type, channel_index)
+    # A curve whose file the project does not know still names it (§1.374).
+    file_name = source.relpath if source is not None else (item.file_name or None)
     data_pool_label = (source.setup_label or None) if source is not None else None
     result_set_label = None
-    if trace.result_set_id and result_set_labels:
-        result_set_label = result_set_labels.get(trace.result_set_id)
+    if item.result_set_id and result_set_labels:
+        result_set_label = result_set_labels.get(item.result_set_id)
 
     return TraceIdentity(channel_identity=channel_identity, order=order, source=source,
                          result_kind=result_kind, parameter_signature=parameter_sig,
                          direction=direction, channel_type=channel_type, file_name=file_name,
                          data_pool_label=data_pool_label, result_set_label=result_set_label,
-                         compute_spec=trace.compute_spec,
+                         compute_spec=item.compute_spec,
                          channel_index=channel_index,
                          curve_recipe=resolve_curve_recipe(block))
 
 
-def identity_for_stored_curve(curve: Mapping[str, Any], source: Optional[SourceEntry]) -> TraceIdentity:
-    """
-    The TraceIdentity of a curve read off a result set (one dict of
-    io_modules.result_cache's read_result_curves), before any Trace is built
-    for it -- what lets it be compared (selection.trace_filter.identities_match)
-    against the curves a graph already holds (#116).
-
-    Only the fields that comparison reads are resolved; the Identity facet
-    values stay None.
-    """
-    result_kind = curve.get("kind") or None
-    # The recipe a live curve's spec is built with, applied to the stored block
-    # (#665 C19): the reader hands over the block, not a spec of its own.
-    block = curve.get("block")
-    compute_spec = build_compute_spec(block) if block is not None else curve.get("compute_spec")
-    return TraceIdentity(channel_identity=split_channel_base_and_direction(curve.get("channel_name", "")),
-                         order=_order_from(compute_spec), source=source, result_kind=result_kind,
-                         parameter_signature=_parameter_signature_of(block, result_kind, compute_spec),
-                         compute_spec=compute_spec,
-                         channel_index=_channel_index_from(curve.get("channel_index")),
-                         curve_recipe=resolve_curve_recipe(block))
-
-
 def resolve_stored_curves_already_held(
-    curves: Sequence[Mapping[str, Any]], traces: Sequence[Trace],
-    sources_by_path: Dict[str, SourceEntry], sources_by_id: Mapping[str, SourceEntry],
-) -> Tuple[List[Tuple[Trace, Mapping[str, Any]]], List[Mapping[str, Any]]]:
+    curves: Sequence[Any], traces: Sequence[Any],
+    sources_by_path: Dict[str, SourceEntry],
+) -> Tuple[List[Tuple[Any, Any]], List[Any]]:
     """
-    Splits `curves`, read off one result set, by whether the graph holding
-    `traces` already shows them: returns ((held trace, the stored curve it is the
-    same curve as) pairs, the curves still to be drawn).
-
-    Only a trace no result set claims yet -- a live compute, a dropped
-    channel, a curve off a measurement -- can be the same curve, and
-    each answers for one stored curve at most (#116).
+    Splits `curves`, the items read off one result set, by whether the graph
+    holding `traces` already holds them: returns ((held item, the stored item
+    it is the same as) pairs, the items still to be held). The one adoption
+    match for both item shapes (dock §1.378 b.8): a stored curve is a
+    ``ResultSetItem`` that already names its measurement
+    (``resolve_stored_item``), a stored spectrogram a ``Spectrogram`` held
+    against the graph's spectrograms.
+    Only an item no result set claims yet -- a live compute, a dropped
+    channel, a curve off a measurement -- can be the same one, and
+    each answers for one stored item at most (#116).
     """
     unclaimed = [
-        (trace, identity_for_trace(trace, sources_by_path))
+        (trace, identity_for_item(trace, sources_by_path))
         for trace in traces if not trace.result_set_id
     ]
-    held: List[Tuple[Trace, Mapping[str, Any]]] = []
-    to_draw: List[Mapping[str, Any]] = []
+    held: List[Tuple[Any, Any]] = []
+    to_draw: List[Any] = []
     for curve in curves:
-        stored = identity_for_stored_curve(curve, sources_by_id.get(curve.get("source_id", "")))
+        header = build_stored_curve_header(curve) if isinstance(curve, ResultSetItem) else curve
+        stored = identity_for_item(header, sources_by_path)
         match = next((i for i, (_, identity) in enumerate(unclaimed)
                       if identities_match(identity, stored)), None)
         if match is None:
@@ -156,9 +202,9 @@ def resolve_set_curve_same_as(
     set_curves = [trace for trace in traces if trace.is_set_only and trace is not live]
     if not set_curves:
         return None
-    wanted = identity_for_trace(live, sources_by_path)
+    wanted = identity_for_item(live, sources_by_path)
     return next((trace for trace in set_curves
-                 if identities_match(identity_for_trace(trace, sources_by_path), wanted)), None)
+                 if identities_match(identity_for_item(trace, sources_by_path), wanted)), None)
 
 
 def _is_imported(block: Any) -> bool:

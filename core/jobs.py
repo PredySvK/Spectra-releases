@@ -73,7 +73,7 @@ class CancelToken:
 
 class JobState(Enum):
     """
-    QUEUED and RUNNING are live; the other four are terminal.
+    QUEUED and RUNNING are live; the others are terminal.
 
     FAILED means the job as a whole could not produce its result. A job whose
     individual steps failed but which still wrote what it could -- the shape
@@ -81,11 +81,13 @@ class JobState(Enum):
     other thirty-nine -- finishes DONE and carries those failures in
     `errors`.
 
-    CANCELLED is the user stopping a job. SUPERSEDED is the QtJobRunner stopping
-    it because a newer job claimed its slot_key -- the folder watcher re-scanning
-    a folder whose first ingest was still running, say. Same mechanism, but the
+    CANCELLED is the user stopping a job. SUPERSEDED is its Job owner stopping
+    it because a newer run of the same replacing kind started -- the folder
+    watcher re-scanning a folder whose first ingest was still running, say. Same mechanism, but the
     user never asked for it and it is not a failure, so it reads differently in
-    the Jobs dock.
+    the Jobs dock. INTERRUPTED is the user's Interrupt answer to New, Open,
+    Save As or closing the window stopping a Batch run (#1294): asked for,
+    unlike SUPERSEDED, but not a Cancel of this job either.
     """
     QUEUED = "queued"
     RUNNING = "running"
@@ -93,6 +95,11 @@ class JobState(Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     SUPERSEDED = "superseded"
+    INTERRUPTED = "interrupted"
+
+
+#: The ends of a job something stopped before it finished -- not DONE, not FAILED.
+STOPPED_STATES = frozenset({JobState.CANCELLED, JobState.SUPERSEDED, JobState.INTERRUPTED})
 
 
 @dataclass
@@ -112,7 +119,6 @@ class JobRecord:
     label: str
     total: int
     lane: str = "batch"
-    slot_key: Optional[str] = None
     quiet: bool = False
     state: JobState = JobState.QUEUED
     done: int = 0

@@ -5,13 +5,14 @@ from typing import Any, Callable
 
 import math
 
-from PySide6.QtCore import QSettings, Qt, Slot
+from PySide6.QtCore import QSettings, Qt, Signal, Slot
 from PySide6.QtGui import QDoubleValidator
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -28,11 +29,9 @@ from PySide6.QtWidgets import (
 )
 
 from gui.dialogs.dialog_state import remember_dialog_geometry
+from core.settings import resolve_setting_value
 from io_modules.changelog import read_changelog
-from view_models.display_prefix import (
-    resolve_display_prefix_for_unit_change,
-    resolve_display_prefix_setting_choices,
-)
+from view_models.display_prefix import resolve_display_prefix_setting_choices
 from view_models.settings import (
     SETTINGS_IMMEDIATE_KEYS,
     SETTINGS_PAGES,
@@ -67,6 +66,52 @@ def _parse_db_reference(editor: QLineEdit) -> float:
     (a decimal comma under sk_SK, AS15); NaN when it is not a number."""
     value, ok = editor.validator().locale().toDouble(editor.text())
     return value if ok else math.nan
+
+
+class _FilePick(QWidget):
+    """
+    A "file" field: the path typed or picked with Browse..., Clear for none
+    (""). `edited` carries the text the user changed, as typed; `setText`
+    does not emit it.
+    """
+
+    edited = Signal(str)
+
+    def __init__(self, title: str, file_types: str):
+        super().__init__()
+        self._title = title
+        self._file_types = file_types
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.path = QLineEdit()
+        self.path.editingFinished.connect(self._on_typed)
+        self.btn_browse = QPushButton("Browse...")
+        self.btn_browse.setAutoDefault(False)
+        self.btn_browse.clicked.connect(self._on_browse)
+        self.btn_clear = QPushButton("Clear")
+        self.btn_clear.setAutoDefault(False)
+        self.btn_clear.clicked.connect(lambda: self._take(""))
+        layout.addWidget(self.path, 1)
+        layout.addWidget(self.btn_browse)
+        layout.addWidget(self.btn_clear)
+
+    def setText(self, text: str) -> None:  # noqa: N802 -- as QLineEdit names it
+        self.path.setText(text)
+        self.path.setModified(False)
+
+    def _on_typed(self) -> None:
+        if self.path.isModified():
+            self._take(self.path.text())
+
+    def _on_browse(self) -> None:
+        # A modal pick the user asked for; nothing is read until the file is used.
+        chosen, _filter = QFileDialog.getOpenFileName(self, self._title, self.path.text(), self._file_types)
+        if chosen:
+            self._take(chosen)
+
+    def _take(self, path: str) -> None:
+        self.setText(path)
+        self.edited.emit(path)
 
 
 def _build_highlighted_text(parts: tuple[tuple[str, bool], ...]) -> str:
@@ -273,6 +318,11 @@ class SettingsWindow(QDialog):
                 editor.setSuffix(field.suffix)
                 editor.valueChanged.connect(lambda value, key=field.key: self._on_edited(key, value))
                 layout.addWidget(label)
+            elif field.kind == "file":
+                label = QLabel(field.label)
+                editor = _FilePick(field.label, field.file_types)
+                editor.edited.connect(lambda text, key=field.key, pick=editor: self._on_file_edited(key, pick, text))
+                layout.addWidget(label)
             elif field.kind == "toggle":
                 editor = label = QPushButton(field.label)
                 editor.setCheckable(True)
@@ -429,27 +479,31 @@ class SettingsWindow(QDialog):
     # ---- state -> widgets --------------------------------------------------
 
     def _load_editors(self) -> None:
-        if "prefix_acceleration" in self.editors and "global_unit_acceleration" in self._draft._edited:
-            acc_unit = self._draft.value("global_unit_acceleration")
-            prefix_box = self.editors["prefix_acceleration"]
-            prefix_box.blockSignals(True)
-            prefix_box.clear()
-            for p_label, p_val in resolve_display_prefix_setting_choices(acc_unit):
-                prefix_box.addItem(p_label, p_val)
-            prefix_box.blockSignals(False)
-
+        self._load_acceleration_prefix_choices()
         for key, editor in self.editors.items():
             editor.blockSignals(True)
             if isinstance(editor, QComboBox):
                 editor.setCurrentIndex(max(0, editor.findData(self._draft.value(key))))
             elif isinstance(editor, (QSpinBox, QDoubleSpinBox)):
                 editor.setValue(self._draft.value(key))
+            elif isinstance(editor, _FilePick):
+                editor.setText(self._draft.value(key))
             elif isinstance(editor, QLineEdit):
                 editor.setText(_format_db_reference(self._draft.value(key), editor))
             else:
                 editor.setChecked(bool(self._draft.value(key)))
             editor.blockSignals(False)
         self._refresh_marks()
+
+    def _load_acceleration_prefix_choices(self) -> None:
+        """Offer the prefixes of the drafted acceleration unit (``g`` has no ``k``/``M``) and show the drafted one."""
+        prefix_box = self.editors["prefix_acceleration"]
+        prefix_box.blockSignals(True)
+        prefix_box.clear()
+        for label, value in resolve_display_prefix_setting_choices(self._draft.value("global_unit_acceleration")):
+            prefix_box.addItem(label, value)
+        prefix_box.setCurrentIndex(max(0, prefix_box.findData(self._draft.value("prefix_acceleration"))))
+        prefix_box.blockSignals(False)
 
     def _refresh_units_previews(self) -> None:
         for preview, row in self._unit_previews:
@@ -481,24 +535,18 @@ class SettingsWindow(QDialog):
             self._load_editors()
 
     def _on_edited(self, key: str, value: Any) -> None:
-        self._draft.set_value(key, value)
+        self._draft.set_value(key, value)  # the draft also drops a prefix the new unit lacks
         if key == "global_unit_acceleration":
-            prefix_key = "prefix_acceleration"
-            if prefix_key in self.editors:
-                current_prefix = self._draft.value(prefix_key)
-                new_prefix = resolve_display_prefix_for_unit_change(current_prefix, value)
-                if new_prefix != current_prefix:
-                    self._draft.set_value(prefix_key, new_prefix)
-                prefix_box = self.editors[prefix_key]
-                prefix_box.blockSignals(True)
-                prefix_box.clear()
-                for p_label, p_val in resolve_display_prefix_setting_choices(value):
-                    prefix_box.addItem(p_label, p_val)
-                prefix_box.setCurrentIndex(max(0, prefix_box.findData(new_prefix)))
-                prefix_box.blockSignals(False)
+            self._load_acceleration_prefix_choices()
         if key in SETTINGS_IMMEDIATE_KEYS and self._preview is not None:
             self._preview({key: value})
         self._refresh_marks()
+
+    def _on_file_edited(self, key: str, pick: _FilePick, text: str) -> None:
+        """Draft the path as the setting keeps it (trimmed, unquoted) and show it so."""
+        path = str(resolve_setting_value(key, text))
+        pick.setText(path)
+        self._on_edited(key, path)
 
     def _on_tree_changed(self, current: QTreeWidgetItem | None, _previous) -> None:
         if current is None or current.data(0, _PAGE_ROLE) is None:

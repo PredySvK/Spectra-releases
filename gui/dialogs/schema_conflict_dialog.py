@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from gui.dialogs.dialog_state import remember_dialog_geometry
 from orchestration.data_pool import save_metadata_schema
-from session.data_pool import unacknowledged
+from session.metadata_schema import unacknowledged
 from view_models.data_pool import describe_schema_conflict
 from gui.appearance import APP_TOKENS
 

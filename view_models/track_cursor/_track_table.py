@@ -67,7 +67,7 @@ _MAIN, _RIGHT, _MISSING = 0, 1, 2
 def _row_group(curve: TrackCurve, value: Optional[float]) -> int:
     if value is None:
         return _MISSING
-    return _RIGHT if curve.trace.axis == "secondary" else _MAIN
+    return _RIGHT if curve.right_axis else _MAIN
 
 
 def _row_order(curve: TrackCurve, value: Optional[float]) -> Tuple[int, float, int]:

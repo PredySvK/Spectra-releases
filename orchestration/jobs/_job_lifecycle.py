@@ -24,7 +24,7 @@ class JobLifecycle:
         if self.step_sizes is not None:
             record.total = sum(self.step_sizes)
         self.cancel_token = CancelToken()
-        self.superseded = False
+        self.stopped_state = JobState.CANCELLED     # how a stop ends it
         self.in_flight = 0
         self.on_step = on_step
         self.on_error = on_error
@@ -32,12 +32,10 @@ class JobLifecycle:
         self.on_diagnostic = on_diagnostic
         self.callback_errors = callback_errors
 
-    @property
-    def stopped_state(self):
-        return JobState.SUPERSEDED if self.superseded else JobState.CANCELLED
-
-    def cancel(self, *, superseded=False):
-        self.superseded |= superseded
+    def cancel(self, *, stopped_as: JobState = JobState.CANCELLED):
+        """Stops the job; the first stop that says how (`SUPERSEDED`, `INTERRUPTED`) decides its end."""
+        if self.stopped_state is JobState.CANCELLED:
+            self.stopped_state = stopped_as
         self.cancel_token.cancel()
 
     def start_step(self, label):

@@ -16,7 +16,9 @@ Architecture:
 - Open plan: resolve_open_plan decides, from channels and an Analysis mode,
   which kind opens, as one tab or a comparison tab, and which channels are
   skipped. An Imported result opens in the Analysis kind that shows its Block
-  kind (resolve_imported_analysis_kind, resolve_channel_analysis_kind).
+  kind (resolve_imported_analysis_kind, resolve_channel_analysis_kind); a
+  graph of a kind takes the Result sets of resolve_result_set_kinds. A graph is
+  named by the kind its first curve's Block kind gives (resolve_curve_analysis_kind).
 - DSP choices: resolve_dsp_choices (by Analysis kind) and
   resolve_dsp_choices_of_config (by DSP config DTO class) give a DSP kind's
   DspChoices -- every DSP parameter's ParameterChoices as ordered (label,
@@ -28,10 +30,13 @@ Architecture:
  .
 - Ribbon DSP fields: resolve_ribbon_dsp_fields gives the saved controls of a
   DSP ribbon tab as RibbonDspField -- parameter, QSettings key, kind (choice /
-  flag / number / text) and default in the form QSettings keeps -- so the tab
-  loads, saves and resets them from one list. Kept apart from
+  flag / number / Tracking range bound / Target Orders), default in the form QSettings
+  keeps and a number's limits -- so the tab and the Current DSP parameters
+  load, save and reset them from one list. Kept apart from
   DspChoices: the Workflow block form shares the choices but has no ribbon
-  keys. The Tacho Tracking group keeps its own keys per tracking mode.
+  keys. The Tacho Tracking group is in the list with its own keys per tracking
+  mode (TRACKING_RANGE_FIELDS names each mode's range); F_STOP_GAP is how far
+  the Overall Level band's F max stays above F min.
 
 Analysis kind is not Block kind (CONTEXT.md "Kind"): an entry *points at* its
 Block kind and reads `display_only_params` from `core.block_kinds`, it never
@@ -50,7 +55,9 @@ from ._analysis_kind import (
     ANALYSIS_TIME,
     AnalysisKind,
     resolve_analysis_kind,
+    resolve_curve_analysis_kind,
     resolve_imported_analysis_kind,
+    resolve_result_set_kinds,
 )
 from ._analysis_mode import (
     ANALYSIS_MODES,
@@ -74,10 +81,13 @@ from ._dsp_choices import (
     resolve_dsp_choices_of_config,
 )
 from ._ribbon_dsp_fields import (
+    F_STOP_GAP,
+    FIELD_BOUND,
     FIELD_CHOICE,
     FIELD_FLAG,
     FIELD_NUMBER,
-    FIELD_TEXT,
+    FIELD_ORDERS,
+    TRACKING_RANGE_FIELDS,
     RibbonDspField,
     resolve_ribbon_dsp_fields,
 )
@@ -92,11 +102,14 @@ __all__ = [
     "StepRule",
     "resolve_dsp_choices",
     "resolve_dsp_choices_of_config",
+    "F_STOP_GAP",
+    "FIELD_BOUND",
     "FIELD_CHOICE",
     "FIELD_FLAG",
     "FIELD_NUMBER",
-    "FIELD_TEXT",
+    "FIELD_ORDERS",
     "RibbonDspField",
+    "TRACKING_RANGE_FIELDS",
     "resolve_ribbon_dsp_fields",
     "ANALYSIS_MODES",
     "AnalysisMode",
@@ -112,6 +125,8 @@ __all__ = [
     "resolve_open_plan",
     "resolve_channel_analysis_kind",
     "resolve_imported_analysis_kind",
+    "resolve_curve_analysis_kind",
+    "resolve_result_set_kinds",
     "resolve_analysis_mode",
     "resolve_analysis_mode_of_kind",
     "ANALYSIS_KINDS",

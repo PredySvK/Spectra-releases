@@ -11,6 +11,7 @@ _FIRST_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+.+?$", re.MULTILINE)
 
 @dataclass(frozen=True)
 class HelpSearchResult:
+    """One topic a Help search found, with a snippet of the text around the query."""
     topic_id: str
     title: str
     snippet: str = ""

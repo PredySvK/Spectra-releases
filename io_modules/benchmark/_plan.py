@@ -13,6 +13,10 @@ DEFAULT_PLAN_PATH = resource_path("benchmark_plan.toml")
 
 @dataclass(frozen=True)
 class BenchmarkPlan:
+    """What a Benchmark times: the files, analyses and channel counts, the plan's
+    settings over the program defaults (`base`), and the values `sweep` varies --
+    one at a time (`mode="sweep"`) or every combination (`"product"`).
+    """
     files: List[str] = field(default_factory=list)
     generated: bool = False
     analyses: List[str] = field(default_factory=lambda: [
@@ -33,6 +37,7 @@ class BenchmarkPlan:
 
 
 def read_benchmark_plan(path: str) -> BenchmarkPlan:
+    """Read a Benchmark plan from a TOML file; an unknown key is refused (ValueError)."""
     with open(path, "rb") as handle:
         raw = tomllib.load(handle)
     unknown = raw.keys() - BenchmarkPlan.__dataclass_fields__.keys()

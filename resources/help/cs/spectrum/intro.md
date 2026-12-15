@@ -36,6 +36,10 @@ Linear average ukáže přesně průměr amplitudy $\frac1M\sum_m \lvert X_m\rve
 
 $\bar P$ se stane $P_\text{canon}$ a pak se zobrazí jako Linear, Power nebo PSD, RMS nebo Peak, s lineární nebo dB osou: viz [Formát amplitudy](topic:shared/amplitude_format). Frekvenční osa: $f_k=k\,f_s/N$.
 
+## New Curve: Match Graph
+
+Vypnuto (výchozí): kanál přetažený na graf spektra se spočte s nastavením ribbonu. Zapnuto: převezme FFT size, okno, průměrování, formát a amplitudu z první křivky grafu, takže srovnání má stejné nastavení. Remove DC Offset se bere vždy z ribbonu a Refresh vždy použije ribbon.
+
 ## Výchozí hodnoty
 
 | Nastavení | Výchozí |

@@ -130,11 +130,6 @@ def _convert_cell(cell: str, decimal: str):
     return float(candidate) if _NUMBER_RE.match(candidate) else cell
 
 
-def resolve_text_format(path: str, overrides: TextFormat = TextFormat()) -> TextFormat:
-    """What the file is parsed with: each field of `overrides` that is set, else detected from the head of the file."""
-    return _detect(_read_bytes(path, _DETECT_LINES), overrides)[0]
-
-
 def read_text_rows(path: str, overrides: TextFormat = TextFormat(),
                    max_row: Optional[int] = None) -> Tuple[Tuple[tuple, ...], TextFormat, TextFormat]:
     """

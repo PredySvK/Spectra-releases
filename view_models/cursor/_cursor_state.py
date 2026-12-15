@@ -1,20 +1,17 @@
-"""Qt-free state model for the Cursor (1D graph and spectrogram) and Highlight."""
+"""Qt-free state model for the Cursor (a curve or the Shown spectrogram's cell) and Highlight."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Mapping, Optional, Sequence, Tuple
 
 from core.cursor_config import CursorConfig
 from core.units import UnitPreferences
-from view_models.plot import DrawnSpectrogram, Trace
+from view_models.plot import DrawnCurves, DrawnSpectrogram, Trace, resolve_trace_axis
 
 from ._box import build_cursor_box_lines
 from ._hit_test import AxisTransform, CursorPoint, resolve_cursor_point
 from ._spectrogram import SpectrogramPoint, resolve_spectrogram_pixel
-
-MetadataMap = Mapping[str, Tuple[str, str]]
-MetadataReader = Callable[[Trace, Iterable[str]], MetadataMap]
 
 
 @dataclass(frozen=True)
@@ -28,17 +25,38 @@ class CursorView:
     highlighted_trace: Optional[Trace] = None
 
 
-def _resolve_metadata(
-    trace: Trace,
-    fields: Sequence[str],
-    metadata: Optional[MetadataMap],
-    metadata_reader: Optional[MetadataReader],
-) -> MetadataMap:
-    if metadata is not None:
-        return metadata
-    if metadata_reader is not None:
-        return metadata_reader(trace, fields)
-    return {}
+@dataclass(frozen=True)
+class CursorContext:
+    """One drawn graph's reading context, shared by hover and refresh (§1.261).
+
+    The Graph supplies what is on screen (``drawn``, the same DrawnCurves the
+    Track cursor reads); the adapter supplies current box settings, never frozen
+    with the image. Both transitions format through this same context.
+    """
+
+    drawn: DrawnCurves = DrawnCurves()
+    config: CursorConfig = CursorConfig()
+    prefs: Optional[UnitPreferences] = None
+
+    @property
+    def traces(self) -> Sequence[Trace]:
+        """The curves on screen the Cursor can pick (``drawn.traces``)."""
+        return self.drawn.traces
+
+    @property
+    def spectrogram(self) -> Optional[DrawnSpectrogram]:
+        """The Shown spectrogram as drawn under the curves (``drawn.spectrogram``)."""
+        return self.drawn.spectrogram
+
+    def build_lines(self, point: CursorPoint | SpectrogramPoint) -> Tuple[Tuple[str, str], ...]:
+        if isinstance(point, SpectrogramPoint):
+            return tuple(build_cursor_box_lines(point, self.config, prefs=self.prefs))
+        drawn = self.drawn
+        return tuple(build_cursor_box_lines(
+            point, self.config, x_unit=drawn.x_axis.unit, x_quantity=drawn.axis_frame.x_quantity,
+            two_axes=drawn.two_axes, axis_frame=drawn.axis_frame,
+            metadata=drawn.metadata.read(point.trace, self.config.fields), prefs=self.prefs,
+        ))
 
 
 def _match_trace(old_trace: Trace, traces: Sequence[Trace]) -> Optional[Trace]:
@@ -70,7 +88,7 @@ def _remap_axis(value: float, old_extent: Tuple[float, float], new_extent: Tuple
 
 
 class CursorState:
-    """State of one dock's Cursor (1D graph or spectrogram) and Highlight."""
+    """State of one graph's Cursor and Highlight: one hover and one refresh for curves and the Shown spectrogram."""
 
     def __init__(self) -> None:
         self._point: Optional[CursorPoint | SpectrogramPoint] = None
@@ -100,156 +118,101 @@ class CursorState:
     def highlighted_trace(self) -> Optional[Trace]:
         return self._highlighted_trace
 
-    def hover_graph(
+    def hover(
         self,
-        traces: Sequence[Trace],
+        context: CursorContext,
         transforms: Mapping[str, AxisTransform],
         mouse_px: Optional[Tuple[float, float]],
         *,
+        view_pos: Optional[Tuple[float, float]] = None,
         radius_px: float = 10.0,
         cursor_enabled: bool = True,
         pinned: bool = False,
         highlight_enabled: bool = False,
         button_pressed: bool = False,
-        config: CursorConfig = CursorConfig(),
-        x_unit: str = "",
-        x_quantity: str = "",
-        two_axes: bool = False,
-        prefs: Optional[UnitPreferences] = None,
-        metadata: Optional[MetadataMap] = None,
-        metadata_reader: Optional[MetadataReader] = None,
     ) -> CursorView:
-        """Evaluate one mouse move over a 1D graph for both Cursor and Highlight."""
-        in_plot = (not button_pressed) and (mouse_px is not None) and bool(traces)
-        point: Optional[CursorPoint] = None
-        if in_plot and (cursor_enabled or highlight_enabled):
-            point = resolve_cursor_point(traces, transforms, mouse_px, radius_px)
+        """Evaluate one mouse move against the drawn context for Cursor and Highlight.
 
-        self._highlighted_trace = point.trace if (highlight_enabled and in_plot and point is not None) else None
+        Curves are hit-tested once in pixels; otherwise read the drawn image
+        cell in view coordinates. Positions are None outside the plot.
+        """
+        traces, spectrogram = context.traces, context.spectrogram
+        in_plot = (not button_pressed) and (mouse_px is not None)
+        point: Optional[CursorPoint | SpectrogramPoint] = None
+        if in_plot and mouse_px is not None and traces and (cursor_enabled or highlight_enabled):
+            point = resolve_cursor_point(traces, transforms, mouse_px, radius_px, context.drawn.axis_frame)
 
-        if not cursor_enabled or not traces:
+        self._highlighted_trace = point.trace if (highlight_enabled and point is not None) else None
+
+        if not cursor_enabled or (not traces and spectrogram is None):
             return self.hide()
 
-        if not in_plot or point is None:
-            if not pinned:
-                return self.hide()
-            return self._view(move_box=False)
+        if point is None and in_plot and spectrogram is not None and view_pos is not None:
+            point = resolve_spectrogram_pixel(spectrogram, x=view_pos[0], y=view_pos[1])
 
-        resolved_meta = _resolve_metadata(point.trace, config.fields, metadata, metadata_reader)
-        lines = tuple(build_cursor_box_lines(
-            point, config, x_unit=x_unit, x_quantity=x_quantity,
-            two_axes=two_axes, metadata=resolved_meta, prefs=prefs,
-        ))
+        if point is None:
+            return self._keep_if_pinned(pinned)
+
+        if isinstance(point, SpectrogramPoint):
+            self._drawn_spectrogram = spectrogram
+            self._crosshair = (point.x, point.y)
+        else:
+            self._crosshair = None
+        lines = context.build_lines(point)
         self._point = point
         if not lines:
-            if not pinned:
-                return self.hide()
-            return self._view(move_box=False)
+            return self._keep_if_pinned(pinned)
 
         was_visible = self._box_visible
         self._lines = lines
         self._box_visible = True
         return self._view(move_box=not (pinned and was_visible))
 
-    def refresh_graph(
-        self,
-        traces: Sequence[Trace],
-        *,
-        x_display: float = 1.0,
-        cursor_enabled: bool = True,
-        config: CursorConfig = CursorConfig(),
-        x_unit: str = "",
-        x_quantity: str = "",
-        two_axes: bool = False,
-        prefs: Optional[UnitPreferences] = None,
-        metadata: Optional[MetadataMap] = None,
-        metadata_reader: Optional[MetadataReader] = None,
-    ) -> CursorView:
-        """Recompute the captured 1D graph point against ``traces`` and ``x_display``."""
-        self._highlighted_trace = None
-        if not self._box_visible or not isinstance(self._point, CursorPoint) or not cursor_enabled:
-            return self.hide()
+    def refresh(self, context: CursorContext, *, cursor_enabled: bool = True) -> CursorView:
+        """Read the captured sample or relative image cell on the drawn context.
 
-        matched = _match_trace(self._point.trace, traces)
-        idx = self._point.index
+        Hide the box when its curve or image is no longer readable.
+        """
+        self._highlighted_trace = None
+        if not self._box_visible or not cursor_enabled:
+            return self.hide()
+        if isinstance(self._point, CursorPoint):
+            return self._refresh_curve_point(self._point, context)
+        if isinstance(self._point, SpectrogramPoint) and context.spectrogram is not None:
+            return self._refresh_spectrogram_point(self._point, context.spectrogram, context)
+        return self.hide()
+
+    def _refresh_curve_point(self, old: CursorPoint, context: CursorContext) -> CursorView:
+        matched = _match_trace(old.trace, context.traces)
+        idx = old.index
         if matched is None or not (0 <= idx < len(matched.x) and idx < len(matched.y)):
             return self.hide()
 
         point = CursorPoint(
             trace=matched,
             index=idx,
-            x=float(matched.x[idx]) * x_display,
+            x=float(matched.x[idx]) * context.drawn.x_axis.scale,
             y=float(matched.y[idx]),
-            secondary=matched.axis == "secondary",
-            distance_px=self._point.distance_px,
+            secondary=resolve_trace_axis(matched, context.drawn.axis_frame) == "secondary",
+            distance_px=old.distance_px,
         )
-        resolved_meta = _resolve_metadata(point.trace, config.fields, metadata, metadata_reader)
-        lines = tuple(build_cursor_box_lines(
-            point, config, x_unit=x_unit, x_quantity=x_quantity,
-            two_axes=two_axes, metadata=resolved_meta, prefs=prefs,
-        ))
+        lines = context.build_lines(point)
         self._point = point
         self._lines = lines
         self._box_visible = bool(lines)
         return self._view(move_box=False)
 
-    def hover_spectrogram(
+    def _refresh_spectrogram_point(
         self,
-        drawn: Optional[DrawnSpectrogram],
-        pos: Optional[Tuple[float, float]],
-        *,
-        cursor_enabled: bool = True,
-        pinned: bool = False,
-        button_pressed: bool = False,
-        config: CursorConfig = CursorConfig(),
-        prefs: Optional[UnitPreferences] = None,
+        old: SpectrogramPoint,
+        drawn: DrawnSpectrogram,
+        context: CursorContext,
     ) -> CursorView:
-        """Evaluate one mouse move over a spectrogram."""
-        if not cursor_enabled or drawn is None:
-            return self.hide()
-
-        if button_pressed or pos is None:
-            if not pinned:
-                return self.hide()
-            return self._view(move_box=False)
-
-        point = resolve_spectrogram_pixel(drawn, x=pos[0], y=pos[1])
-        if point is None:
-            if not pinned:
-                return self.hide()
-            return self._view(move_box=False)
-
-        self._point = point
-        self._drawn_spectrogram = drawn
-        self._crosshair = (point.x, point.y)
-        lines = tuple(build_cursor_box_lines(point, config, prefs=prefs))
-        if not lines:
-            if not pinned:
-                return self.hide()
-            return self._view(move_box=False)
-
-        was_visible = self._box_visible
-        self._lines = lines
-        self._box_visible = True
-        return self._view(move_box=not (pinned and was_visible))
-
-    def refresh_spectrogram(
-        self,
-        drawn: Optional[DrawnSpectrogram],
-        *,
-        cursor_enabled: bool = True,
-        config: CursorConfig = CursorConfig(),
-        prefs: Optional[UnitPreferences] = None,
-    ) -> CursorView:
-        """Recompute the captured spectrogram point and crosshair against ``drawn``."""
-        if not self._box_visible or not isinstance(self._point, SpectrogramPoint) or not cursor_enabled or drawn is None:
-            return self.hide()
-
         if self._drawn_spectrogram is not None:
-            x = _remap_axis(self._point.x, self._drawn_spectrogram.x_extent, drawn.x_extent)
-            y = _remap_axis(self._point.y, self._drawn_spectrogram.y_extent, drawn.y_extent)
+            x = _remap_axis(old.x, self._drawn_spectrogram.x_extent, drawn.x_extent)
+            y = _remap_axis(old.y, self._drawn_spectrogram.y_extent, drawn.y_extent)
         else:
-            x, y = self._point.x, self._point.y
+            x, y = old.x, old.y
 
         point = resolve_spectrogram_pixel(drawn, x=x, y=y)
         if point is None:
@@ -258,11 +221,17 @@ class CursorState:
         self._point = point
         self._drawn_spectrogram = drawn
         self._crosshair = (point.x, point.y)
-        lines = tuple(build_cursor_box_lines(point, config, prefs=prefs))
+        lines = context.build_lines(point)
         self._lines = lines
         self._box_visible = bool(lines)
         if not self._box_visible:
             self._crosshair = None
+        return self._view(move_box=False)
+
+    def _keep_if_pinned(self, pinned: bool) -> CursorView:
+        """Nothing new under the mouse: a pinned box stays as it is, else it hides."""
+        if not pinned:
+            return self.hide()
         return self._view(move_box=False)
 
     def leave(self, *, cursor_enabled: bool = True, pinned: bool = False) -> CursorView:
@@ -282,7 +251,7 @@ class CursorState:
         return self._view(move_box=False)
 
     def clear(self) -> CursorView:
-        """Clear all cursor and highlight state (graph cleared or new spectrogram block)."""
+        """Clear all cursor and highlight state (graph cleared or a new block landed)."""
         self._highlighted_trace = None
         return self.hide()
 

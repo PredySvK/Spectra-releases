@@ -188,25 +188,23 @@ class TrackCursorMixin:
             self._track_table_dragged = False
             self._hide_track_cursor()
             return
-        model = self.curves.model
+        model = self.content.model
         if model is None or not model.traces:
             self._track_state.forget()
             self._hide_track_cursor()
             return
-        traces = self.shown_traces()
-        if not traces:
+        # The image on screen, as the Cursor reads it -- not a reference still loading (cursors §1.261).
+        drawn = self.drawn_curves()
+        if not drawn.traces:
             self._hide_track_cursor()
             return
         # Metadata, columns and units are taken here, once per redraw; a move of the line only interpolates.
-        self._track_curves = build_track_curves(
-            traces, self._track_cursor_config(), metadata_reader=self._read_trace_metadata,
-            x_scale=self._x_axis.scale, x_unit=self._x_axis.unit, x_quantity=model.x_domain,
-            prefs=self._unit_preferences())
+        self._track_curves = build_track_curves(drawn, self._track_cursor_config(), prefs=self._unit_preferences())
         vb = self.plot_widget.plotItem.vb
         # A first curve's auto-range is still pending: settle it so the middle is the middle on screen.
         vb.prepareForPaint()
         axis = self._track_axis()
-        x = self._track_state.place(model.x_domain, axis, tuple(vb.viewRange()[0]))
+        x = self._track_state.place(drawn.axis_frame.x_quantity, axis, tuple(vb.viewRange()[0]))
         if self._track_line not in self.plot_widget.plotItem.items:
             # plot_widget.clear() takes every item away on a full redraw.
             self.plot_widget.addItem(self._track_line, ignoreBounds=True)
@@ -314,7 +312,7 @@ class TrackCursorMixin:
                 pen = self._curve_pen(curve.trace)
                 dots.append(TrackDot(
                     float(screen_x), float(screen_y), pen.color().name(),
-                    max(pen.widthF() + _DOT_EXTRA_PX, _DOT_MIN_PX), curve.trace.axis == "secondary"))
+                    max(pen.widthF() + _DOT_EXTRA_PX, _DOT_MIN_PX), curve.right_axis))
         views = {"primary": self.plot_widget.plotItem.vb, "secondary": self.secondary_axis.view_box}
         shown: List[TrackDot] = []
         for axis, item in self._track_dots.items():

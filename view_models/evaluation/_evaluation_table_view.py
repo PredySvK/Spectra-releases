@@ -27,8 +27,17 @@ from core.evaluation import CurveBand, CurveOrder, CurveResidual, EvaluationTabl
 from core.filter_card_config import BUILTIN_COLUMN_KEYS
 from core.unit_label import build_unit_label
 from core.units import UnitPreferences
+from selection.channel_identity import format_channel_identity
 from selection.field_offer import is_active_field, resolve_field_label
-from view_models.display_prefix import resolve_number_format
+from signal_processing.evaluation import resolve_resolved_range_start
+from view_models.display_prefix import NumberFormat, resolve_number_format
+from view_models.plot import resolve_shown_values
+
+# What the card shows before the user touches its switches: it does not
+# remember a choice, so this is what a table without one is shown in -- the
+# card's and the Agent's evaluate alike (mcp-tools §1.353 b.7).
+DEFAULT_SPECTRUM_FORMAT = "linear"
+DEFAULT_AMPLITUDE_MODE = "rms"
 
 COLUMNS = ("Channel", "Measurement", "Source", "Order / Band", "Value (RMS)", "at X", "Edge", "Parameter Set")
 
@@ -36,9 +45,13 @@ _VALUE_COLUMN, _X_COLUMN = 4, 5
 _VALUE_UNIT_HEADER, _X_UNIT_HEADER = "Value unit", "X unit"
 
 # Where the unit columns sit in an export row (see _export_headers).
-_VALUE_UNIT_EXPORT_COLUMN, _X_UNIT_EXPORT_COLUMN = _VALUE_COLUMN + 1, _X_COLUMN + 2
+_VALUE_UNIT_EXPORT_COLUMN, _X_EXPORT_COLUMN, _X_UNIT_EXPORT_COLUMN = _VALUE_COLUMN + 1, _X_COLUMN + 1, _X_COLUMN + 2
 
-_EM_DASH = "—"
+# A Single value with no value, as a cell shows and exports it.
+NO_VALUE_CELL = "—"
+
+# How a number already in its shown unit reads with Auto decimals: 4 significant digits.
+_AUTO_DECIMALS = NumberFormat("")
 
 
 @dataclass(frozen=True)
@@ -64,16 +77,69 @@ class ExportRow:
 
 
 @dataclass(frozen=True)
+class ShownValue:
+    """
+    One row's value and its X as Copy writes them -- rounded as on screen,
+    in the user's units and Display prefix -- with their shown units;
+    `number` is the value as shown, None for a row without one ("—").
+    """
+    value: str
+    value_unit: str
+    x: str
+    x_unit: str
+    number: Optional[float]
+
+
+def resolve_shown_value(row: ExportRow) -> ShownValue:
+    """The value and X of an export row of `build_table_view`."""
+    number = row.values[_VALUE_COLUMN]
+    return ShownValue(
+        value=row.texts[_VALUE_COLUMN], value_unit=row.texts[_VALUE_UNIT_EXPORT_COLUMN],
+        x=row.texts[_X_EXPORT_COLUMN], x_unit=row.texts[_X_UNIT_EXPORT_COLUMN],
+        number=None if number == NO_VALUE_CELL else float(number))
+
+
+def resolve_shown_cells(row: ExportRow) -> Tuple[Any, ...]:
+    """
+    `row.values` with Value and X as numbers rounded the way the card shows
+    them (`1750`, `2.03`), yet never to fewer digits than Auto decimals show
+    (4 significant) -- what the Agent's evaluate reads, so a user's 2 decimals
+    do not turn 0.0042 g into 0. Export XLSX keeps every digit.
+    """
+    cells = list(row.values)
+    for column in (_VALUE_COLUMN, _X_EXPORT_COLUMN):
+        if cells[column] != NO_VALUE_CELL:
+            cells[column] = _read_shown_number(row.texts[column], cells[column])
+    return tuple(cells)
+
+
+def _read_shown_number(text: str, value: float) -> Any:
+    """The closer to `value` of `text` and its Auto-decimals text, as a number (an int without a fraction)."""
+    shown = []
+    for candidate in (text, _AUTO_DECIMALS.format(value)):
+        try:
+            number = float(candidate)
+        except ValueError:
+            continue
+        if math.isfinite(number):
+            shown.append((abs(number - value), int(candidate) if candidate.lstrip("-").isdigit() else number))
+    return min(shown, key=lambda pair: pair[0])[1] if shown else value
+
+
+@dataclass(frozen=True)
 class EvaluationTableView:
     """The Evaluation table shaped for display and export at once, so the
     screen, Copy and Export XLSX cannot disagree. `rows[i]` and
-    `export_rows[i]` are the same Single value."""
+    `export_rows[i]` are the same Single value. `resolved_range_note` says
+    from which speed its order cuts were evaluated, "" without an order cut
+    of a known FFT (`build_resolved_range_note`)."""
     headers: Tuple[str, ...]
     rows: Tuple[RowCells, ...]
     export_headers: Tuple[str, ...]
     export_rows: Tuple[ExportRow, ...]
     metadata_columns: Tuple[str, ...]
     has_spectra: bool
+    resolved_range_note: str = ""
 
 
 def active_metadata_columns(
@@ -117,7 +183,28 @@ def build_table_view(
         export_rows=tuple(export_rows),
         metadata_columns=tuple(meta_cols),
         has_spectra=_has_spectra(table),
+        resolved_range_note=build_resolved_range_note(singles),
     )
+
+
+def build_resolved_range_note(singles: Sequence[SingleValue]) -> str:
+    """
+    The note under a table holding order cuts: the speed their Resolved range
+    starts at -- one speed when every cut shares its
+    FFT, the range of them when they differ -- so a higher point the graph
+    shows below it does not read as a contradiction. "" when no row is an
+    order cut whose FFT is known. Each FFT setting is measured once: the card
+    builds this on the GUI thread, and rows share a handful of settings.
+    """
+    settings = {(single.block.kind, single.block.processing, single.block.acquisition.dt): single.block
+                for single in singles}
+    starts = sorted({round(start) for block in settings.values()
+                     if (start := resolve_resolved_range_start(block)) is not None})
+    if not starts:
+        return ""
+    speed = f"{starts[0]} rpm" if len(starts) == 1 else f"{starts[0]}–{starts[-1]} rpm (by FFT settings)"
+    return (f"Order cuts evaluated over their Resolved range: from {speed} up, "
+            "where the FFT separates neighbouring orders.")
 
 
 def _screen_headers(
@@ -228,6 +315,32 @@ def _x_axis_unit(single: SingleValue, prefs: Optional[UnitPreferences]) -> Tuple
     return display.scale, display.unit
 
 
+def resolve_single_value(
+    single: SingleValue,
+    spectrum_format: str = "linear",
+    amplitude_mode: str = "rms",
+    prefs: Optional[UnitPreferences] = None,
+) -> Tuple[Optional[float], str]:
+    """
+    ``single`` as the Evaluation table shows it: its curve's shown values
+    (``view_models.plot.resolve_shown_values``) in the card's own
+    Format x Amplitude, in the global Display unit of ``prefs`` (None: the
+    block's own unit), never in dB. Format and lin/dB never move a maximum,
+    Amplitude can: read a row from ``EvaluationTable.rows_in`` of
+    the same ``amplitude_mode``. An empty Single value has no number but still
+    the unit a valued row of its curve would carry.
+    """
+    values, unit = resolve_shown_values(single.block, spectrum_format, amplitude_mode, prefs)
+    if single.is_empty:
+        return None, unit
+    return float(values[single.sample_index]), unit
+
+
+def format_single_channel_name(single: SingleValue) -> str:
+    """The Channel name of the curve `single` was read from (`Inverter_Cover:Z`), as its Channel cell shows it."""
+    return format_channel_identity((single.identity.channel, single.identity.direction or None))
+
+
 def _row_cells(
     single: SingleValue,
     spectrum_format: str,
@@ -237,17 +350,17 @@ def _row_cells(
 ) -> Tuple[RowCells, ExportRow]:
     identity = single.identity
     # Units are known for a row without a value too: export writes them beside the "—".
-    value, raw_value_unit = single.display_value(spectrum_format, amplitude_mode, prefs)
+    value, raw_value_unit = resolve_single_value(single, spectrum_format, amplitude_mode, prefs)
     value_format = resolve_number_format(raw_value_unit, prefs)
     value_unit = value_format.shown_unit
     scale, raw_x_unit = _x_axis_unit(single, prefs)
     x_format = resolve_number_format(raw_x_unit, prefs, quantity=single.x_quantity)
     x_unit = x_format.shown_unit
     if single.is_empty:
-        value_text = value_copy = x_text = x_copy = _EM_DASH
+        value_text = value_copy = x_text = x_copy = NO_VALUE_CELL
         value_sort = x_sort = None
-        value_cell: Any = _EM_DASH
-        x_cell: Any = _EM_DASH
+        value_cell: Any = NO_VALUE_CELL
+        x_cell: Any = NO_VALUE_CELL
         value_fmt = x_fmt = None
     else:
         value_text = value_format.format_with_unit(value)
@@ -261,7 +374,7 @@ def _row_cells(
         x_fmt = x_format.cell_format
         x_sort = x_cell = float(x_format.scale(x_value))
 
-    channel_text = f"{identity.channel} {identity.direction}".strip()
+    channel_text = format_single_channel_name(single)
     order_text, order_sort = _order_or_band_cell(identity.order_or_band)
     edge_text = "Yes" if (single.is_edge and not single.is_empty) else ""
 

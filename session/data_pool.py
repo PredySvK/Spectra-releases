@@ -8,33 +8,51 @@ the last-viewed folder).
 
 Owns loaded_runs, the pool's folders and the merged metadata schema, and
 keeps all three reconciled with the ProjectSession on every change (add,
-remove, remove-runs, restore). Also hosts trace resolution (DeadLink,
-ResolvedTrace, build_source_lookup, resolve_trace) turning
-TraceSpecs back into live pool entries (#175). Lives in session/ because it
-orchestrates
-ProjectSession, metadata_schema, and canonical_path rather than being
-plain core data or application shell.
+remove, remove-runs, restore). Lives in session/ because it
+holds what is open and how it changes, orchestrating ProjectSession,
+metadata_schema and canonical_path rather than being plain core data or
+application shell.
 
 Knows nothing of Qt, QSettings, the log hook or the session role. Methods
 return counts and integrate_scanned_directory returns an IntegrateResult;
 the application shell (AppContext) turns those into last-viewed-folder moves,
-startup-pointer writes and log lines. No rule from ADR §1.24 changes here --
-the code moved 1:1 out of AppContext.
+startup-pointer writes and log lines.
+
+How the per-folder schemas merge into one is session/metadata_schema; the
+pool only caches the result. Turning TraceSpecs back into live pool entries
+is session/trace_resolution; the pool keeps the lookup it resolves against.
+
+Where things are, in file order:
+
+- What a scan may let in -- `AdmissionKind`, `Admission` (`folder`, `files`,
+  `refresh`, `in_pool`), `resolve_admitted_files`; `IntegrateResult`.
+- The project's stored measurements -- `run_from_entry`, `runs_by_directory`.
+- `DataPool`:
+  - runs and their lookups -- `loaded_runs`, Missing measurements
+    (`missing_paths`, `is_missing`, `set_missing_paths`, `drop_missing_paths`),
+    `add_run`, read problems (`unreadable_in`, `partially_read_in`),
+    `source_lookup`, `run_lookup`, `resolve_channel`.
+  - adding a folder -- `primary_excel_metadata_path`, `prepare_scan_inputs`,
+    `integrate_scanned_directory` (the long one).
+  - removing -- `pool_keys`, `remove_pool_directory`, `remove_pool_runs`,
+    `clear_pool`; `restore_pool_from_project` (open without reading files).
+  - schema -- `schema` (cached merge), `update_project_schema`; `has_data`.
 """
 
 import os
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Union
 
-from core.models import ChannelMetadata, MeasurementRunIndex, ReadProblems, UnreadableFile
-from core.project_model import NVHProject, SourceEntry, is_channel_layer
-from core.schema_conflict import LAYER_CONFLICT, TYPE_CONFLICT, SchemaConflict
-from core.metadata_value import parse_value
-from io_modules.metadata_schema import NUMERIC_KINDS, infer_field_kind, resolve_schema_field
+from core.models import (ChannelMetadata, MeasurementRunIndex, PartiallyReadMeasurement, ReadProblems,
+                         UnreadableFile)
+from core.project_model import NVHProject, SourceEntry
 from io_modules.measurement_files import canonical_path
 from io_modules.scan_cache import ScannedDirectory
+from session.metadata_schema import (MergedSchema, collect_metadata_value_types, detect_schema_conflicts,
+                                     merge_schema_baselines, merge_schema_master, resolve_relevant_schema)
 from session.project import ProjectSession
+from session.trace_resolution import DeadLink, ResolvedTrace, build_source_lookup, resolve_trace
 from session.source_entries import apply_source_assignment
 from io_modules.project_store import (
     PROJECT_METADATA_EXCEL_NAME,
@@ -44,162 +62,6 @@ from io_modules.project_store import (
     scan_cache_folder,
     untitled_scan_cache_folder,
 )
-
-
-@dataclass(frozen=True)
-class MergedSchema:
-    master: dict
-    conflicts: list
-    baseline: dict = field(default_factory=dict)
-
-
-def unacknowledged(acknowledged: Iterable[str],
-                   conflicts: List[SchemaConflict]) -> List[SchemaConflict]:
-    """
-    The conflicts the user has not already been shown for these fields.
-
-    `acknowledged` is ProjectSession.acknowledged_schema_conflicts.
-    """
-    seen = set(acknowledged)
-    return [conflict for conflict in conflicts if conflict.key not in seen]
-
-
-def merge_schema_master(baseline: Dict[str, Any], stored: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Combines a freshly discovered schema with the one saved in the project.
-
-    Both halves matter and neither may win outright. The baseline is the only
-    thing that knows about fields that exist now -- a column added to the Excel
-    sheet since the project was saved appears only here, and dropping it would
-    hide data the user just added. The stored half is the only record of what
-    the user decided about a field, so a rediscovered field must not have its
-    label and visibility reset to the defaults every time a folder is scanned.
-
-    So: the baseline decides which fields exist, the project decides how the
-    ones it knows about are presented. Fields the project remembers that are no
-    longer discovered are dropped, because they describe nothing.
-    """
-    return {
-        key: resolve_schema_field({"custom_label": key, **defaults}, stored.get(key))
-        if isinstance(stored.get(key), dict)
-        else resolve_schema_field(defaults)
-        for key, defaults in baseline.items()
-    }
-
-
-def merge_schema_baselines(baselines_by_root: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    Unions the per-folder baseline schemas of every data root in the pool.
-
-    A project draws from several folders now, each with its own Metadata.xlsx
-    and therefore its own set of columns. The union is what lets a file be
-    filtered on a field its own folder never heard of -- it simply has no value
-    for it, which the filter panel already handles by not offering that value.
-
-    The first folder to define a field owns its definition. Dictionaries keep
-    insertion order, so this is the folder the user added first, which makes
-    the result stable across restarts rather than dependent on scan timing.
-    Genuine disagreements are not resolved here; see detect_schema_conflicts.
-    """
-    merged: Dict[str, Any] = {}
-    for baseline in baselines_by_root.values():
-        for key, definition in baseline.items():
-            merged.setdefault(key, dict(definition))
-    return merged
-
-
-def resolve_relevant_schema(baseline: Dict[str, Any],
-                            runs: Sequence[MeasurementRunIndex]) -> Dict[str, Any]:
-    """
-    The baseline without the Raw metadata fields no channel in `runs` carries.
-
-    A folder baseline lists every Raw metadata field some reader knows of, so a
-    pool of `.unv` files would offer MASTA's Design and ANSYS's Design point --
-    facets that can never match anything. A channel-layer field stays only if
-    at least one channel has a non-blank value for it, blank meaning what it
-    means when the value is parsed. Which reader the field "belongs" to plays
-    no part. Excel metadata fields pass untouched: they are built from the
-    columns the sheet actually has.
-    """
-    carried = set()
-    for run in runs:
-        for meta in (getattr(run, "available_channels", None) or {}).values():
-            carried.update(key for key, value in vars(meta).items()
-                           if parse_value(value, "str") is not None)
-    return {key: definition for key, definition in baseline.items()
-            if not is_channel_layer(definition) or key in carried}
-
-
-def collect_metadata_value_types(indexed_runs: List[MeasurementRunIndex]) -> Dict[str, str]:
-    """
-    What kind of value each Level 2 field actually carries in these runs.
-
-    Reports "number", "text" or "mixed" per field. Blank values are ignored
-    rather than counted as text: a column that is simply not filled in for some
-    runs is the normal case, not a disagreement about what the column is.
-    """
-    seen: Dict[str, set] = {}
-    for run in indexed_runs:
-        metadata = getattr(run, "metadata", None)
-        if not isinstance(metadata, dict):
-            continue
-        for key, value in metadata.items():
-            if value is None or (isinstance(value, str) and not value.strip()):
-                continue
-            kind = "number" if infer_field_kind([value]) in NUMERIC_KINDS else "text"
-            seen.setdefault(key, set()).add(kind)
-
-    return {
-        key: (next(iter(kinds)) if len(kinds) == 1 else "mixed")
-        for key, kinds in seen.items()
-    }
-
-
-def detect_schema_conflicts(baselines_by_root: Dict[str, Dict[str, Any]],
-                            value_types_by_root: Optional[Dict[str, Dict[str, str]]] = None
-                            ) -> List[SchemaConflict]:
-    """
-    Finds the field names two data folders genuinely disagree about.
-
-    Two folders both having a "Speed" column is not a conflict -- that is the
-    whole point of the union and the reason cross-folder comparison works at
-    all. What is reported is a field whose meaning changes between folders:
-    one where the name is a spreadsheet column here and a measurement-file
-    header field there, and one where the values are numbers here and text
-    there. Both survive the merge; the caller decides what to tell the user.
-
-    `value_types_by_root` is optional because the layer check needs only the
-    schemas, which the folder scan already returns, while the type check needs
-    the runs themselves.
-    """
-    conflicts: List[SchemaConflict] = []
-
-    layers_by_key: Dict[str, Dict[str, str]] = {}
-    for root, baseline in baselines_by_root.items():
-        for key, definition in baseline.items():
-            layer = str(definition.get("layer", "excel"))
-            layers_by_key.setdefault(key, {})[root] = layer
-
-    for key, per_root in layers_by_key.items():
-        if len(set(per_root.values())) > 1:
-            conflicts.append(SchemaConflict(key=key, kind=LAYER_CONFLICT, detail=dict(per_root)))
-
-    if not value_types_by_root:
-        return conflicts
-
-    already_reported = {conflict.key for conflict in conflicts}
-    types_by_key: Dict[str, Dict[str, str]] = {}
-    for root, value_types in value_types_by_root.items():
-        for key, kind in value_types.items():
-            types_by_key.setdefault(key, {})[root] = kind
-
-    for key, per_root in types_by_key.items():
-        if key in already_reported:
-            continue
-        if len(set(per_root.values())) > 1 or set(per_root.values()) == {"mixed"}:
-            conflicts.append(SchemaConflict(key=key, kind=TYPE_CONFLICT, detail=dict(per_root)))
-
-    return conflicts
 
 
 class AdmissionKind(Enum):
@@ -390,102 +252,9 @@ def runs_by_directory(project: NVHProject,
     return by_directory
 
 
-# ---- trace resolution (TraceSpec -> live run/channel or DeadLink) ----
-
-
-@dataclass(frozen=True)
-class DeadLink:
-    """A ``(source_id, channel_name)`` pair that no longer resolves against the pool."""
-
-    source_id: str
-    channel_name: str
-    reason: str  # "file_not_loaded" | "channel_not_found" | "file_unreadable"
-
-
-@dataclass(frozen=True)
-class ResolvedTrace:
-    """A ``(source_id, channel_name)`` pair resolved to its live pool entries."""
-
-    run_index: MeasurementRunIndex
-    channel_meta: ChannelMetadata
-
-
-def build_source_lookup(loaded_runs: Sequence[MeasurementRunIndex]) -> Dict[str, MeasurementRunIndex]:
-    """
-    ``canonical_path(run.file_path) -> run`` for every loaded run.
-
-    Built once and passed to ``resolve_trace`` when resolving many traces (a
-    whole ``TabSpec``, or a restore over several tabs) so the pool is not
-    walked once per trace -- same reasoning as ``channel_drop.py``'s
-    ``runs_by_path``, keyed canonically instead of raw because ``source_id`` is
-    already a ``canonical_path`` (``TraceSpec`` docstring).
-    """
-    return {canonical_path(run.file_path): run for run in loaded_runs}
-
-
-def resolve_trace(source_id: str, channel_name: str,
-                  source_lookup: Dict[str, MeasurementRunIndex]) -> Union[ResolvedTrace, DeadLink]:
-    """
-    Resolve one ``(source_id, channel_name)`` pair against an already-built
-    ``source_lookup`` (``build_source_lookup``).
-
-    Two ways to be dead: the file itself isn't in the pool right now (moved,
-    removed, or the project just hasn't loaded its folder yet), or the file is
-    there but this particular channel isn't (re-recorded with a different
-    channel set). Both are reported distinctly so a restore log line can say
-    which one happened.
-    """
-    run_index = source_lookup.get(source_id)
-    if run_index is None:
-        return DeadLink(source_id, channel_name, reason="file_not_loaded")
-
-    channel_meta = find_channel_by_name(run_index, channel_name)
-    if channel_meta is None:
-        return DeadLink(source_id, channel_name, reason="channel_not_found")
-
-    return ResolvedTrace(run_index, channel_meta)
-
-
-def find_channel_by_name(run_index: MeasurementRunIndex, channel_name: str) -> Optional[ChannelMetadata]:
-    """
-    The channel of ``run_index`` called ``channel_name``, or None.
-
-    A channel may be named by its plain name or by its reader label. A plain
-    name resolves only when unambiguous; duplicates keep their exact label.
-    """
-    from selection.channel_identity import resolve_channel_label
-
-    channels = run_index.available_channels
-    label = resolve_channel_label(
-        channel_name, ((key, meta.name) for key, meta in channels.items()),
-    )
-    return channels.get(label) if label is not None else None
-
-
-def find_dropped_channel(run_index: MeasurementRunIndex, channel_name: str,
-                         channel_index: int) -> Optional[ChannelMetadata]:
-    """
-    The channel a drop descriptor names: by name, as ``resolve_trace`` finds it.
-
-    The index only breaks a tie between channels sharing the name, or stands
-    in for a file whose channels carry no names -- it changes when the file is
-    loaded again with another set of channels.
-    """
-    from selection.channel_identity import resolve_channel_at_index
-
-    channel_meta = find_channel_by_name(run_index, channel_name)
-    if channel_meta is not None:
-        return channel_meta
-    same_name = [meta for meta in run_index.available_channels.values() if meta.name == channel_name]
-    if len(same_name) > 1:
-        return next((meta for meta in same_name if meta.index == channel_index), None)
-    if any(meta.name for meta in run_index.available_channels.values()):
-        return None
-    channel = resolve_channel_at_index(run_index.available_channels, channel_index)
-    return None if channel is None else channel[1]
-
-
 class DataPool:
+    """The Data Pool of one ProjectSession: its runs, folders, read problems and merged schema."""
+
     def __init__(self, project_session: ProjectSession):
         # A stable reference: AppContext.__init__ makes it once and never
         # reassigns it (opening a project installs into it in place).
@@ -571,6 +340,10 @@ class DataPool:
     def unreadable_in(self, directory_path: str) -> Tuple[UnreadableFile, ...]:
         """The files in a pool folder that its latest scan could not read."""
         return self._read_problems.get(canonical_path(directory_path), ReadProblems()).unreadable
+
+    def partially_read_in(self, directory_path: str) -> Tuple[PartiallyReadMeasurement, ...]:
+        """The measurements of a pool folder that its latest scan read only in part."""
+        return self._read_problems.get(canonical_path(directory_path), ReadProblems()).partially_read
 
     def source_lookup(self) -> Dict[str, MeasurementRunIndex]:
         """
@@ -897,6 +670,7 @@ class DataPool:
         return before - len(self.loaded_runs)
 
     def clear_pool(self) -> None:
+        """Empties the pool in memory -- runs, folders, read problems, schema -- leaving the project untouched."""
         self._set_runs(())
         self.pool_directories = []
         self._schema_baselines = {}

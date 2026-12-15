@@ -9,12 +9,15 @@ from core.filter_card_config import (
     COLUMN_DATA_POOL_LABEL, COLUMN_DIRECTION, COLUMN_FILE_NAME,
     COLUMN_ORDER, COLUMN_PARAMETER_SET, COLUMN_RESULT_SET,
 )
-from selection.parameter_sets import parameter_set_for_signature, parameter_sets_from_traces
-from selection.source_facets import curve_field_value
+from selection.parameter_sets import parameter_sets_from_traces
+from selection.trace_filter import resolve_curve_value
 from view_models.plot import Trace
-from view_models.trace_filter import identity_for_trace
+from view_models.trace_filter import identity_for_item
 
-RESULT_SET_LIVE = "Live"
+_BUILTIN_COLUMNS = (
+    COLUMN_RESULT_SET, COLUMN_CHANNEL, COLUMN_DIRECTION, COLUMN_CHANNEL_TYPE, COLUMN_FILE_NAME,
+    COLUMN_DATA_POOL_LABEL, COLUMN_ANALYSIS_TYPE, COLUMN_ORDER, COLUMN_PARAMETER_SET,
+)
 
 
 def build_curve_metadata(
@@ -27,33 +30,17 @@ def build_curve_metadata(
 
     Keys are the Filter card column keys (built-ins and every schema field,
     whether or not the field is offered as a filter). A column the curve has no
-    value for is absent -- a channel field its own channel lacks is never
-    another channel's. Result set reads "Live" for a curve of no result set.
+    value for is absent. Each value is the one the Filter judges the curve by
+    (`resolve_curve_value`, filter-card §1.374); Parameter Set is numbered
+    among this batch's own curves.
     """
-    identities = [identity_for_trace(trace, sources_by_path, result_set_labels) for trace in traces]
+    identities = [identity_for_item(trace, sources_by_path, result_set_labels) for trace in traces]
     parameter_sets = tuple(parameter_sets_from_traces(identities))
+    fields = dict(schema)
+    keys = _BUILTIN_COLUMNS + tuple(fields)
 
     records: List[Dict[str, Any]] = []
-    for trace, identity in zip(traces, identities, strict=True):
-        record: Dict[str, Any] = {COLUMN_RESULT_SET: identity.result_set_label or RESULT_SET_LIVE}
-        parameter_set = parameter_set_for_signature(identity.parameter_signature, parameter_sets)
-        builtins = {
-            COLUMN_CHANNEL: identity.channel_identity[0] or trace.channel_name,
-            COLUMN_DIRECTION: identity.direction,
-            COLUMN_CHANNEL_TYPE: identity.channel_type,
-            COLUMN_FILE_NAME: identity.file_name or trace.file_name,
-            COLUMN_DATA_POOL_LABEL: identity.data_pool_label,
-            COLUMN_ANALYSIS_TYPE: identity.result_kind,
-            COLUMN_ORDER: identity.order,
-            COLUMN_PARAMETER_SET: parameter_set.label if parameter_set is not None else None,
-        }
-        record.update({key: value for key, value in builtins.items() if value not in (None, "")})
-
-        if identity.source is not None:
-            for key in schema:
-                value = curve_field_value(
-                    identity.source, schema, key, identity.channel_identity, identity.channel_index)
-                if value not in (None, ""):
-                    record[key] = value
-        records.append(record)
+    for identity in identities:
+        values = ((key, resolve_curve_value(identity, key, fields, parameter_sets)) for key in keys)
+        records.append({key: value for key, value in values if value is not None})
     return records

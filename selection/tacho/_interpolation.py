@@ -1,10 +1,13 @@
+"""
+Tacho interpolation: whether a file's tacho has to be carried onto the
+sampling rate of its time channels, and onto which rates.
+"""
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from core.channel_types import CHANNEL_TYPE_TACHO
 from core.models import READING_WAVEFORM, resolve_channel_reading
 
-from ._tacho import find_tacho_channel
+from ._tacho import find_tacho_channel, is_tacho_channel
 
 # Two rates closer than this count as one: a real file's header can be off by that much.
 RATE_TOLERANCE = 0.01
@@ -48,7 +51,7 @@ def find_tacho_interpolation(run_index, channel_names=None) -> Optional[TachoInt
     tacho_rate = read_channel_rate(tacho)
     rates = []
     for meta in getattr(run_index, "available_channels", {}).values():
-        if getattr(meta, "type", None) == CHANNEL_TYPE_TACHO or resolve_channel_reading(meta) != READING_WAVEFORM:
+        if is_tacho_channel(meta) or resolve_channel_reading(meta) != READING_WAVEFORM:
             continue
         if channel_names is not None and meta.name not in channel_names:
             continue

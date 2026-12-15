@@ -11,49 +11,28 @@ and its live computations all live side by side in the same PlotModel; loading
 more result sets never narrows what is already there. Removing a set again goes
 through unload_result_sets_from_dock, which drops exactly the traces carrying
 that set's id (Trace.result_set_id) and leaves everything else alone. Membership
-is Trace.result_set_id plus the dock's GraphCurves.loaded_result_set_ids
+is Trace.result_set_id plus the dock's GraphResultSets.loaded_ids
 (view_models.plot), not a second dict in the Result Pool panel.
 
 All internal documentation strings and variable labels are standardly written
 in English.
 """
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
-import numpy as np
 from PySide6.QtWidgets import QWidget
 
 from orchestration.dock_tasks import DockTasks
-from view_models.plot import build_compute_spec
+from view_models.plot import build_stored_curve_arguments
 from orchestration.result_sets import plan_result_set_load, run_result_set_load
 
 
-def _append_curve_to_dock(dock, curve: dict) -> None:
+def _append_curve_to_dock(dock, curve) -> None:
     """
     One loaded curve becomes one Trace on `dock` via dock.add_curve (#276).
-    `curve` is finished: run_result_set_load already put its meta together.
+    `curve` is finished: run_result_set_load already filled in where its
+    measurement sits now.
     """
-    block = curve.get("block")
-    # A curve that carries its block needs no x/y of its own: the block is
-    # the source of both, and of its settings and axis quantity (#665 C01).
-    x = np.asarray(curve["x"], dtype=np.float64) if "x" in curve else None
-    y = np.asarray(curve["y"], dtype=np.float64) if "y" in curve else None
-    x_quantity = curve.get("x_quantity", "")
-    compute_spec = curve.get("compute_spec")
-    if compute_spec is None and block is not None:
-        compute_spec = build_compute_spec(block)
-    result_set_id = curve.get("result_set_id", "")
-
-    dock.add_curve(
-        x=x,
-        y=y,
-        source_label=curve.get("label", ""),
-        incoming_unit=curve.get("unit", ""),
-        source_meta=curve.get("meta"),
-        block=block,
-        compute_spec=compute_spec,
-        x_quantity=x_quantity,
-        result_set_id=result_set_id,
-    )
+    dock.add_curve(**build_stored_curve_arguments(curve))
 
 
 class ResultContentHandler:
@@ -61,15 +40,56 @@ class ResultContentHandler:
     Coordinates loading result sets into docks.
     """
 
-    def __init__(self, app_context, find_dock, dock_tasks: DockTasks,
-                 parent_widget: Optional[QWidget] = None):
+    def __init__(self, app_context, dock_tasks: DockTasks,
+                 parent_widget: Optional[QWidget] = None, *,
+                 open_docks: Optional[Callable[[], Iterable]] = None,
+                 refresh_and_apply_for_focused_dock: Optional[Callable[[], None]] = None):
         self.app_context = app_context
-        self.find_dock = find_dock
         # The workspace's: a dock's result-set read is one of its tasks (#1057).
         self.dock_tasks = dock_tasks
         self.parent_widget = parent_widget
+        # Every dock open as a tab (`gui.workspace.workspace.open_docks`, bound
+        # to the tab widget): a deleted set leaves all of them. None in tests
+        # that never delete.
+        self.open_docks = open_docks
+        # FilterRoutingHandler's, late-bound by the composition root like the
+        # Result Pool's (#234): a deleted set leaves the Filter panel's facets.
+        self._refresh_and_apply_for_focused_dock = refresh_and_apply_for_focused_dock
 
-    def load_into_dock(self, dock, ref_ids: Iterable[str]) -> None:
+    def delete_result_set(self, ref_id: str):
+        """
+        Deletes a result set (#1149) the way the Result Pool does after the
+        user said yes: off every open graph's Graph recipe, off the project
+        and the disk, saved -- the saved tabs no longer name it --, then its
+        curves off every open graph -- a pending read of it included --
+        exactly as if each graph had unticked it, and the Filter panel's
+        facets rebuilt, since the set was one of their values. Every other
+        curve stays. The one entry for both the click and an agent's delete.
+
+        A deletion the session refuses (OSError -- a held file, a failed
+        save -- or ValueError) raises with every graph and Graph recipe as
+        it was. Returns the removed `ResultSetRef`.
+        """
+        from gui.workspace.graph_dock import GraphDock
+
+        holders = [dock for dock in (self.open_docks() if self.open_docks is not None else ())
+                   if isinstance(dock, GraphDock) and ref_id in dock.graph_recipe.result_set_ids]
+        # The deletion saves the open tabs: the set leaves their Graph recipes first.
+        put_back = [dock.graph_recipe.take_result_sets([ref_id]) for dock in holders]
+        try:
+            removed = self.app_context.project_session.remove_result_set(ref_id)
+        except BaseException:
+            for undo in put_back:
+                undo()
+            raise
+        for dock in holders:
+            unload_result_sets_from_dock(dock, [ref_id])
+        self.app_context.log(f"RESULT SET: '{removed.label}' deleted.")
+        if self._refresh_and_apply_for_focused_dock is not None:
+            self._refresh_and_apply_for_focused_dock()
+        return removed
+
+    def load_into_dock(self, dock, ref_ids: Iterable[str]) -> bool:
         """
         Reads the given result sets' curves onto `dock`, alongside whatever it
         already shows.
@@ -88,17 +108,20 @@ class ResultContentHandler:
         earlier call whose read has not landed yet, is skipped -- calling this
         twice in a row with the same ids before the first read lands must not
         submit a second job or duplicate curves.
+
+        False when the user declined the curve-limit question, True otherwise.
         """
         context = self.app_context
         session = context.project_session
 
-        already_accounted = set(dock.curves.loaded_or_pending_result_set_ids)
+        already_accounted = set(dock.content.result_sets.loaded_or_pending_ids)
         limit = context.result_content_curve_limit
-        plan = plan_result_set_load(session.project, session.path, ref_ids, already_accounted, limit)
+        plan = plan_result_set_load(session.project, session.path, ref_ids, already_accounted, limit,
+                                    analysis_kind=dock.analysis_kind)
         for message in plan.messages:
             context.log(message)
         if not plan.read_plan:
-            return
+            return True
 
         if plan.over_limit:
             from PySide6.QtWidgets import QMessageBox
@@ -110,22 +133,18 @@ class ResultContentHandler:
             )
             if choice != QMessageBox.StandardButton.Yes:
                 context.log("SYSTEM: Load Result Sets cancelled -- over the curve-count limit.")
-                return
+                return False
 
-        dock_id = dock.dock_id
-        find_dock = self.find_dock
-
-        def _find_curves(target_id):
-            live = find_dock(target_id) if find_dock is not None else None
-            return live.curves if live is not None else None
-
+        # The user's decision: the tab's Graph recipe holds the sets now (dock §1.413).
+        dock.graph_recipe.add_result_sets(item.result_set_id for item in plan.read_plan)
         run_result_set_load(
-            plan, session, self.dock_tasks, dock_id=dock_id,
-            find_curves=_find_curves,
-            # The run draws only after _find_curves found this dock open.
+            plan, session, self.dock_tasks, dock_id=dock.dock_id,
+            result_sets=dock.content.result_sets,
+            # The run calls back only while the dock's tab is open.
             draw_curve=lambda curve: _append_curve_to_dock(dock, curve),
             on_message=context.log,
         )
+        return True
 
 
 def unload_result_sets_from_dock(dock, ref_ids: Iterable[str]) -> None:
@@ -133,11 +152,12 @@ def unload_result_sets_from_dock(dock, ref_ids: Iterable[str]) -> None:
     Removes every curve read from the given result sets off `dock` -- the one
     path h5 content leaves a dock by, the mirror of ResultContentHandler.load_into_dock.
 
-    Drops the traces whose result_set_id is in `ref_ids` off GraphCurves
-    (GraphCurves.unload_result_sets), which recomputes the pen slots,
+    Unloads `ref_ids` from the dock's GraphResultSets (GraphResultSets.unload),
+    which drops the traces whose result_set_id is in `ref_ids` off GraphContent
+    and recomputes the pen slots,
     the plotted descriptors and the Local mask from scratch. If nothing is
     left, the canvas is emptied outright (dock.clear_plot()) rather than
-    rendered half-drawn -- GraphCurves itself has no notion of "clear the
+    rendered half-drawn -- GraphContent itself has no notion of "clear the
     canvas", only of holding curves or not. A curve with no result_set_id --
     a dropped channel, a live compute, a curve off a measurement -- is
     never touched. Pens are not reassigned: a pen is fixed when its curve is
@@ -150,5 +170,7 @@ def unload_result_sets_from_dock(dock, ref_ids: Iterable[str]) -> None:
     and discards the curves instead of adding them back after the user already
     unticked it.
     """
-    if dock.curves.unload_result_sets(ref_ids):
+    ref_ids = list(ref_ids)
+    dock.graph_recipe.remove_result_sets(ref_ids)
+    if dock.content.result_sets.unload(ref_ids):
         dock.clear_plot()

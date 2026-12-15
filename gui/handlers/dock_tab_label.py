@@ -4,9 +4,6 @@ from typing import List
 
 from PySide6.QtWidgets import QTabWidget
 
-from gui.workspace.graph_dock import GraphDock
-from gui.workspace.spectrogram_dock import SpectrogramDock
-from view_models.plot import build_curve_tab_source
 from view_models.tab_label import (
     TabLabel,
     TabSource,
@@ -15,18 +12,9 @@ from view_models.tab_label import (
 
 
 def resolve_dock_sources(dock_instance) -> List[TabSource]:
-    """Resolves the TabSource items represented on `dock_instance`."""
-    if isinstance(dock_instance, GraphDock):
-        model = dock_instance.curves.model
-        if model is not None and model.traces:
-            return [build_curve_tab_source(trace) for trace in model.traces]
-
-    if isinstance(dock_instance, SpectrogramDock) and not dock_instance.spectrogram.is_empty:
-        return [TabSource(file_name=channel.descriptor.get("file_name", ""),
-                          channel_name=channel.descriptor.get("channel_name", ""))
-                for channel in dock_instance.spectrogram.channels]
-
-    return []
+    """The TabSource of every item `dock_instance`'s graph holds, curves and
+    spectrograms alike (`GraphContent.tab_sources`)."""
+    return dock_instance.content.tab_sources()
 
 
 def resolve_dock_tab_label(dock_instance) -> TabLabel:

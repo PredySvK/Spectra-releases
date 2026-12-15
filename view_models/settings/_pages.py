@@ -3,9 +3,10 @@
 from dataclasses import dataclass
 
 from core.axis_projections import X_AXIS_HZ, X_AXIS_NATIVE, X_AXIS_RPM
-from core.settings import DECIMALS_CHOICES, SETTING_DEFINITIONS
+from core.settings import DECIMALS_CHOICES, REPORT_SLIDE_MASTER_KEY, SETTING_DEFINITIONS
 from core.units import DB_REFERENCE_UNITS, DISPLAY_BASE_UNIT_GROUPS
 from view_models.display_prefix import resolve_display_prefix_setting_choices
+
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,7 @@ class SettingsField:
     key: str
     label: str
     # "choice", "flag", "integer", non-negative "number", "positive" number, positive
-    # "scientific" or immediate "toggle"
+    # "scientific", immediate "toggle" or a "file" path ("" = none) of ``file_types``
     kind: str
     choices: tuple[tuple[str, object], ...] = ()
     description: str = ""
@@ -30,6 +31,7 @@ class SettingsField:
     suffix: str = ""
     enabled_when: tuple[tuple[str, object], ...] = ()
     project: bool = False  # lives in the open project, not in the application settings
+    file_types: str = ""  # a "file" field's filter of the file pick, as Qt writes it
 
     def __post_init__(self):
         definition = SETTING_DEFINITIONS.get(self.key)
@@ -256,6 +258,21 @@ SETTINGS_PAGES: tuple[SettingsPage, ...] = (
         ),
     ),
     SettingsPage(
+        "reports",
+        ("Reports",),
+        (
+            SettingsField(
+                REPORT_SLIDE_MASTER_KEY,
+                "Slide master",
+                "file",
+                description="The PowerPoint file (.potx or .pptx) whose layouts, fonts, colours and "
+                            "logo every Report takes. Empty = the neutral built-in Slide master.",
+                note="A file that is gone or unreadable gives the built-in Slide master.",
+                file_types="PowerPoint template or presentation (*.potx *.pptx)",
+            ),
+        ),
+    ),
+    SettingsPage(
         "maintenance",
         ("Maintenance",),
         (SettingsField("check_for_updates_on_startup", "Check for updates on startup", "flag"),),
@@ -277,6 +294,7 @@ def resolve_settings_page(page_id: str) -> SettingsPage:
 
 
 def build_settings_breadcrumb(page: SettingsPage) -> str:
+    """The page's path in the Settings tree, joined with " › "."""
     return " › ".join(page.path)
 
 

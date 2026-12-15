@@ -11,19 +11,20 @@ import functools
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QMainWindow, QTabWidget, QDockWidget, QStackedWidget,
+    QApplication, QWidget, QVBoxLayout, QMainWindow, QTabWidget, QDockWidget, QStackedWidget,
 )
 
 from gui.handlers.auto_refresh import AutoRefreshHandler
 from gui.handlers.data_pool import DataPoolHandler
 from gui.handlers.filter_routing import FilterRoutingHandler
+from gui.handlers.metadata_schema import MetadataSchemaHandler
 from gui.handlers.project_document import ProjectDocumentHandler
 from gui.handlers.result_content import ResultContentHandler
 from gui.ribbon.ribbon_bar import RibbonBar
 from gui.ribbon.ribbon_widgets import RibbonGroup
 from gui.welcome.welcome_page import WelcomePage
 from gui.workspace.plot_title import set_plot_title
-from gui.workspace.workspace import Workspace, build_dock_tasks, find_dock_by_id
+from gui.workspace.workspace import Workspace, open_docks
 from gui.workspace.workspace_layout import (
     WorkspaceLayout, DEFAULT_BOTTOM_HEIGHT, DEFAULT_EXPLORER_WIDTH,
 )
@@ -34,6 +35,7 @@ from gui.bottom_panels.log_widget import LogWidget
 from gui.bottom_panels.bottom_panel import BottomPanel
 from gui.bottom_panels.evaluation_card import EvaluationCard
 from app_context import AppContext
+from orchestration.dock_tasks import DockTasks
 from view_models.analysis_kinds import (
     ANALYSIS_MODE_ACC_ORDER_TRACKING,
     ANALYSIS_MODE_ACC_OVERALL_LEVEL,
@@ -60,26 +62,35 @@ class MainWindowFrame(QWidget):
         from gui.jobs.qt_job_runner import QtJobRunner
         self.job_runner = QtJobRunner(parent=self)
         self.job_runner.step_failed.connect(self._log_job_step_failure)
+        # The Job owner of the project as opened (background-work §1.412): the
+        # project swap replaces it, and what it ran lands nowhere after that.
+        # Its dialog port holds back what a job's callback asks and what Wait
+        # deferred while a modal dialog is open (§1.412 b.9).
+        from gui.job_owner import QtDialogPort
+        from orchestration.job_owner import JobOwner, ProjectJobOwner
+        self.dialogs = QtDialogPort(self)
+        self.project_jobs = ProjectJobOwner(JobOwner.for_application(self.job_runner, self.dialogs))
 
         # Wire scan-cache adoption to QtJobRunner so the GUI thread does not copy
         # files synchronously during save_as (audit 02 finding 6.3 / #82).
         from orchestration.project_folder import run_untitled_scan_cache_carry
         self.app_context.project_session.set_cache_adopter(
             lambda path, roots: run_untitled_scan_cache_carry(
-                self.job_runner, path, roots, on_warning=self.app_context.log))
+                self.project_jobs.application, path, roots, on_warning=self.app_context.log))
 
 
         # Created before init_ui for the same reason: BatchRunHandler is wired
         # up inside init_ui() and takes this controller by constructor (#235,
         # #239).
         from gui.workspace.workflow_run_bridge import WorkflowRunBridge
-        self.workflow_run_bridge = WorkflowRunBridge(self.app_context, self.job_runner)
+        self.workflow_run_bridge = WorkflowRunBridge(self.app_context, self.project_jobs)
 
         # The shell hands in how to install a downloaded Update
         # (None outside the shell); Settings uses the same background path.
         from gui.update import UpdateHandler
         self.update_handler = UpdateHandler(
-            self.job_runner, self, install_update, settings_store=self.app_context.settings_store)
+            self.project_jobs.application, self, install_update,
+            settings_store=self.app_context.settings_store)
 
         self.init_ui()
         # The layout is restored later, the first time the workspace becomes
@@ -94,6 +105,13 @@ class MainWindowFrame(QWidget):
         # finished batch run can have changed the project's result-set list.
         self.project_document.bind_run_finished(self.workflow_run_bridge)
         self.project_document.bind_project_session()
+        # The result sets the open tabs miss come back once their files are
+        # back (dock §1.413 b.4): a Batch run may have written one again, and
+        # a file put back outside the application is there once the window
+        # is active again.
+        self.workflow_run_bridge.run_finished.connect(
+            lambda _label, _ok: self.workspace.missing_result_set_check.start())
+        QApplication.instance().applicationStateChanged.connect(self._look_for_missing_result_sets)
 
         if startup_project_path is not None:
             # The shell shows the window before the event loop opens the project,
@@ -126,7 +144,8 @@ class MainWindowFrame(QWidget):
         # The one owner of what the Data Pool holds (#240). Built before
         # explorer_panel below, which hands it down to the three tabs that call
         # it; it gets that same panel back by setter once it exists.
-        self.data_pool = DataPoolHandler(self.app_context, self.job_runner, self)
+        self.data_pool = DataPoolHandler(self.app_context, self.job_runner, self,
+                                         project_jobs=self.project_jobs)
 
         self.workspace_tabs = QTabWidget()
         self.workspace_tabs.setObjectName("WorkspaceTabs")
@@ -137,15 +156,16 @@ class MainWindowFrame(QWidget):
         # Built here, ahead of explorer_panel/workspace, so ResultPoolPanel
         # (nested in explorer_panel) and Workspace can both receive it
         # by constructor instead of reaching into main_window later
-        #. find_dock_by_id is bound to
-        # workspace_tabs directly -- the tab widget already exists and is
-        # never replaced, unlike Workspace, which is built after this. The
-        # dock tasks are Workspace's too: a result-set read is a task of its
-        # dock (#1057).
-        self.dock_tasks = build_dock_tasks(self.job_runner, self.workspace_tabs)
+        #. The dock tasks are
+        # Workspace's too: a result-set read is a request of its tab (#1057),
+        # and each tab is a Job owner of the project as opened (§1.412).
+        self.dock_tasks = DockTasks(self.project_jobs)
         self.result_content_handler = ResultContentHandler(
-            self.app_context, functools.partial(find_dock_by_id, self.workspace_tabs),
-            self.dock_tasks, self,
+            self.app_context, self.dock_tasks, self,
+            open_docks=functools.partial(open_docks, self.workspace_tabs),
+            # Late-bound: FilterRoutingHandler is built further down (#234).
+            refresh_and_apply_for_focused_dock=(
+                lambda: self.filter_routing.refresh_and_apply_for_focused_dock()),
         )
 
         from gui.workspace.graph_dock import GraphDock
@@ -161,7 +181,7 @@ class MainWindowFrame(QWidget):
         # Built ahead of its own dock (below) so DataPoolPanel can take it by
         # constructor: the pool tree reads the panel's state on every rebuild
         # to narrow itself (#241).
-        self.filter_panel = FilterPanel()
+        self.filter_panel = FilterPanel(self.app_context.filter_cards)
         self.filter_panel.setObjectName("FilterPanel")
 
         self.explorer_panel = UnvChannelExplorer(
@@ -175,7 +195,7 @@ class MainWindowFrame(QWidget):
             # window at call time, once both are up (#234).
             refresh_and_apply_for_focused_dock=(
                 lambda: self.filter_routing.refresh_and_apply_for_focused_dock()),
-            job_runner=self.job_runner,
+            project_jobs=self.project_jobs,
         )
         self.data_pool.set_explorer_panel(self.explorer_panel)
         explorer_dock = QDockWidget("Explorer", sub_area)
@@ -243,10 +263,10 @@ class MainWindowFrame(QWidget):
             filter_routing=self.filter_routing,
         )
         self.explorer_panel.bind_workspace(self.workspace)
-        self.data_pool.set_moved_runs_listener(self.workspace.apply_moved_runs)
+        self.app_context.open_tab_channels = self.workspace.open_tab_channels
         from gui.handlers.selection_drop import SelectionDropHandler
         self.workspace.bind_selection_drops(
-            SelectionDropHandler(self.app_context, self.job_runner, self.workspace))
+            SelectionDropHandler(self.app_context, self.project_jobs, self.dock_tasks, self.workspace))
         self.explorer_panel.selections_panel.selection_activated.connect(self.workspace.draw_selection)
         self.evaluation_card = EvaluationCard(self.app_context, self.workspace)
         # The one dependency that cannot go the other way round: the card is
@@ -320,14 +340,22 @@ class MainWindowFrame(QWidget):
             self.log_panel,
             self,
             explorer_panel=self.explorer_panel,
+            ribbon=self.ribbon,
         )
+        # "Spectra is running": every window, Untitled included, takes the
+        # headless host's "Reload DSP parameters" (mcp-project §1.358 b.3, b.6).
+        from gui.running_window import RunningWindow
+        self.running_window = RunningWindow(self)
+        self.running_window.dsp_parameters_reload_requested.connect(
+            self.window_settings.reload_dsp_parameters)
+        self.running_window.start()
 
         self.dataset_authoring = DatasetAuthoringHandler(
             self.app_context,
-            self.job_runner,
             self,
             log_panel=self.log_panel,
             data_pool=self.data_pool,
+            project_jobs=self.project_jobs,
         )
 
         self.ribbon.tab_project.btn_generate_signal.clicked.connect(self.dataset_authoring.generate_signal)
@@ -349,13 +377,29 @@ class MainWindowFrame(QWidget):
             show_x_axis_unit=self._show_x_axis_unit_in_settings,
             job_runner=self.job_runner,
             batch_runs=self.workflow_run_bridge,
+            project_jobs=self.project_jobs,
+            dialogs=self.dialogs,
+        )
+
+        # The schema commands (§1.410): they end in the document handler's
+        # window tail, handed over as a callable.
+        self.metadata_schema = MetadataSchemaHandler(
+            self.app_context, self.explorer_panel, self.filter_routing,
+            self.log_panel, self.data_pool, self,
+            project_jobs=self.project_jobs,
+            refresh_project_ui=self.project_document.refresh_project_ui,
         )
 
         self.data_pool.set_schema_changed_listener(
-            self.project_document.refresh_filters_after_schema_change)
+            self.metadata_schema.refresh_filters_after_schema_change)
+        # A Global card offers the pool's values, so every change of the pool
+        # ends in a round of the Filter panel (§1.414, S69-2); the open graphs
+        # read their curves' metadata anew for the Cursor Box and Track table
+        # (cursors §1.261 point 9).
+        self.data_pool.set_pool_changed_listener(self._follow_pool_change)
         project_tab.btn_select_dir.clicked.connect(self.project_document.select_data_directory)
-        project_tab.btn_edit_meta.clicked.connect(self.project_document.open_metadata_editor)
-        project_tab.btn_import_templates.clicked.connect(self.project_document.open_import_template_library)
+        project_tab.btn_edit_meta.clicked.connect(self.metadata_schema.open_metadata_editor)
+        project_tab.btn_import_templates.clicked.connect(self.metadata_schema.open_import_template_library)
         project_tab.btn_new_project.clicked.connect(self.project_document.new_project)
         project_tab.btn_open_project.clicked.connect(
             lambda: self.project_document.open_project())
@@ -378,7 +422,7 @@ class MainWindowFrame(QWidget):
         # built before init_ui() for exactly this.
         self.batch_run = BatchRunHandler(
             self.app_context, self.ribbon, self.workflow_run_bridge,
-            self.workflow_view, self, job_runner=self.job_runner,
+            self.workflow_view, self, project_jobs=self.project_jobs,
         )
         workflow_tab = self.ribbon.tab_workflow
         workflow_tab.btn_new.clicked.connect(self.workflow_authoring.new_workflow)
@@ -443,7 +487,6 @@ class MainWindowFrame(QWidget):
         self.filter_panel.selection_changed.connect(filter_routing.selection_changed)
         self.filter_panel.active_profile_focus_changed.connect(
             filter_routing.active_profile_focus_changed)
-        self.filter_panel.profile_duplicated.connect(filter_routing.profile_duplicated)
         self.filter_panel.profiles_changed.connect(filter_routing.profiles_changed)
         self.filter_panel.active_profile_chosen.connect(filter_routing.active_profile_chosen)
         # Which dock's Local filter tabs show, and catches the focused dock up
@@ -476,7 +519,7 @@ class MainWindowFrame(QWidget):
         # workspace (docks + graphs). One stack, one place that swaps them, so
         # "no project" always looks the same however it was reached -- fresh
         # start, or a project closed. See _set_project_ui_enabled.
-        self.welcome_page = WelcomePage(job_runner=self.job_runner)
+        self.welcome_page = WelcomePage(project_jobs=self.project_jobs)
         self.welcome_page.set_changelog(read_changelog())
         self.welcome_page.new_project_requested.connect(self.project_document.new_project)
         self.welcome_page.open_project_requested.connect(
@@ -492,6 +535,12 @@ class MainWindowFrame(QWidget):
         self._set_project_ui_enabled(False)
 
     # ---- frameless title bar --------------------------------------------
+
+    def _follow_pool_change(self) -> None:
+        """What the window redraws from the Data Pool beyond the explorer (§1.414):
+        the Filter panel's round and the curves' metadata in every open graph."""
+        self.filter_routing.refresh_filter_panel()
+        self.workspace.forget_curve_metadata()
 
     def _connect_refresh(self, button, analysis_kind: str) -> None:
         """`clicked` carries a `checked` bool: a partial or a default argument
@@ -651,6 +700,12 @@ class MainWindowFrame(QWidget):
 
     # ---- welcome / workspace state ----------------------------------------
 
+    def _look_for_missing_result_sets(self, state) -> None:
+        """The application is active again: what the open tabs miss of the
+        project's result sets is looked for (dock §1.413 b.4)."""
+        if state == Qt.ApplicationState.ApplicationActive:
+            self.workspace.missing_result_set_check.start()
+
     def _set_project_ui_enabled(self, active: bool) -> None:
         """
         The single switch between the Welcome page and the workspace.
@@ -754,10 +809,13 @@ class MainWindowFrame(QWidget):
             strip = getattr(self, "job_status_bar", None)
             workspace.finish_tab_cache_writes(
                 show_note=strip.show_note if strip is not None else None)
+        # Cancelled through the application's Job owner, which every job runs
+        # under (background-work §1.412); the runner is only waited for.
         idle = True
+        project_jobs = getattr(self, "project_jobs", None)
+        if project_jobs is not None:
+            project_jobs.application.cancel_all()
         job_runner = getattr(self, "job_runner", None)
-        if job_runner is not None:
-            job_runner.cancel_all()
-            if wait_for_jobs:
-                idle = job_runner.wait_for_done(2000)
+        if job_runner is not None and wait_for_jobs:
+            idle = job_runner.wait_for_done(2000)
         return idle

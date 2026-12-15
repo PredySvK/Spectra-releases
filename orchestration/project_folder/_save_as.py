@@ -2,28 +2,45 @@
 
 from typing import Callable, Optional, Protocol
 
-from core.jobs import JobRecord, JobState, job_step
+from core.jobs import STOPPED_STATES, JobRecord, JobState, job_step
 from io_modules.project_folder import ProjectFolderListing, read_project_folder_listing
 from io_modules.result_cache import copy_result_sets, remove_result_sets
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner, WorkKind
 from session.project import ProjectSession
 from session.project_folder import ProjectFolderCopy, ProjectFolderListingRequest
 
 from ._copy import ProjectFolderCopyOutcome, run_project_folder_copy
 
+# Reading what lies in the folders; its `on_done` closes the progress even
+# once its owner ended.
+PROJECT_FOLDER_LISTING = WorkKind("Save As listing", replaces=False, settles=True)
+
 _CANCELLED = "PROJECT: Save As cancelled; the project was not saved."
+_PROJECT_CHANGED = ("PROJECT: Save As stopped -- another project was opened while it waited; "
+                    "nothing was saved.")
 
 
 class SaveAsSteps(Protocol):
     """What a Save As needs from the window; the GUI handler implements it."""
 
-    def finish_tab_cache_writes(self) -> None:
-        """Lets Tab cache writes still running land, so the copy sees them."""
+    def finish_tab_cache_writes(self) -> bool:
+        """
+        Lets Tab cache writes still running land, so the copy sees them (ADR
+        §1.178), with the window blocked as a Save does (§1.137). False when
+        the project open at the click is no longer the open one (NEW-3).
+        """
 
     def show_listing_progress(self, job_id: int) -> None:
         """Modal progress while the folders are read; its Cancel cancels `job_id`."""
 
     def close_listing_progress(self) -> None: ...
+
+    def when_no_dialog(self, action: Callable[[], None]) -> None:
+        """
+        Runs `action` -- what the listing's end asks or reports -- once no
+        modal dialog is open, while the project of the click is open
+        (background-work §1.412 b.9).
+        """
 
     def ask_keep_result_sets(self, copy: ProjectFolderCopy) -> Optional[bool]:
         """True to copy the result sets, False to leave them out, None to cancel."""
@@ -38,7 +55,7 @@ class SaveAsSteps(Protocol):
     def log(self, message: str) -> None: ...
 
 
-def run_save_as(steps: SaveAsSteps, session: ProjectSession, job_runner: JobRunner,
+def run_save_as(steps: SaveAsSteps, session: ProjectSession, owner: JobOwner,
                 project_path: str) -> bool:
     """
     Saves the open project under `project_path`, taking its Project folder
@@ -53,10 +70,13 @@ def run_save_as(steps: SaveAsSteps, session: ProjectSession, job_runner: JobRunn
     sets grows with the project (§1.253) -- and the large copies (result
     sets, scan caches, Tab cache) run on another; with only the workbooks to
     copy they are copied on the calling thread -- two small files (§1.137).
+    Both jobs run under `owner`, the project's as it was at the click.
     Whatever fails before the project file is written counts, not just a disk
     error; whatever fails after it is a warning in the log (§1.251).
     """
-    steps.finish_tab_cache_writes()
+    if not steps.finish_tab_cache_writes():
+        steps.log(_PROJECT_CHANGED)
+        return False
     try:
         request = session.build_project_folder_listing_request(project_path)
         if not request.moves_folder:
@@ -71,11 +91,16 @@ def run_save_as(steps: SaveAsSteps, session: ProjectSession, job_runner: JobRunn
         return True
 
     saved = []
+    ended = []      # the listing is over: its progress is not shown any more
 
     def listed(listing: Optional[ProjectFolderListing], record: JobRecord) -> None:
+        ended.append(True)
         steps.close_listing_progress()
+        steps.when_no_dialog(lambda: _after_listing(listing, record))
+
+    def _after_listing(listing: Optional[ProjectFolderListing], record: JobRecord) -> None:
         if listing is None:
-            if record.state in (JobState.CANCELLED, JobState.SUPERSEDED):
+            if record.state in STOPPED_STATES:
                 steps.log(_CANCELLED)
             else:
                 steps.report_save_failure(
@@ -83,16 +108,16 @@ def run_save_as(steps: SaveAsSteps, session: ProjectSession, job_runner: JobRunn
                     or "The project folder could not be read.")
             saved.append(False)
             return
-        saved.append(_save_as_from_listing(steps, session, job_runner, request, listing))
+        saved.append(_save_as_from_listing(steps, session, owner, request, listing))
 
-    job_id = _run_project_folder_listing(job_runner, request, on_done=listed)
-    if not saved:
+    job_id = _run_project_folder_listing(owner, request, on_done=listed)
+    if not ended:
         steps.show_listing_progress(job_id)
     return bool(saved and saved[0])
 
 
 def _run_project_folder_listing(
-        job_runner: JobRunner, request: ProjectFolderListingRequest, *,
+        owner: JobOwner, request: ProjectFolderListingRequest, *,
         on_done: Callable[[Optional[ProjectFolderListing], JobRecord], None]) -> int:
     """Reads the `ProjectFolderListing` on a background job; `on_done` gets None unless it was read."""
     listings = []
@@ -101,8 +126,8 @@ def _run_project_folder_listing(
         listing = listings[0] if record.state is JobState.DONE and listings else None
         on_done(listing, record)
 
-    return job_runner.submit(
-        "Save As: read project folder",
+    return owner.run(
+        PROJECT_FOLDER_LISTING, "Save As: read project folder",
         [job_step("Reading the project folder", read_project_folder_listing,
                   request.source_path, request.project_path, request.result_set_files)],
         lane="interactive",
@@ -113,7 +138,7 @@ def _run_project_folder_listing(
     )
 
 
-def _save_as_from_listing(steps: SaveAsSteps, session: ProjectSession, job_runner: JobRunner,
+def _save_as_from_listing(steps: SaveAsSteps, session: ProjectSession, owner: JobOwner,
                           request: ProjectFolderListingRequest,
                           listing: ProjectFolderListing) -> bool:
     """Plan, ask, copy, save -- once the folders are read. True when saved by the time it returns."""
@@ -147,7 +172,7 @@ def _save_as_from_listing(steps: SaveAsSteps, session: ProjectSession, job_runne
         else:
             steps.report_save_failure(result.error or "The results could not be copied.")
 
-    job_id = run_project_folder_copy(job_runner, session, copy, on_done=done)
+    job_id = run_project_folder_copy(owner, session, copy, on_done=done)
     if not outcome:
         steps.show_copy_progress(job_id)
     return bool(outcome and outcome[0].saved)

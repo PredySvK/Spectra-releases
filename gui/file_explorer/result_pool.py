@@ -11,14 +11,16 @@ picks from to fill a workspace. (The Block Pool lives in gui/workspace/ instead
 because it belongs to the workflow editor, not to data.)
 
 This panel holds no per-dock state of its own. Membership already lives on the
-dock (dock.curves.loaded_result_set_ids, persisted via TabSpec); a second dict
+dock (its Graph recipe, dock.graph_recipe, persisted via TabSpec); a second dict
 here keyed by dock_id would drift the moment content changed
 by any path other than this panel. set_current_dock() reads the dock's own set
 and repaints the checkboxes from it.
 
 Checking a box loads that set onto the focused graph
 (ResultContentHandler.load_into_dock), unchecking it
-removes it again (unload_result_sets_from_dock) -- the panel calls the actions
+removes it again (unload_result_sets_from_dock), and Delete… in a set's context
+menu deletes the set after asking (ResultContentHandler.delete_result_set,
+#1149) -- the panel calls the actions
 directly, the same way the Data Pool panel calls `DataPoolHandler.add_paths`,
 rather than routing through a signal. The focused dock is pulled at draw time
 (showEvent / set_current_dock), never cached, for the same reason the panel
@@ -28,10 +30,9 @@ All internal documentation strings and variable labels are standardly written
 in English.
 """
 import os
-
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import QLabel, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QMenu, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
 from gui.handlers.result_content import unload_result_sets_from_dock
 from selection.trace_filter import format_result_kind
@@ -58,7 +59,7 @@ class ResultPoolPanel(QWidget):
         self.app_context = app_context
         # Which graph the checkboxes act on, as a zero-argument callable bound
         # to the workspace tab widget by the composition root (#241). The same
-        # shape ResultContentHandler already gets its dock lookup in (§1.75):
+        # shape ResultContentHandler already gets its dock lookup in (§1.79):
         # the tab widget exists long before this panel, Workspace does
         # not. None in a window with no workspace, and in tests.
         self._focused_dock = focused_dock
@@ -85,6 +86,8 @@ class ResultPoolPanel(QWidget):
         self.tree.setHeaderLabels(["Result Kind / Result Set"])
         self.tree.setAnimated(True)
         self.tree.itemChanged.connect(self._on_item_changed)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_menu)
         layout.addWidget(self.tree)
 
         self.rebuild()
@@ -168,6 +171,41 @@ class ResultPoolPanel(QWidget):
         self._apply_check_states()
         self._update_header()
 
+    def delete_result_set(self, ref_id: str) -> None:
+        """
+        Asks, then deletes a result set through
+        `ResultContentHandler.delete_result_set` (#1149): off the project
+        and the disk, the project saved, its curves off every open graph. A
+        deletion the session refuses (a file still in use, a failed save)
+        is shown and changes nothing. No is the default answer.
+        """
+        from PySide6.QtWidgets import QMessageBox
+
+        handler = self.result_content_handler
+        session = getattr(self.app_context, "project_session", None)
+        if handler is None or session is None:
+            return
+        ref = next((rs for rs in session.project.result_sets if rs.id == ref_id), None)
+        if ref is None:
+            return
+        text = (f"Delete the result set '{ref.label}'?\n\n"
+                "Its files are deleted from the project's cache folder and the "
+                "project is saved. Graphs showing it lose its curves.")
+        answer = QMessageBox.question(
+            self, "Delete Result Set", text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            handler.delete_result_set(ref_id)
+        except (OSError, ValueError) as error:
+            self.app_context.log(f"ERROR: Result set '{ref.label}' was not deleted: {error}")
+            QMessageBox.warning(self, "Delete Result Set",
+                                f"The result set '{ref.label}' was not deleted:\n{error}")
+            return
+        self.rebuild()
+
     def set_current_dock(self, dock):
         """Repaint the checkboxes from `dock`'s own loaded set. The panel keeps
         no state -- this is the whole of 'which sets are in this graph'."""
@@ -219,8 +257,7 @@ class ResultPoolPanel(QWidget):
 
         self._apply_check_states()
 
-        # The dock's content is the source of the Local filter facets
-        # (facets_from_traces), so a load/unload has to rebuild what the Filter
+        # The dock's content is a Local card's Facet universe, so a load/unload has to rebuild what the Filter
         # panel offers -- otherwise the new curve is drawn but invisible to the
         # panel until the tab is switched.
         if self._refresh_and_apply_for_focused_dock is not None:
@@ -230,11 +267,12 @@ class ResultPoolPanel(QWidget):
         from gui.workspace.graph_dock import GraphDock
 
         dock = self._current_dock
+        # Every graph, of any Analysis kind, is a dock Result sets load into (#1208).
         is_graph = isinstance(dock, GraphDock)
-        # Pending ids (a read queued behind Calculate & Save, or another
-        # checked set) count as checked too -- otherwise switching tabs away
-        # and back unticks a set that is still on its way in (#371).
-        loaded = set(dock.curves.loaded_or_pending_result_set_ids) if is_graph else set()
+        # A set is checked when the tab's Graph recipe holds it (dock §1.413):
+        # one still on its way in (#371) or waiting for a reopened tab's
+        # channels to land is checked too, so it can be unchecked meanwhile.
+        loaded = set(dock.graph_recipe.result_set_ids) if is_graph else set()
 
         self._suppress_item_changed = True
         for i in range(self.tree.topLevelItemCount()):
@@ -262,21 +300,24 @@ class ResultPoolPanel(QWidget):
                 kind_item.setCheckState(0, Qt.CheckState.Checked)
             else:
                 kind_item.setCheckState(0, Qt.CheckState.PartiallyChecked)
+            # Never silently empty: when the focused widget is not
+            # a graph (the startup placeholder, a Workflow tab) the tree still
+            # shows the sets, but greyed, and the header says why. The rows
+            # are disabled, not the tree: a disabled tree takes no
+            # right-click, and Delete… needs no graph (#1152).
+            kind_item.setDisabled(not is_graph)
+            for j in range(kind_item.childCount()):
+                kind_item.child(j).setDisabled(not is_graph)
         self._suppress_item_changed = False
-
-        # Never silently empty: when the focused widget is not a
-        # graph (a spectrogram, the startup placeholder) the tree still shows
-        # the sets, but disabled, and the header says why.
-        self.tree.setEnabled(is_graph)
 
     def _update_header(self):
         from gui.workspace.graph_dock import GraphDock
 
         dock = self._current_dock
         if isinstance(dock, GraphDock):
-            model = dock.curves.model
+            model = dock.content.model
             view = getattr(model, "view", None) if model is not None else None
-            title = getattr(view, "title", None) or dock.dock_id
+            title = getattr(view, "title", None) or dock.content.spectrogram_title or dock.dock_id
             self.header.setText(f"Checked sets load into: {title}")
         else:
             self.header.setText("Focus a graph tab to choose its result sets.")
@@ -304,6 +345,15 @@ class ResultPoolPanel(QWidget):
             self._apply_check_states()
             return
         self._toggle_sets([ref_id], item.checkState(0) == Qt.CheckState.Checked)
+
+    def _show_menu(self, position) -> None:
+        item = self.tree.itemAt(position)
+        ref_id = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(ref_id, str) or self.result_content_handler is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("Delete…", lambda: self.delete_result_set(ref_id))
+        menu.exec(self.tree.viewport().mapToGlobal(position))
 
     def _expanded_kinds(self) -> set:
         keys = set()

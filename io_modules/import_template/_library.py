@@ -11,11 +11,12 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from core.asset_paths import user_data_dir
 from core.import_template import ImportTemplate
 from io_modules.atomic_write import write_json_atomic
+from io_modules.import_template._builtin import read_builtin_templates
 
 _log = logging.getLogger(__name__)
 
@@ -31,6 +32,32 @@ def resolve_library_file(name: str, folder: Optional[Path] = None) -> Path:
     """The file the template of this name is kept in."""
     stem = _UNSAFE_FILE_CHARACTERS.sub("_", name).strip(" .") or "template"
     return Path(folder or resolve_library_folder()) / f"{stem}.json"
+
+
+def is_library_name_taken(name: str, folder: Optional[Path] = None) -> bool:
+    """
+    Whether the library already keeps a template under `name`: its file exists,
+    so saving under it would replace that template. The one check for every
+    save or import into the library (mcp-tools §1.362).
+    """
+    return resolve_library_file(name, folder).exists()
+
+
+def resolve_free_library_name(name: str, builtin_names: Iterable[str],
+                               folder: Optional[Path] = None) -> str:
+    """
+    A name like `name` a new template can take in the library: "<name> (2)",
+    "<name> (3)", ... -- no built-in's and none the library keeps
+    (`is_library_name_taken`).
+    """
+    builtins = {builtin.strip().lower() for builtin in builtin_names}
+    stem = name.strip() or "template"
+    number = 2
+    while True:
+        candidate = f"{stem} ({number})"
+        if candidate.lower() not in builtins and not is_library_name_taken(candidate, folder):
+            return candidate
+        number += 1
 
 
 def write_template_file(template: ImportTemplate, path: Path) -> Path:
@@ -115,6 +142,20 @@ def read_library_templates(folder: Optional[Path] = None) -> List[ImportTemplate
         except ValueError as error:
             _log.warning("Import template file '%s' cannot be read: %s", path, error)
     return sorted(templates, key=lambda template: template.name.lower())
+
+
+def read_offered_templates(folder: Optional[Path] = None) -> List[ImportTemplate]:
+    """
+    The Import templates "Add with template" offers, in the order offered: the
+    built-in ones, then the library's. One template per name: a built-in is
+    never shadowed, and of two library files of one name the first file wins.
+    The one list the window's menu and the Agent's update_data_pool read
+    (#1188); a handful of small files, read on the calling thread (§1.137).
+    """
+    offered: Dict[str, ImportTemplate] = {}
+    for template in (*read_builtin_templates(), *read_library_templates(folder)):
+        offered.setdefault(template.name, template)
+    return list(offered.values())
 
 
 def read_library_problems(folder: Optional[Path] = None) -> List[Tuple[str, str]]:

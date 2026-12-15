@@ -25,7 +25,7 @@ from core.block_kinds import (
 from core.filter_card_config import COLUMN_ANALYSIS_TYPE, COLUMN_CHANNEL, COLUMN_FILE_NAME
 from core.legend_config import FIELD_RESULT_NAME, FIELD_UNIT, LegendConfig
 from core.unit_label import resolve_unit_label
-from core.units import strip_channel_name_prefix
+from selection.channel_identity import format_channel_name
 from selection.trace_filter import format_result_kind
 from view_models.display_prefix import resolve_number_format
 
@@ -69,7 +69,7 @@ def _curve_name(block: Any) -> str:
     kind = getattr(block, "kind", None)
     if kind == KIND_ORDER_RESIDUAL:
         return "Residual"
-    if kind == KIND_ORDER_CUT:     # computed or Imported: the same name, so the two compare (§1.315)
+    if kind == KIND_ORDER_CUT:     # computed or Imported: the same name, so the two compare (§1.296)
         order = block.provenance.params.get(PARAM_ORDER)
         return "" if order is None else f"Order {order:g}"
     if kind != KIND_OVERALL_LEVEL or block.provenance.step == STEP_READ:
@@ -142,7 +142,7 @@ def build_legend_text(
     polished_unit = format_display_unit(active_unit_str)
     values = {
         COLUMN_FILE_NAME: file_label,
-        COLUMN_CHANNEL: strip_channel_name_prefix(raw_channel_name),
+        COLUMN_CHANNEL: format_channel_name(raw_channel_name),
         FIELD_RESULT_NAME: _result_name(_curve_name(block), source_meta),
         FIELD_UNIT: f"[{polished_unit}]" if polished_unit else "",
     }

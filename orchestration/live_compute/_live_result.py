@@ -11,15 +11,18 @@ from typing import Any, Callable, Optional, Tuple, Union
 import numpy as np
 
 from core.block_kinds import (
-    KIND_ORDER_CUT, KIND_OVERALL_LEVEL, KIND_SPECTROGRAM, KIND_SPECTRUM, PARAM_ORDER,
+    KIND_ORDER_CUT, KIND_OVERALL_LEVEL, KIND_SPECTROGRAM, KIND_SPECTRUM,
     resolve_invalid_sample_metadata,
 )
 from core.channel_types import CHANNEL_TYPE_ACCELEROMETER
-from core.data_block import NVHDataBlock, build_source_ref
+from core.data_block import NVHDataBlock, SourceRef, build_source_ref
+from core.item_location import ItemLocation, TabCacheFile
 from io_modules.data_accessor import DataAccessor
-from io_modules.result_cache import block_from_stored
-from io_modules.tab_cache import TabCacheMiss, read_tab_cache_file
+from io_modules.item_location import read_item
+from io_modules.tab_cache import TabCacheMiss
+from orchestration.live_compute._cache_hit import build_wanted_block_params, read_cached_blocks
 from orchestration.tab_cache import build_tab_cache_miss_line
+from orchestration.tacho import read_tacho
 from orchestration.tacho_interpolation import build_tacho_interpolation_line
 from signal_processing.result_blocks import (
     TrackingScratch,
@@ -35,7 +38,7 @@ from signal_processing.result_blocks import (
     resolve_sampling_frequency,
     UnevenRpmAxisError,
 )
-from selection.tacho import find_tacho_channel, tacho_interpolates
+from selection.tacho import tacho_interpolates
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,17 +71,20 @@ class LiveResult:
     """
     The blocks for one channel, computed now, rebuilt from a saved result
     set (`from_cache`, then named by `result_set_label`) or read back from
-    the Tab cache (`from_tab_cache`). `vib_block` and
-    `tacho_block` are the raw channels a miss read, for the view to keep;
+    the Tab cache (`from_tab_cache`). `tacho_block` is the tacho a miss read,
+    for the view to keep; the vibration channel it read is not kept -- a batch
+    would hold one per channel until it lands (#1241);
     `notices` are log lines the GUI writes as they are.
+    `location` is set for a spectrogram hit only: its block is then a
+    `BlockHeader` and its values are read from there when it is shown (#1198).
     """
     blocks: Tuple[NVHDataBlock, ...]
     from_cache: bool = False
     result_set_label: str = ""
-    vib_block: Optional[NVHDataBlock] = None
     tacho_block: Optional[NVHDataBlock] = None
     notices: Tuple[str, ...] = ()
     from_tab_cache: bool = False
+    location: Optional[ItemLocation] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -139,7 +145,7 @@ def run_live_compute(request: LiveRequest, finder: Optional[Callable] = None,
         return LiveFailure(str(error), before)
 
     return LiveResult(
-        blocks=tuple(blocks), vib_block=vib_block, tacho_block=tacho_block,
+        blocks=tuple(blocks), tacho_block=tacho_block,
         notices=before + _tacho_interpolation_notices(request, vib_block, tacho_block)
         + notices + _invalid_samples_notices(blocks),
     )
@@ -164,21 +170,26 @@ def _read_tab_cache(request: LiveRequest) -> Tuple[Optional[LiveResult], str]:
     """The curve from its Tab cache file, or None and the line saying why not."""
     channel_name = getattr(request.channel_meta, "name", "") or ""
     try:
-        blocks = read_tab_cache_file(request.tab_cache_path).blocks
+        # The file stores where the channel was when it was written; the
+        # curve is the one of the file where it sits now -- the project
+        # folder may have moved since (S14-1). The read rewrites it.
+        location = TabCacheFile(request.tab_cache_path or "", _current_source(request))
+        blocks = read_item(location).blocks
         if blocks[0].kind != request.block_kind:
             raise TabCacheMiss(f"holds a {blocks[0].kind}, not a {request.block_kind}")
         if request.block_kind == KIND_SPECTROGRAM:
             require_uniform_rpm_axis(blocks[0])
     except (TabCacheMiss, UnevenRpmAxisError) as miss:
         return None, build_tab_cache_miss_line(channel_name, str(miss))
-    if request.run_index is not None and request.channel_meta is not None:
-        # The file stores where the channel was when it was written; the
-        # curve is the one of the file where it sits now -- the project
-        # folder may have moved since (S14-1).
-        source = build_source_ref(request.run_index, request.channel_meta)
-        blocks = tuple(dataclasses.replace(block, source=source) for block in blocks)
     return LiveResult(blocks=blocks, from_tab_cache=True,
                       notices=_invalid_samples_notices(blocks)), ""
+
+
+def _current_source(request: LiveRequest) -> Optional[SourceRef]:
+    """The channel where its file sits now, for a read to rewrite the stored origin to."""
+    if request.run_index is None or request.channel_meta is None:
+        return None
+    return build_source_ref(request.run_index, request.channel_meta)
 
 
 def _invalid_samples_notices(blocks) -> Tuple[str, ...]:
@@ -199,9 +210,7 @@ def _lookup(request: LiveRequest, finder: Optional[Callable]) -> Optional[LiveRe
     if finder is None or not file_path or request.channel_meta is None:
         return None
 
-    wanted = None
-    if request.block_kind == KIND_ORDER_CUT:
-        wanted = [{PARAM_ORDER: float(order)} for order in request.config.orders_to_extract]
+    wanted = build_wanted_block_params(request.block_kind, getattr(request.config, "orders_to_extract", ()))
     try:
         cached = finder(
             file_path, request.channel_meta.name, request.block_kind,
@@ -211,9 +220,13 @@ def _lookup(request: LiveRequest, finder: Optional[Callable]) -> Optional[LiveRe
         )
         if cached is None or not cached.blocks:
             return None
-        blocks = _rebuild_cached_blocks(request, cached)
+        location, stored = read_cached_blocks(cached, _current_source(request),
+                                              with_values=request.block_kind != KIND_SPECTROGRAM)
+        blocks = _rebuild_cached_blocks(request, stored)
         if request.block_kind == KIND_SPECTROGRAM:
             require_uniform_rpm_axis(blocks[0])
+        else:
+            location = None
     except Exception:
         return None
 
@@ -224,49 +237,49 @@ def _lookup(request: LiveRequest, finder: Optional[Callable]) -> Optional[LiveRe
             for block in blocks
         ]
     return LiveResult(blocks=tuple(blocks), from_cache=True, result_set_label=label,
-                      notices=_invalid_samples_notices(blocks))
+                      notices=_invalid_samples_notices(blocks), location=location)
 
 
-def _rebuild_cached_blocks(request: LiveRequest, cached) -> list:
+def _rebuild_cached_blocks(request: LiveRequest, stored: list) -> list:
     """
-    Live blocks from a hit's stored ones. Order cuts are built by the same
-    builder a fresh compute ends in, over a source block named from the
+    Live blocks from a hit: its channel read through the one read of an item,
+    which takes the `SourceRef` a fresh read stamps -- the stored one names
+    the file where it was when the set was written, and the lookup follows
+    the file by its `SourceEntry`, so it hits after the Project folder moved
+    too (S35-2, as a Tab cache read, S14-1). Order cuts are then built by the
+    same builder a fresh compute ends in, over a source block named from the
     channel itself -- no raw read (a hit is always cheaper than a miss,
-    ADR §1.54). Its `SourceRef` is the one a fresh read stamps: left unset,
-    the order-2.. curves would not match the base channel any more and a
-    later Refresh would re-drop them as curves of their own (#379). Every
-    other kind keeps its stored numbers but takes that same `SourceRef`: the
-    stored one names the file where it was when the set was written, and the
-    lookup follows the file by its `SourceEntry`, so it hits after the
-    Project folder moved too (S35-2, as a Tab cache read, S14-1).
+    ADR §1.54); left with another source, the order-2.. curves would not
+    match the base channel any more and a later Refresh would re-drop them
+    as curves of their own (#379). A spectrogram comes back as its header
+    only: its values are read when it is shown (#1198).
     """
-    channel_meta = request.channel_meta
     if request.block_kind != KIND_ORDER_CUT:
-        block = block_from_stored(cached.blocks[0], request.block_kind)
-        return [dataclasses.replace(block, source=build_source_ref(request.run_index, channel_meta))]
+        return stored[:1]
 
+    channel_meta = request.channel_meta
     config = request.config
-    first = cached.blocks[0]
+    first = stored[0]
     source_block = NVHDataBlock.time_response(
         name=channel_meta.name,
         values=np.empty(0),
         times=np.empty(0),
         value_unit=first.value_unit or getattr(channel_meta, "unit", "") or "",
         channel_type=getattr(channel_meta, "type", None) or CHANNEL_TYPE_ACCELEROMETER,
-        source=build_source_ref(request.run_index, channel_meta),
+        source=first.source,
     )
     # The lookup misses outright when any requested order is absent, so the
     # stored blocks come back in requested order and this zip is safe.
     blocks = build_order_cut_blocks(
         source_block, first.axes[0].values,
-        {order: block.values for order, block in zip(config.orders_to_extract, cached.blocks, strict=True)},
+        {order: block.values for order, block in zip(config.orders_to_extract, stored, strict=True)},
         window_type=config.window_type, fft_size=config.fft_size,
         value_unit=first.value_unit,
         curve_recipe=build_order_tracking_curve_recipe(config),
     )
     # What invalid samples cost the cut is all the rebuild keeps of the stored
     # metadata: the rest is rebuilt from the channel (#673).
-    invalid = resolve_invalid_sample_metadata((getattr(first, "meta", None) or {}).get("metadata"))
+    invalid = resolve_invalid_sample_metadata(first.metadata)
     if not invalid:
         return blocks
     return [dataclasses.replace(block, metadata={**block.metadata, **invalid}) for block in blocks]
@@ -291,17 +304,14 @@ def _read(request: LiveRequest):
 def _read_with_tacho(request: LiveRequest):
     """
     The vibration channel and a tacho: the one the view holds, else
-    `tacho_meta`, else the file's own (`find_tacho_channel`, ADR §1.197). A
-    file with no tacho gives None for it, for the compute to refuse; a tacho
-    that does not read fails the read like the vibration channel would.
+    `tacho_meta`, else the file's own (`read_tacho`, ADR §1.108). A file with
+    no tacho gives None for it, for the compute to refuse; a tacho that does
+    not read fails the read like the vibration channel would.
     """
     vib_block = DataAccessor.fetch_channel_data(request.run_index, request.channel_meta)
     if request.tacho_block is not None:
         return vib_block, request.tacho_block
-    tacho_meta = request.tacho_meta or find_tacho_channel(request.run_index)
-    if tacho_meta is None:
-        return vib_block, None
-    return vib_block, DataAccessor.fetch_channel_data(request.run_index, tacho_meta)
+    return vib_block, read_tacho(request.run_index, request.tacho_meta)
 
 
 def _run_dsp(request: LiveRequest, vib_block, tacho_block, tracking: Optional[TrackingScratch]):
@@ -325,10 +335,8 @@ def _run_dsp(request: LiveRequest, vib_block, tacho_block, tracking: Optional[Tr
                 "RPM Tracking is on but this file has no tacho channel. "
                 "Set the ribbon to Time mode to view this channel."
             )
-        block = _tracked(compute_spectrogram)
-        # An rpm axis the image cannot draw truthfully (#434).
-        require_uniform_rpm_axis(block)
-        return [block], ()
+        # compute_spectrogram refuses an rpm axis the image cannot draw truthfully (#434).
+        return [_tracked(compute_spectrogram)], ()
 
     if kind == KIND_ORDER_CUT:
         if tacho_block is None:

@@ -78,6 +78,9 @@ _SQUARE_MARKS = ("^2", "²")
 _NEVER_SQUARED_UNITS = frozenset({"1/s"})
 _PSD_SUFFIX = "/Hz"
 _AMPLITUDE_MODES = ("RMS", "PEAK")
+# How a Unit label writes each Amplitude: as the rest of the program names it
+# (ribbon, Cursor box, Evaluation), so a unit never reads "PEAK" beside a "Peak" (#1143).
+_AMPLITUDE_SPELLINGS = {"RMS": "RMS", "PEAK": "Peak"}
 
 
 def resolve_unit_spelling(raw_unit: str) -> str:
@@ -142,7 +145,7 @@ def resolve_unit_label(text: str) -> UnitLabel:
 def build_unit_label(unit: str, spectrum_format: str, amplitude_mode: str) -> str:
     """
     The Unit label of a spectrum shown in ``spectrum_format`` x ``amplitude_mode``:
-    linear -> "g RMS" (or PEAK); power and canonical -> "(g)^2"; psd -> "(g)^2/Hz".
+    linear -> "g RMS" or "g Peak"; power and canonical -> "(g)^2"; psd -> "(g)^2/Hz".
 
     ``unit`` may already be a Unit label (a file channel whose unit reads
     "g RMS"); its Display unit is used, so the decoration is never doubled.
@@ -152,4 +155,4 @@ def build_unit_label(unit: str, spectrum_format: str, amplitude_mode: str) -> st
         return f"({unit})^2/Hz"
     if spectrum_format in ("power", "canonical"):
         return f"({unit})^2"
-    return f"{unit} {amplitude_mode.upper()}"
+    return f"{unit} {_AMPLITUDE_SPELLINGS.get(amplitude_mode.upper(), amplitude_mode.upper())}"

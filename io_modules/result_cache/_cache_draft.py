@@ -2,17 +2,10 @@
 # FILE: io_modules/result_cache/_cache_draft.py
 # =====================================================================
 """
-The disk side of writing one result set, step by step around a
-`ResultSetDraft`: create it, finish it with a manifest, swap it in over the
-set it replaces, and undo or tidy up after that (#800).
-
-ProjectSession (session/result_sets.py) drives the order, because the whole
-transaction also covers the project model and the project save, which do not
-belong here. What it no longer has to know is anything about folders: where
-a draft is staged, which folder it replaces, and what is renamed back when
-the save fails. Every function takes the draft and works out the rest from
-`draft.folder` and `draft.final_folder`, so a new set and an overwrite are
-driven by the same calls.
+The draft a result set is written into (#800): create it in a staging folder,
+finish it with a manifest, or throw it away. Giving a finished draft its name
+-- over the set it replaces, for an overwrite -- is a `ResultSetFolderChange`
+(_folder_change.py), the same three steps a deletion goes through.
 """
 
 import os
@@ -20,9 +13,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from core.project_model import utc_now
-from io_modules.result_cache._cache_folders import (
-    discard_retired, remove_tree, restore_retired, swap_in_overwrite,
-)
+from io_modules.result_cache._cache_folders import remove_tree
 from io_modules.result_cache._cache_layout import params_hash
 from io_modules.result_cache._cache_naming import sanitize_result_set_label
 from io_modules.result_cache._cache_writer import (
@@ -45,9 +36,12 @@ def create_draft(cache_dir: str, kind: str, label: str, params: Dict[str, Any],
     """
     Creates the folder a result set is written into and returns its draft.
 
-    A new set is written straight into `cache_dir/<label>`; an overwrite of
-    the set named `label` goes to a staging folder beside it, so the existing
-    set stays intact until `swap_in_draft`. A new label must already be clean
+    Both a new set and an overwrite of the set named `label` are written to a
+    staging folder beside `cache_dir/<label>` and take the name only at
+    `ResultSetFolderChange.apply`: an overwrite so the existing set stays
+    intact until then, a new set so a process killed mid-batch leaves a
+    leftover that never takes the name (#1146) -- `recover_cache_leftovers`
+    clears it later. A new label must already be clean
     (sanitize_result_set_label): ProjectSession sanitises and de-duplicates
     the typed name, and this is the backstop where the folder name is born
     (audit 02 finding 5.1). An overwrite reuses the label of a set that is
@@ -56,16 +50,14 @@ def create_draft(cache_dir: str, kind: str, label: str, params: Dict[str, Any],
     if not overwrite and (not label or sanitize_result_set_label(label) != label):
         raise ValueError(f"Result set name {label!r} is not a safe folder name.")
     final_folder = os.path.join(cache_dir, label)
-    if overwrite:
-        folder = f"{final_folder}.{uuid.uuid4().hex[:8]}{_STAGING_SUFFIX}"
-        remove_tree(folder)
-    else:
-        folder, final_folder = final_folder, ""
+    folder = f"{final_folder}.{uuid.uuid4().hex[:8]}{_STAGING_SUFFIX}"
+    remove_tree(folder)
     os.makedirs(folder, exist_ok=True)
     return ResultSetDraft(
         folder=folder, kind=kind, label=label, params=dict(params),
         params_hash=params_hash(params), created_utc=utc_now(),
         compression=compression or None, final_folder=final_folder,
+        replaces=overwrite,
     )
 
 
@@ -80,34 +72,6 @@ def write_draft_manifest(draft: ResultSetDraft, entries: List[Dict[str, Any]],
     """
     return write_set_manifest(draft.folder,
                               build_manifest(draft, entries, status, all_channels))
-
-
-def swap_in_draft(draft: ResultSetDraft) -> None:
-    """
-    Puts a staged overwrite in place of the set it replaces; the replaced set
-    is retired (renamed aside), not deleted, until `finish_swap_in`. Does
-    nothing for a new set, which was written in place.
-    """
-    if draft.final_folder:
-        swap_in_overwrite(draft.final_folder, draft.folder)
-
-
-def undo_swap_in(draft: ResultSetDraft) -> None:
-    """
-    Undoes `swap_in_draft` after the commit that followed it failed: the
-    retired set is renamed back and the draft's data is discarded. Covers a
-    swap that failed partway, and a draft that was never swapped in. Never
-    raises -- it runs while the caller is already handling a failure.
-    """
-    if draft.final_folder:
-        restore_retired(draft.final_folder, draft.folder)
-    remove_tree(draft.folder)
-
-
-def finish_swap_in(draft: ResultSetDraft) -> None:
-    """Removes the set `swap_in_draft` retired, once the commit has succeeded."""
-    if draft.final_folder:
-        discard_retired(draft.final_folder)
 
 
 def discard_draft(draft: ResultSetDraft) -> None:

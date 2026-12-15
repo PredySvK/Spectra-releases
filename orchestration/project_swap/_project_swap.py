@@ -18,7 +18,9 @@ class ProjectSwapSteps(Protocol):
     def report_unreadable(self, project_path: str, error: Exception) -> None:
         """Tells the user the file could not be opened."""
 
-    def cancel_scan(self) -> None: ...
+    def end_project_jobs(self) -> None:
+        """Ends the outgoing project's Job owner: its work stops and nothing of it lands."""
+
     def close_analysis_tabs(self) -> None: ...
     def empty_data_pool(self) -> None: ...
 
@@ -58,7 +60,7 @@ def run_project_swap(steps: ProjectSwapSteps, project_path: Optional[str] = None
             return False
 
     # Discard the outgoing project: the same three steps for New and Open.
-    steps.cancel_scan()
+    steps.end_project_jobs()
     steps.close_analysis_tabs()
     steps.empty_data_pool()
 

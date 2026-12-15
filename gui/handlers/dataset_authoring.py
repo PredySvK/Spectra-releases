@@ -7,13 +7,16 @@ buttons in the Project ribbon tab.
 
 Groups:
 - Generating synthetic signals through SignalGeneratorDialog and exporting
-  them asynchronously via QtJobRunner batch lane.
+  them in the background batch lane.
 - Realizing predefined version-controlled test datasets (signal_library) as
-  measurement .asc files plus their metadata/pairing spreadsheets on disk via
-  QtJobRunner batch lane.
+  measurement .asc files plus their metadata/pairing spreadsheets on disk in
+  the background batch lane.
 
-Both operations produce files on disk via QtJobRunner and are accessed from the
-same Project tab button pair.
+Both write files on disk, which is the application's work: it runs through
+the application's Job owner and finishes across a New or Open. Adding an
+exported file to the Data Pool is the project's it was started under
+(background-work §1.412): after a New or Open the file stays where it was
+written and the log says where (S12-2).
 
 All internal documentation strings and variable labels are standardly written
 in English.
@@ -34,14 +37,14 @@ from io_modules.signal_generation import (
     realize_measurement,
     write_dataset_sheets,
 )
+from orchestration.job_owner import JobOwner, ProjectJobOwner, WorkKind
 
-__all__ = ["DatasetAuthoringHandler", "EXPORT_SLOT_KEY", "SLOT_KEY"]
+__all__ = ["DatasetAuthoringHandler"]
 
-SLOT_KEY = "realize_dataset"
-# One export action backs the Signal Generator export, so a single fixed key
-# is enough -- a second export click before the first finished supersedes it in
-# QtJobRunner, which withholds a cancelled job's on_step/on_error.
-EXPORT_SLOT_KEY = "synthetic_signal_export"
+# Each export and each realize is its own request for its own file or folder:
+# a second one never cancels the first.
+_SIGNAL_EXPORT = WorkKind("synthetic_signal_export", replaces=False)
+_DATASET_REALIZE = WorkKind("realize_dataset", replaces=False)
 
 
 class DatasetAuthoringHandler:
@@ -50,25 +53,26 @@ class DatasetAuthoringHandler:
 
     Explicit dependencies injected via constructor:
     - app_context: application settings, active directory, and logging.
-    - job_runner: background worker runner.
     - parent_widget: parent QWidget for modal dialogs and file dialogs.
     - log_panel and data_pool: refresh the workspace after an export finishes.
+    - project_jobs: the Job owner of the open project and of the application;
+      the file writes run as the application's work.
     """
 
     def __init__(
         self,
         app_context,
-        job_runner,
         parent_widget: Optional[QWidget] = None,
         *,
         log_panel,
         data_pool,
+        project_jobs: ProjectJobOwner,
     ) -> None:
         self.app_context = app_context
-        self.job_runner = job_runner
         self.parent_widget = parent_widget
         self.log_panel = log_panel
         self.data_pool = data_pool
+        self.project_jobs = project_jobs
 
     def on_export_finished(self, ok: bool, message: str, export_path: str) -> None:
         """Log an export result and route a new file through normal pool ingest."""
@@ -84,29 +88,41 @@ class DatasetAuthoringHandler:
             f"SYSTEM: Generating synthetic signal ({len(params['channels'])} channel(s)) "
             f"in the background..."
         )
+        # The file is the application's: it is written across a New or Open.
+        # Adding it to the Data Pool is the project's it was started under.
+        project = self.project_jobs.current
         # Batch lane: a long write the user leaves running, not something they
         # are staring at waiting for like a Compare plot refresh.
-        self.job_runner.submit(
+        self.project_jobs.application.run(
+            _SIGNAL_EXPORT,
             "Synthetic signal export",
-            fn=generate_and_export_synthetic,
-            args=(params, export_path),
+            [job_step("Synthetic signal export", generate_and_export_synthetic,
+                      params, export_path)],
             lane="batch",
-            slot_key=EXPORT_SLOT_KEY,
-            on_step=self._on_export_step,
+            on_step=lambda payload, index: self._on_export_step(payload, index, project),
             on_error=self._on_export_error,
         )
 
-    def _on_export_step(self, payload: dict, _step_index: int) -> None:
+    def _on_export_step(self, payload: dict, _step_index: int, project: JobOwner) -> None:
+        # `project`: the owner of the project the export was started in. The
+        # file is written either way; only that project gets it in its Data
+        # Pool, and after a New or Open the one line says where it lies (S12-2).
+        replaced = project.is_ended
         message = (
             f"SUCCESS: Generated {payload['channels']}-channel ASC "
             f"({payload['samples']} samples/channel, seed={payload['seed']}) "
             f"-> {payload['path']}"
+            + (" -- not added to the Data Pool: the project it was started in was replaced"
+               if replaced else "")
         )
         # Aliasing warnings are advisory -- the file was still written. Surface
         # them so a user who set an order above Nyquist sees why the spectrum
         # folds, instead of only finding it in the plot later.
         for warning in payload.get("nyquist_warnings", []):
             message += f"\nWARNING: {warning}"
+        if replaced:
+            self.log_panel.log_message(message)
+            return
         self.on_export_finished(True, message, payload["path"])
 
     def _on_export_error(self, message: str, _step_index: int) -> None:
@@ -119,7 +135,7 @@ class DatasetAuthoringHandler:
     def generate_signal(self) -> None:
         """
         Open the Signal Generator dialog, collect parameters, prompt for save
-        location, and hand generation + export to QtJobRunner batch lane so the UI
+        location, and hand generation + export to the background batch lane so the UI
         never freezes during large signal synthesis.
         """
         settings = getattr(self.app_context, "settings", None)
@@ -128,10 +144,7 @@ class DatasetAuthoringHandler:
         # through signal.connect(self.method), so an unreferenced handler is
         # garbage-collected the moment this function returns -- taking its live
         # preview QTimer with it, which is why the preview plots stayed blank.
-        dialog._preview_handler = SignalPreviewHandler(
-            dialog,
-            self.job_runner,
-        )
+        dialog._preview_handler = SignalPreviewHandler(dialog, self.project_jobs.application)
 
         try:
             if not dialog.exec():
@@ -141,7 +154,7 @@ class DatasetAuthoringHandler:
             # The dialog is parented to the main window, so nothing else would ever
             # destroy it -- and each one takes its handler and live-preview QTimer
             # down with it for the rest of the session. Read everything first, then let it go.
-            # shutdown() before deleteLater(): cancels the preview job slot so an
+            # shutdown() before deleteLater(): ends the dialog's Job owner so an
             # in-flight worker cannot draw into the freed plot widgets (audit 02, S11/11.1).
             dialog._preview_handler.shutdown()
             dialog.deleteLater()
@@ -157,13 +170,13 @@ class DatasetAuthoringHandler:
             return
 
         # Array generation and np.savetxt run on a background worker via
-        # QtJobRunner batch lane so the UI never freezes during large synthesis.
+        # the batch lane so the UI never freezes during large synthesis.
         self.export_synthetic_signal(params, file_path)
 
     def realize_dataset(self) -> None:
         """
-        Prompt for dataset key and target directory, then submit batch job to
-        QtJobRunner to synthesize and write every measurement file, then
+        Prompt for dataset key and target directory, then run a batch job in the
+        background to synthesize and write every measurement file, then
         metadata.xlsx (and channel_pairing.xlsx where the dataset has pairs).
         """
         keys = list_datasets()
@@ -226,12 +239,6 @@ class DatasetAuthoringHandler:
             # counter, not an aborted run -- the caller sees a full dataset and the
             # missing files surface months later (audit 02, S11/11.4; the sibling
             # paths workflow_run_bridge / data_pool already branch here).
-            if record.state is JobState.SUPERSEDED:
-                app_context.log(
-                    f"SYSTEM: Realize '{key}' superseded by a newer run -- "
-                    f"{state['written']}/{count} file(s) written before it stopped"
-                )
-                return
             if record.state is not JobState.DONE:
                 app_context.log(
                     f"WARNING: Realize '{key}' {record.state.value} after "
@@ -251,11 +258,11 @@ class DatasetAuthoringHandler:
             job_step(measurement.rel_path, realize_measurement, measurement, out_root)
             for measurement in spec.measurements
         ] + [job_step("metadata.xlsx", write_dataset_sheets, spec, out_root)]
-        self.job_runner.submit(
+        self.project_jobs.application.run(
+            _DATASET_REALIZE,
             f"Realize dataset '{key}' - {count} file(s)",
             steps,
             lane="batch",
-            slot_key=SLOT_KEY,
             on_step=on_step,
             on_error=on_error,
             on_done=on_done,

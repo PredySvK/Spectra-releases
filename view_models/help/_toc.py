@@ -11,6 +11,7 @@ def _walk_help_topics(nodes: list):
 
 
 def build_help_topic_ids(root: str | None = None) -> list[str]:
+    """Every topic id of the Help table of contents, in its order."""
     return [node["id"] for node in _walk_help_topics(read_help_toc(root)["topics"])]
 
 

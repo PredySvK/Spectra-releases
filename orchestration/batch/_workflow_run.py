@@ -1,12 +1,13 @@
 """
 The lifecycle half of a batch run: `run_batch` performs a runnable `BatchPlan`
-against a `JobRunner` as one background job (ARCHITECTURE_DECISIONS §1.6, §1.13,
+under a `JobOwner` as one background job (ARCHITECTURE_DECISIONS §1.6, §1.13,
 Epic P phases 5 / 7A / 7B). It supersedes the previous run *before* opening any
 draft, opens one draft per save block, submits a step per measurement, and
 reports the whole run once, through `on_finished`.
 
 The other two thirds of the runner: `_batch_plan` decides what a run would do,
-`_source_chain` is the worker-thread body of one step. This is the only batch
+`_source_chain` is the worker-thread body of one step, handed the disk's
+measurement reader from here (`_measurement_reader`). This is the only batch
 path -- all three ribbon tabs and the Workflow tab's Run button come through
 `plan_batch` + `run_batch`.
 
@@ -27,19 +28,23 @@ from core.jobs import JobRecord, JobState, job_step
 from core.workflow_graph import Workflow
 from io_modules.result_cache import result_params_from_block
 from orchestration.batch._batch_plan import BatchPlan
+from orchestration.batch._measurement_reader import read_measurement_from_disk
 from orchestration.batch._result_set_sink import ResultSetSink
 from orchestration.batch._source_chain import (
-    _BlockSavePlan, _MeasurementOutcome, _required_channel_types, _run_source_chain,
+    _BlockSavePlan, _MeasurementOutcome, _read_channel_types, _run_source_chain,
 )
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner, WorkKind
 from orchestration.tacho_interpolation import build_tacho_interpolation_line
 from selection.tacho import find_tacho_interpolation
 from session.data_pool import run_from_entry
 from signal_processing.workflow import spec_for
 
-#: The job slot a batch holds: a second run supersedes the first rather than
-#: racing it into the same result-set folders.
-BATCH_SLOT_KEY = "workflow_run"
+#: A Batch run: results asked for and not written yet (background-work
+#: §1.412), whose `on_done` lets its drafts go even once its owner ended. It
+#: adds: a second run on the owner supersedes the first through
+#: `stop_running_batch` -- before it opens a draft -- rather than racing it
+#: into the same result-set folders.
+BATCH_RUN = WorkKind("Batch run", replaces=False, requested=True, settles=True)
 
 _log = logging.getLogger(__name__)
 
@@ -58,6 +63,12 @@ class BatchOutcome:
     messages: Tuple[str, ...]
     state: JobState
     written_ids: Tuple[Tuple[str, str], ...] = ()
+    #: Every failure of the run that belongs to one measurement, as
+    #: (Source ID, log line without the run's prefix), in the order it happened:
+    #: what an Agent is told was skipped and why (mcp-tools §1.354 b.5).
+    source_errors: Tuple[Tuple[str, str], ...] = ()
+    #: Why the run computed and was not saved: what `before_commit` answered.
+    refused: str = ""
 
 
 # ---- running ----------------------------------------------------------------
@@ -68,11 +79,14 @@ class _RunState:
     """
     What the job's callbacks share, built whole *before* `submit`: the port
     allows `on_done` to arrive before `submit` returns (§1.70, contract 2).
+    Each save block's account is its sink; `errors` are the failures of whole
+    measurements, which every set of the run shares.
     """
     sinks: Dict[str, ResultSetSink]
     entries: List[Any]
     errors: List[str]
-    block_errors: Dict[str, List[str]] = field(default_factory=dict)
+    source_errors: List[Tuple[str, str]] = field(default_factory=list)
+    before_commit: Optional[Callable[[], str]] = None
     # The session and the project file the drafts were opened under. The
     # session is one object that swaps its project on New / Open / Save As, so
     # by the time `on_done` arrives it may name another project; committing
@@ -115,26 +129,44 @@ def _open_save_plan(plan: BatchPlan, workflow: Workflow, session, *, compression
         )
         save_plan[workflow_block.block_id] = _BlockSavePlan(
             block_id=workflow_block.block_id, draft=draft, save=workflow_block.save,
+            overwrites=workflow_block.overwrite_result_set_id is not None,
         )
     return sinks, save_plan
 
 
-def supersede_running_batch(job_runner: JobRunner) -> None:
-    """
-    Stop whatever batch is running. Called when a new run is submitted, before
-    it opens a draft (§1.71), and when the user answers Interrupt (`BatchRuns`,
-    §1.266) -- never earlier: a run that is refused, or cancelled in one of its
-    questions, leaves the running batch alone (§1.264).
-    """
-    job_runner.cancel_slot(BATCH_SLOT_KEY)
+#: Why a run stopped or never started when a newer one replaced it.
+SUPERSEDED_WHY = "superseded by a newer run"
+#: Why a Batch run stopped or never started when the user answered Interrupt (#968, #1294).
+INTERRUPTED_WHY = "interrupted"
+#: What the log says of a run that a newer one or the user's Interrupt stopped -- one text per end.
+STOPPED_WHY = {JobState.SUPERSEDED: SUPERSEDED_WHY, JobState.INTERRUPTED: INTERRUPTED_WHY}
 
 
-def run_batch(plan: BatchPlan, workflow: Workflow, session, job_runner: JobRunner, *,
+def stop_running_batch(owner: JobOwner, state: JobState = JobState.SUPERSEDED,
+                       kind: WorkKind = BATCH_RUN) -> None:
+    """
+    Stop whatever batch of `kind` `owner` is running; its job ends `state`. Called when a new run
+    is submitted, before it opens a draft (§1.71) -- SUPERSEDED -- and when the
+    user answers Interrupt (`BatchRuns`, §1.266) -- INTERRUPTED -- never
+    earlier: a run that is refused, or cancelled in one of its questions,
+    leaves the running batch alone (§1.264).
+    """
+    owner.cancel(BATCH_RUN, state=state)
+
+
+def run_batch(plan: BatchPlan, workflow: Workflow, session, owner: JobOwner, *,
+              kind: WorkKind = BATCH_RUN,
               compression=None, on_message: Optional[Callable[[str], None]] = None,
-              on_finished: Optional[Callable[[BatchOutcome], None]] = None) -> None:
+              on_finished: Optional[Callable[[BatchOutcome], None]] = None,
+              before_commit: Optional[Callable[[], str]] = None,
+              cache_lookup: bool = False) -> None:
     """
     Perform a runnable `plan`: one job with one step per source file (ADR §1.13,
     §1.6 phases 5 / 7B).
+
+    `cache_lookup`: each step asks the Cache lookup first and copies a hit's
+    curves instead of computing them (results §1.406) -- except for a save
+    block whose set overwrites one, which computes every curve.
 
     `on_message` takes the lines the launch itself produces -- the announcement
     of the submitted job, or the one error that stops it from being submitted at
@@ -143,20 +175,28 @@ def run_batch(plan: BatchPlan, workflow: Workflow, session, job_runner: JobRunne
     finished run above the line announcing it. Everything the run has to say
     afterwards arrives once, through `on_finished`.
 
-    The previous run in this slot is superseded *before* any draft is opened,
-    not when `submit` eventually calls `cancel_slot` itself: otherwise the old
-    job outlives the new `begin_result_set` calls and its `abort()` then deletes
-    the folders the new run is about to write into (audit 02, S1/1.4).
+    The owner's previous run is superseded *before* any draft is opened:
+    otherwise the old job outlives the new `begin_result_set` calls and its
+    `abort()` then deletes the folders the new run is about to write into
+    (audit 02, S1/1.4). An owner that has ended runs nothing: the run ends
+    `CANCELLED`, its drafts thrown away. `kind` is the owner's work the run
+    is -- a `settles` kind, so its drafts are let go even once the owner
+    ended: `BATCH_RUN` in the window, the Agent job's own in its host.
 
     Only a `runnable` plan may be handed here -- a refused one has already said
     why, in its own messages.
+
+    `before_commit` is asked once the run computed, right before its result
+    sets are committed: a reason (non-empty) throws the drafts away and ends
+    the run `FAILED` with `refused` -- the Agent's host asks whether a window
+    took the project meanwhile (mcp-project §1.355 b.5).
 
     Whatever raises on the way to `submit`, or in it, still ends the run once:
     `FAILED`, its drafts thrown away, the error said through `on_message`
     (§1.238, #912). Only an exception from `on_finished` itself reaches the
     caller.
     """
-    supersede_running_batch(job_runner)
+    stop_running_batch(owner, JobState.SUPERSEDED, kind)
     report = _ReportOnce(on_finished)
 
     try:
@@ -167,7 +207,8 @@ def run_batch(plan: BatchPlan, workflow: Workflow, session, job_runner: JobRunne
         return
 
     try:
-        _submit_run(plan, workflow, session, job_runner, sinks, save_plan, on_message, report)
+        _submit_run(plan, workflow, session, owner, kind, sinks, save_plan, on_message, report,
+                    before_commit, session.entry_cache_finder() if cache_lookup else None)
     except Exception as error:
         if report.reported:  # The outcome went out; what raised is its listener.
             raise
@@ -177,15 +218,18 @@ def run_batch(plan: BatchPlan, workflow: Workflow, session, job_runner: JobRunne
         _finish(report, plan, False, [], JobState.FAILED)
 
 
-def _submit_run(plan: BatchPlan, workflow: Workflow, session, job_runner: JobRunner,
+def _submit_run(plan: BatchPlan, workflow: Workflow, session, owner: JobOwner, kind: WorkKind,
                 sinks: Dict[str, ResultSetSink], save_plan: Dict[str, _BlockSavePlan],
-                on_message: Optional[Callable[[str], None]], report: "_ReportOnce") -> None:
+                on_message: Optional[Callable[[str], None]], report: "_ReportOnce",
+                before_commit: Optional[Callable[[], str]] = None,
+                finder: Optional[Callable] = None) -> None:
     state = _RunState(sinks=sinks, entries=[step.entry for step in plan.steps],
-                      errors=list(plan.errors), session=session,
+                      errors=list(plan.errors), source_errors=list(plan.source_errors),
+                      before_commit=before_commit, session=session,
                       project_path=session.path)
     steps = [
         job_step(step.entry.relpath, _run_source_chain, step.entry, step.directory,
-                 list(step.channel_labels), workflow, save_plan)
+                 list(step.channel_labels), workflow, save_plan, read_measurement_from_disk, finder=finder)
         for step in plan.steps
     ]
 
@@ -195,9 +239,9 @@ def _submit_run(plan: BatchPlan, workflow: Workflow, session, job_runner: JobRun
     # Last, and after everything the callbacks read has been built: `on_done`
     # may fire inside this call (§1.70, contract 2).
     _say(on_message, plan.submit_message)
-    job_runner.submit(
-        plan.job_label, steps,
-        lane="batch", slot_key=BATCH_SLOT_KEY, cancel_token_keyword="cancel",
+    job_id = owner.run(
+        kind, plan.job_label, steps,
+        lane="batch", cancel_token_keyword="cancel",
         progress_keyword="progress_fn",
         # One unit per channel, so the job reads 12/30 channels, not 0/1 files.
         step_sizes=[max(1, len(step.channel_labels)) for step in plan.steps],
@@ -205,15 +249,19 @@ def _submit_run(plan: BatchPlan, workflow: Workflow, session, job_runner: JobRun
         on_error=lambda message, index: _on_source_failed(state, message, index),
         on_done=lambda record: _on_run_done(plan, state, record, report),
     )
+    if job_id is None:      # the owner had ended: nothing ran, nothing is kept
+        _discard_uncommitted(sinks.values())
+        _finish(report, plan, False, [], JobState.CANCELLED)
 
 
 def _plan_tacho_interpolation_lines(plan: BatchPlan, workflow: Workflow) -> List[str]:
     """One line per file and target rate the run will carry a tacho onto, said before it starts.
 
-    Rates come from the project's stored channels. A batch has no result-cache
-    skip, so every step computes.
+    Rates come from the project's stored channels. Said before the run starts,
+    so also for a file whose curves a Cache hit then supplies (results §1.406);
+    not at all for a graph that reads no tacho (Free Run, order-tracking §1.245).
     """
-    if CHANNEL_TYPE_TACHO not in _required_channel_types(workflow):
+    if CHANNEL_TYPE_TACHO not in _read_channel_types(workflow):
         return []
     lines: List[str] = []
     for step in plan.steps:
@@ -234,18 +282,23 @@ def _say(on_message: Optional[Callable[[str], None]], message: str) -> None:
 
 
 def _on_source_done(state: _RunState, payload: _MeasurementOutcome, index: int) -> None:
+    source_id = state.entries[index].id
     state.errors.extend(payload.errors)
-    for block_id, messages in payload.block_errors.items():
-        state.block_errors.setdefault(block_id, []).extend(messages)
-    for block_id, entry in payload.manifest_by_block.items():
+    state.source_errors.extend((source_id, message) for message in payload.errors)
+    for block_id, contribution in payload.blocks.items():
+        if contribution.errors:
+            known = set(state.source_errors)
+            state.source_errors.extend((source_id, message) for message in contribution.errors
+                                       if (source_id, message) not in known)
         sink = state.sinks.get(block_id)
         if sink is not None:
-            sink.add(entry, index, f_stop_clipped=block_id in payload.clipped_blocks,
-                     invalid_samples=block_id in payload.invalid_sample_blocks)
+            sink.add(contribution, index)
 
 
 def _on_source_failed(state: _RunState, message: str, index: int) -> None:
-    state.errors.append(f"{state.entries[index].relpath}: {message}")
+    entry = state.entries[index]
+    state.errors.append(f"{entry.relpath}: {message}")
+    state.source_errors.append((entry.id, f"{entry.relpath}: {message}"))
 
 
 def _on_run_done(plan: BatchPlan, state: _RunState, record: JobRecord, report: "_ReportOnce") -> None:
@@ -283,9 +336,8 @@ def _settle_run(plan: BatchPlan, state: _RunState, record: JobRecord,
         # SUPERSEDED is not CANCELLED: a newer run replaced this one, the
         # user never asked for it to stop, and the log must not tell them
         # they cancelled something (audit 02, S3/3.7a, ADR 1.13).
-        if record.state is JobState.SUPERSEDED:
-            messages.append(f"PROJECT: {what} superseded by a newer run -- "
-                            f"nothing was written.")
+        if record.state in STOPPED_WHY:
+            messages.append(f"PROJECT: {what} {STOPPED_WHY[record.state]} -- nothing was written.")
         else:
             messages.append(f"PROJECT: {what} cancelled -- nothing was written.")
         _finish(on_finished, plan, False, messages, record.state)
@@ -304,24 +356,29 @@ def _settle_run(plan: BatchPlan, state: _RunState, record: JobRecord,
         _finish(on_finished, plan, False, messages, record.state)
         return
 
+    refused = state.before_commit() if state.before_commit is not None else ""
+    if refused:
+        # Computed, but whoever started it may no longer write the project.
+        for sink in state.sinks.values():
+            sink.abort()
+        messages.append(f"PROJECT: {what} not saved -- {refused}")
+        _finish(on_finished, plan, False, messages, JobState.FAILED,
+                source_errors=tuple(state.source_errors), refused=refused)
+        return
+
     # dict.fromkeys, not a set: a failure that hit two save blocks is one
-    # event and belongs in the log once, in the order it happened.
-    owned = dict.fromkeys(
-        message for block_messages in state.block_errors.values() for message in block_messages
-    )
+    # event and belongs in the log once.
+    owned = dict.fromkeys(message for sink in state.sinks.values() for message in sink.errors)
     for message in [*state.errors, *owned]:
         messages.append(f"ERROR: {what} -- {message}")
 
     written = False
-    for block_id, sink in state.sinks.items():
-        # Only this block's own failures downgrade its set. Marking every set
-        # "partial" because a sibling block's channel failed made a set that
-        # is in fact complete miss the cache forever (audit 02, finding S1/1.11).
-        failed = bool(state.errors) or bool(state.block_errors.get(block_id))
-        sink_written, sink_messages = sink.finish("partial" if failed else "complete")
+    for sink in state.sinks.values():
+        sink_written, sink_messages = sink.finish(measurement_failed=bool(state.errors))
         messages.extend(sink_messages)
         written = sink_written or written
-    _finish(on_finished, plan, written, messages, record.state, _written_ids(state.sinks))
+    _finish(on_finished, plan, written, messages, record.state, _written_ids(state.sinks),
+            source_errors=tuple(state.source_errors))
 
 
 def _written_ids(sinks: Dict[str, ResultSetSink]) -> Tuple[Tuple[str, str], ...]:
@@ -358,7 +415,9 @@ class _ReportOnce:
 
 
 def _finish(on_finished, plan: BatchPlan, written: bool, messages: List[str],
-            state: JobState, written_ids: Tuple[Tuple[str, str], ...] = ()) -> None:
+            state: JobState, written_ids: Tuple[Tuple[str, str], ...] = (), *,
+            source_errors: Tuple[Tuple[str, str], ...] = (), refused: str = "") -> None:
     if on_finished is not None:
         on_finished(BatchOutcome(label=plan.label, written=written,
-                                 messages=tuple(messages), state=state, written_ids=written_ids))
+                                 messages=tuple(messages), state=state, written_ids=written_ids,
+                                 source_errors=source_errors, refused=refused))

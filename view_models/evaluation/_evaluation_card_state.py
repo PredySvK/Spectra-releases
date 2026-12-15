@@ -8,7 +8,7 @@ run landed or failed -- and answers each with whether the Evaluation must run
 now. It holds the focused dock's EvaluationConfig, whether a hidden card is
 stale, and either the last table or the message shown in its place. The
 widget only draws that and reports the events; reading and writing its
-parameter widgets stays with it (§1.112).
+parameter widgets stays with it (§1.259).
 """
 
 from __future__ import annotations

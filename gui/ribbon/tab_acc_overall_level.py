@@ -7,18 +7,18 @@ Ribbon tab for the live Overall Level dock (band energy against speed or time, A
 Left to right: Refresh, then RibbonGroups -- Spectrum, Tacho Tracking (the
 tab's TrackingSweepFields), View, Band, Options, Batch. View/Amplitude (issue #128) mirrors Order
 Tracking's group: an instant redraw, no recompute.
-Generates an OverallLevelConfig DTO for the DSP backend.
+Bound to the Current DSP parameters (RibbonDspTab), which compose its
+OverallLevelConfig for the DSP backend.
 """
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel
 
-from core.dsp_configs import OverallLevelConfig
 from gui.ribbon.ribbon_dsp_tab import RibbonDspTab
 from gui.ribbon.ribbon_widgets import (
     RibbonGroup, build_tab_layout, make_auto_refresh_check, make_refresh_split_button, stack_buttons, vertical_separator
 )
 from gui.ribbon.save_section import ComputeResultSetButton
-from view_models.analysis_kinds import ANALYSIS_OVERALL_LEVEL
+from view_models.analysis_kinds import ANALYSIS_OVERALL_LEVEL, F_STOP_GAP
 
 _BAND_SPIN_WIDTH = 64  # whole Hz, no arrows: fits "200000" with room
 
@@ -60,7 +60,7 @@ class TabAccOverallLevel(RibbonDspTab):
         layout.addWidget(vertical_separator())
 
         # -- Tacho Tracking --
-        layout.addWidget(self._build_tracking_sweep("oal").group)
+        layout.addWidget(self._build_tracking_sweep().group)
         layout.addWidget(vertical_separator())
 
         # -- View --
@@ -77,14 +77,10 @@ class TabAccOverallLevel(RibbonDspTab):
         # restoring saved settings does not fire a handler against a sibling
         # widget that does not exist yet.
         self.spin_f_min = QDoubleSpinBox()
-        self.spin_f_min.setDecimals(0)
-        self.spin_f_min.setRange(0.0, 100000.0)
         # F min is saved by its handler, after F max's minimum follows it.
         self._bind_field("f_start", self.spin_f_min, save_on_change=False)
 
         self.spin_f_max = QDoubleSpinBox()
-        self.spin_f_max.setDecimals(0)
-        self.spin_f_max.setRange(1.0, 200000.0)
         self._bind_field("f_stop", self.spin_f_max)
 
         self.cb_full_bandwidth = QCheckBox("Full Bandwidth")
@@ -128,29 +124,15 @@ class TabAccOverallLevel(RibbonDspTab):
         self._push_dsp_config()
 
     def _sync_dependent_widgets(self, _checked: bool = False):
-        self.spin_f_max.setMinimum(self.spin_f_min.value() + 1.0)
+        self.spin_f_max.setMinimum(self.spin_f_min.value() + F_STOP_GAP)
         self.spin_f_max.setEnabled(not self.cb_full_bandwidth.isChecked())
 
     def _on_f_min_changed(self, value: float):
-        self.spin_f_max.setMinimum(value + 1.0)
+        self.spin_f_max.setMinimum(value + F_STOP_GAP)
         self._save_field("f_start", value)
 
-    def reset_to_defaults(self) -> None:
+    def show_saved(self, keep_edited: bool = False) -> None:
         # Lowered first: F max's minimum still follows the old F min, and would
-        # clamp the default F max (1000 Hz) when the old F min was above it.
-        self.spin_f_max.setMinimum(1.0)
-        super().reset_to_defaults()
-
-    def get_dsp_config(self) -> OverallLevelConfig:
-        """Translates UI selections into the DTO for the DSP layer."""
-        f_stop = None if self.cb_full_bandwidth.isChecked() else float(self.spin_f_max.value())
-
-        return OverallLevelConfig(
-            f_start=float(self.spin_f_min.value()),
-            f_stop=f_stop,
-            fft_size=self._resolve_choice_value("fft_size", self.combo_fft_size),
-            window_type=self._resolve_choice_value("window_type", self.combo_window_type),
-            amplitude_mode=self._resolve_choice_value("amplitude_mode", self.combo_amplitude_mode),
-            remove_dc=self.cb_remove_dc.isChecked(),
-            **self.tracking_sweep.resolve_config_fields(),
-        )
+        # clamp the saved F max (the default 1000 Hz) when the old F min was above it.
+        self.spin_f_max.setMinimum(self.ribbon_fields["f_stop"].minimum)
+        super().show_saved(keep_edited)

@@ -13,6 +13,7 @@ _LEADING_DECORATION = re.compile(r"^[^\w$]+")
 
 @dataclass(frozen=True)
 class HelpTreeEntry:
+    """One node of the Help topic tree."""
     topic_id: str
     title: str
     children: tuple["HelpTreeEntry", ...] = ()

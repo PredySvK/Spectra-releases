@@ -12,12 +12,14 @@ _IMAGE = re.compile(r"^\s*!\[[^\]]*\]\(([^)\s]+)\)\s*$")
 
 @dataclass(frozen=True)
 class Change:
+    """One bullet of a released version, with the screenshots under it."""
     text: str
     images: tuple[str, ...] = ()  # absolute paths of the screenshots under this bullet
 
 
 @dataclass(frozen=True)
 class ChangelogEntry:
+    """One released version of CHANGELOG.md."""
     version: str
     date: str
     changes: tuple[Change, ...]

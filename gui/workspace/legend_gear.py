@@ -8,7 +8,7 @@ over the legend and a click opens Legend Settings (plot §1.299).
 The gear is a child widget of the graph view, not an item of its scene, so no
 scene export of the plot ever draws it. It is a child of the view itself, not of
 its viewport: a rendering mode switch replaces the viewport and deletes its
-children (plot §1.300). The legend is found through the
+children (plot §1.299). The legend is found through the
 scene's mouse moves, which also run while the legend is dragged, so the gear
 follows a moved legend and a Highlight repaint of its rows changes nothing.
 

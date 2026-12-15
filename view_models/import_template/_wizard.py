@@ -76,11 +76,18 @@ def _guess_layout(heading: tuple) -> str:
     return LAYOUT_SINGLE_CURVE
 
 
-def resolve_library_save_problem(name: str, builtin_names: Optional[Iterable[str]] = None) -> str:
-    """Why a template cannot go into the library under `name`, blank when it can: a built-in's name is refused."""
+def resolve_library_save_problem(name: str, builtin_names: Optional[Iterable[str]] = None, *,
+                                 taken: bool = False) -> str:
+    """
+    Why a template cannot be saved as new under `name`, blank when it can: a
+    blank name, a name `taken` by a template that exists already -- a new one
+    never replaces it -- or a built-in's.
+    """
     name = name.strip()
     if not name:
         return "Give the template a name."
+    if taken:
+        return f"A template '{name}' exists already; save the new one under another name."
     names = builtin_names if builtin_names is not None else (t.name for t in read_builtin_templates())
     if name.lower() in {builtin.lower() for builtin in names}:
         return f"'{name}' is a built-in template; save under another name."
@@ -239,7 +246,7 @@ class TemplateWizard:
         self.original_name = template.name if template is not None else ""
         self.add_samples(reads)
         if template is not None:
-            self._apply_template(template)
+            self.apply_template(template)
 
     # ---- the samples ---------------------------------------------------------------
 
@@ -384,8 +391,12 @@ class TemplateWizard:
                 self.answers = dataclasses.replace(self.answers, source_format=source_format)
             return
 
-    def _apply_template(self, template: ImportTemplate) -> None:
-        """Makes every answer and choice the template's, so every step shows its choices."""
+    def apply_template(self, template: ImportTemplate, *, with_roles: bool = True) -> None:
+        """
+        Makes every answer and choice the template's, so every step shows its
+        choices. Without `with_roles` step 3 keeps no roles or cuts of it: they
+        are guessed from the chips of the next preview, as for new samples.
+        """
         timed = template.data_kind == DATA_KIND_TIME_SIGNAL
         rate_from_text = isinstance(template.sample_rate, ChipRef)
         time_source = (TIME_FROM_COLUMN if template.time_column
@@ -406,14 +417,16 @@ class TemplateWizard:
         self.layout_guess = template.layout
         self._layout_chosen = True
         ordered = template.data_kind == DATA_KIND_ORDER_CUT
+        self.skipped_columns, self.speed_channel = template.skipped_columns, template.speed_channel
+        self._name = (template.name, template.file_pattern)
+        if not with_roles:
+            return
         self.slots.load(SampleRoles(
             name=template.channel_name, axis=template.axis,
             order=template.order if isinstance(template.order, ChipRef) else None,
             fixed_order=float(template.order) if ordered and not isinstance(template.order, ChipRef) else 0.0,
             sample_rate=template.sample_rate if rate_from_text else None, fields=template.metadata_fields),
             tuple((source.key, chip) for source in template.texts for chip in source.cut_chips))
-        self.skipped_columns, self.speed_channel = template.skipped_columns, template.speed_channel
-        self._name = (template.name, template.file_pattern)
 
     # ---- step 1: what it is -----------------------------------------------------------
 
@@ -482,7 +495,7 @@ class TemplateWizard:
         """
         Why the Source format answer may be wrong for these samples, blank when
         no amplitude unit of a heading states another one: the answer wins, as
-        a fixed amplitude does (import-template §1.318). A unit that states no squared
+        a fixed amplitude does (import-template §1.222). A unit that states no squared
         format ("g") says nothing either way.
         """
         if preview is None or QUESTION_SOURCE_FORMAT not in self.resolve_questions():

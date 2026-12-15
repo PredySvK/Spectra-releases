@@ -26,6 +26,10 @@ def write_benchmark_report(benchmark_report: Dict[str, Any], out_dir: str) -> Tu
 
 
 def build_benchmark_markdown(benchmark_report: Dict[str, Any]) -> str:
+    """The Markdown page of a Benchmark report: the machine table, then one section
+    per case with its status, settings and timings (and the delta to the baseline
+    when one was compared).
+    """
     lines = ["# Benchmark report"]
     if benchmark_report.get("baseline"):
         lines += ["", f"Baseline: `{benchmark_report['baseline']}`"]

@@ -51,18 +51,26 @@ class JobRunner(Protocol):
        application does not have.)
     5. A step raising `JobCancelled` counts as cancelled, not as a failure --
        it adds nothing to `record.errors`. Terminal states are `DONE`,
-       `FAILED`, `CANCELLED` and `SUPERSEDED`.
+       `FAILED`, `CANCELLED`, `SUPERSEDED` and `INTERRUPTED`.
     6. Step bodies receive data only (§1.54): no Qt objects, no widgets, no
        AppContext. They may take a `CancelToken` and a `progress_fn` under the
        keyword names given to `submit`.
 
-    `cancel(job_id)` is not here. Orchestration only ever cancels through a
-    slot; a human pressing Cancel does it from gui/, straight on the
-    QtJobRunner, using the id `submit` returned.
+    7. `cancel(job_id)` stops the job `submit` returned that id for: nothing
+       further of it starts, and it ends CANCELLED once no step is in flight.
+       A human pressing Cancel does it from gui/; an Agent's `job cancel`
+       does it from orchestration/ (mcp-server §1.359 b.8). `record(job_id)`
+       is the job's live `JobRecord` -- what its progress reads.
+    8. The runner holds no slots: whether a newer job replaces an older one
+       is its Job owner's to decide (background-work §1.412), which stops the
+       older one through `cancel(job_id, state=SUPERSEDED)`.
+    9. `on_submitted(job_id)` runs once, before any step or `on_done` of the
+       job: whoever submits knows the id before the synchronous runner has
+       run anything, so a step that starts a newer run can stop this one.
     """
 
     def submit(self, label: str, steps: List[tuple], *,
-               lane: str = "batch", slot_key: Optional[str] = None,
+               lane: str = "batch",
                max_parallel: Optional[int] = None, quiet: bool = False,
                cancel_token_keyword: Optional[str] = None,
                progress_keyword: Optional[str] = None,
@@ -70,7 +78,8 @@ class JobRunner(Protocol):
                delay_ms: int = 0,
                on_step: Optional[Callable[[object, int], None]] = None,
                on_error: Optional[Callable[[str, int], None]] = None,
-               on_done: Optional[Callable[[JobRecord], None]] = None) -> int:
+               on_done: Optional[Callable[[JobRecord], None]] = None,
+               on_submitted: Optional[Callable[[int], None]] = None) -> int:
         """
         Queues `steps` -- (step_label, fn, args, kwargs) 4-tuples, built with
         `job_step()` -- under one visible job and returns its id.
@@ -81,9 +90,9 @@ class JobRunner(Protocol):
         ignore all three without changing the result.
 
         `delay_ms` holds the job back that long before its first step starts,
-        so a burst of submissions onto one `slot_key` (a user typing) runs only
-        the last one: a newer job on the slot supersedes the waiting one and
-        the pause starts again. It changes when the result lands, never what
+        so a burst of runs of one replacing kind (a user typing) runs only the
+        last one: its Job owner cancels the waiting one and the pause starts
+        again. It changes when the result lands, never what
         it is, so an implementation without threads may ignore it too.
 
         `step_sizes` makes the job count units instead of steps: step `i` is
@@ -92,8 +101,15 @@ class JobRunner(Protocol):
         """
         ...
 
-    def cancel_slot(self, slot_key: str) -> None:
-        """Stops the live job holding `slot_key`; its state becomes SUPERSEDED."""
+    def cancel(self, job_id: int, state: JobState = JobState.CANCELLED) -> None:
+        """
+        Stops the job `job_id`; it ends `state` (contract 7) -- CANCELLED, or
+        SUPERSEDED / INTERRUPTED when a use case says why it stopped its own.
+        """
+        ...
+
+    def record(self, job_id: int) -> Optional[JobRecord]:
+        """The `JobRecord` of the job `job_id`, live or finished; None for an unknown id."""
         ...
 
 
@@ -106,9 +122,9 @@ class SynchronousJobRunner:
     `started_at` and `finished_at` at None: a test that ran through here would
     otherwise depend on a clock, and nothing it is used for measures duration.
 
-    Beyond the port it offers `cancel(job_id)`, so a test can simulate the user
-    pressing Cancel halfway through a batch by calling it from `on_step`, and
-    `callback_errors`, so it can assert that none of its callbacks blew up --
+    A test can simulate the user pressing Cancel halfway through a batch by
+    calling `cancel(job_id)` from `on_step`. Beyond the port it offers
+    `callback_errors`, so a test can assert that none of its callbacks blew up --
     under the port's contract those are only swallowed into `record.errors`,
     among the failures of the work itself.
     """
@@ -122,25 +138,24 @@ class SynchronousJobRunner:
     # ---- the port -----------------------------------------------------
 
     def submit(self, label: str, steps: List[tuple], *,
-               lane: str = "batch", slot_key: Optional[str] = None,
+               lane: str = "batch",
                max_parallel: Optional[int] = None, quiet: bool = False,
                cancel_token_keyword: Optional[str] = None,
                progress_keyword: Optional[str] = None,
                step_sizes: Optional[List[int]] = None, delay_ms: int = 0,
-               on_step=None, on_error=None, on_done=None) -> int:
+               on_step=None, on_error=None, on_done=None, on_submitted=None) -> int:
         # `delay_ms` is ignored: the job runs now, as if the pause had passed.
-        if slot_key is not None:
-            self.cancel_slot(slot_key)
-
         self._next_id += 1
         job_id = self._next_id
         record = JobRecord(job_id=job_id, label=label, total=len(steps),
-                           lane=lane, slot_key=slot_key, quiet=quiet)
+                           lane=lane, quiet=quiet)
         job = JobLifecycle(record, on_step=on_step, on_error=on_error,
                            on_done=on_done, callback_errors=self.callback_errors,
                            step_sizes=step_sizes)
         self._records[job_id] = record
         self._live[job_id] = job
+        if on_submitted is not None:
+            on_submitted(job_id)
 
         # An empty job is finished the moment it is submitted, like QtJobRunner:
         # "nothing matched the selection" is a real outcome and the caller gets
@@ -161,17 +176,9 @@ class SynchronousJobRunner:
         self._finish(job, state)
         return job_id
 
-    def cancel_slot(self, slot_key: str) -> None:
-        for job_id, job in list(self._live.items()):
-            if job.record.slot_key == slot_key:
-                job.cancel(superseded=True)
-                self.cancel(job_id)
-
-    # ---- beyond the port ----------------------------------------------
-
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: int, state: JobState = JobState.CANCELLED) -> None:
         """
-        Abandons a job: no further step is started. Called re-entrantly from a
+        Abandons a job, ending it `state`: no further step is started. Called re-entrantly from a
         callback -- the only moment a job of this runner is live -- it ends the
         job there and then, exactly as QtJobRunner does when nothing is in
         flight, and `submit` then leaves the loop with nothing left to do.
@@ -179,7 +186,7 @@ class SynchronousJobRunner:
         job = self._live.get(job_id)
         if job is None:
             return
-        job.cancel()
+        job.cancel(stopped_as=state)
         if job.in_flight == 0:
             self._finish(job, job.stopped_state)
 

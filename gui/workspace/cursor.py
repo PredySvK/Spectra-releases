@@ -2,8 +2,9 @@
 # FILE: gui/workspace/cursor.py
 # =====================================================================
 """
-Shared hover gate and Cursor Box for GraphDock and SpectrogramDock
-(CONTEXT.md "Cursor", "Cursor Box", "Highlight").
+The one hover gate and Cursor Box of every graph dock
+(CONTEXT.md "Cursor", "Cursor Box", "Highlight"): the curve under the mouse
+when there is one, else the cell of the Shown spectrogram's image (dock §1.378).
 
 What is picked, whether the box is shown or kept in place, where the
 spectrogram crosshair sits and which curve the Highlight emphasises are decided
@@ -17,7 +18,7 @@ Runs synchronously on the GUI thread: the hit test only touches a pixel-wide
 window of each curve, mouse moves arrive rate-limited (~60 Hz).
 """
 
-from typing import Dict, Iterable, List, Mapping, Optional, Protocol, Tuple
+from typing import Dict, List, Optional, Protocol, Tuple
 
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, Qt
@@ -28,15 +29,13 @@ from core.axis_projections import AxisScreenRule
 from core.cursor_config import CursorConfig
 from gui.workspace.graph_overlay import GraphOverlay
 from gui.workspace.plot_area import GRAPH_TOKENS
-from orchestration.trace_filter import resolve_curve_metadata_sources
 from view_models.cursor import (
     AxisTransform,
+    CursorContext,
     CursorState,
     CursorView,
-    read_curve_metadata,
     resolve_box_position,
 )
-from view_models.plot import Trace
 
 CURSOR_RADIUS_PX = 10
 CURSOR_MOUSE_RATE_HZ = 60
@@ -57,15 +56,18 @@ def _axis_transform(vb: pg.ViewBox, x_rule: AxisScreenRule, y_rule: AxisScreenRu
 
 
 class CursorMixin:
-    """Shared hover gate and Cursor Box, mixed into GraphDock (and via SpectrogramCursorMixin into SpectrogramDock)."""
+    """The hover gate and Cursor Box, mixed into GraphDock.
 
-    # The `C` and `P` shortcuts emit WorkspaceDock.sig_cursor_toggle_requested /
+    The dock provides ``drawn_curves()`` from its actual canvas and the
+    screen rules and ViewBoxes used to map mouse positions."""
+
+    # The `C` and `P` shortcuts emit GraphDock.sig_cursor_toggle_requested /
     # sig_cursor_pin_requested; the Settings store owns the state
-    # (Workspace.toggle_tool_switch, ADR §1.290). `T` likewise emits
+    # (Workspace.toggle_tool_switch, ADR §1.164). `T` likewise emits
     # sig_track_cursor_toggle_requested from every dock, a spectrogram too,
     # though only a curve graph draws the Track cursor.
 
-    def _init_cursor(self, *, with_crosshair: bool = False) -> None:
+    def _init_cursor(self) -> None:
         """Called at the end of init_ui, once plot_widget exists."""
         self._cursor_state = CursorState()
         self._hover_steps: List[HoverStep] = []
@@ -79,26 +81,23 @@ class CursorMixin:
             fill=pg.mkBrush(*GRAPH_TOKENS.cursor_box_fill),
         )
 
-        if with_crosshair:
-            pen = pg.mkPen(color=GRAPH_TOKENS.cursor_box_line, width=1, style=Qt.PenStyle.DashLine)
-            self._crosshair_v = pg.InfiniteLine(angle=90, movable=False, pen=pen)
-            self._crosshair_h = pg.InfiniteLine(angle=0, movable=False, pen=pen)
-            self._crosshair_v.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            self._crosshair_h.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            self._crosshair_v.setZValue(999)
-            self._crosshair_h.setZValue(999)
-            self.plot_widget.addItem(self._crosshair_v)
-            self.plot_widget.addItem(self._crosshair_h)
-            self._crosshair_v.hide()
-            self._crosshair_h.hide()
-        else:
-            self._crosshair_v = None
-            self._crosshair_h = None
+        # The crosshair marks the spectrogram cell the box reads.
+        pen = pg.mkPen(color=GRAPH_TOKENS.cursor_box_line, width=1, style=Qt.PenStyle.DashLine)
+        self._crosshair_v = pg.InfiniteLine(angle=90, movable=False, pen=pen)
+        self._crosshair_h = pg.InfiniteLine(angle=0, movable=False, pen=pen)
+        for line in (self._crosshair_v, self._crosshair_h):
+            line.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            line.setZValue(999)
+            line.hide()
+        self._place_crosshair()
 
+        # A bound method, never a lambda over self: the proxy lives as long as
+        # the dock, and a lambda in its connection keeps the dock alive after
+        # its tab closed, with every block on it (#1241).
         self._cursor_proxy = pg.SignalProxy(
             self.plot_widget.scene().sigMouseMoved,
             rateLimit=CURSOR_MOUSE_RATE_HZ,
-            slot=lambda args: self.update_cursor_at(args[0]),
+            slot=self._update_cursor_at_proxied,
         )
         self._install_hover_viewport_filter()
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -112,6 +111,12 @@ class CursorMixin:
         track_shortcut = QShortcut(QKeySequence("T"), self)
         track_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         track_shortcut.activated.connect(self.sig_track_cursor_toggle_requested)
+
+    def _place_crosshair(self) -> None:
+        """Put the crosshair on the plot: a full draw clears the plot of every item."""
+        for line in (self._crosshair_v, self._crosshair_h):
+            if line.scene() is None:
+                self.plot_widget.addItem(line)
 
     def _add_hover_step(self, step: HoverStep) -> None:
         """Run ``step`` on every mouse move of this gate, after the Cursor's own."""
@@ -138,11 +143,7 @@ class CursorMixin:
         return self._cursor_box.isVisible()
 
     def crosshair_visible(self) -> bool:
-        return (
-            self._crosshair_v is not None
-            and self._crosshair_v.isVisible()
-            and self._crosshair_h.isVisible()
-        )
+        return self._crosshair_v.isVisible() and self._crosshair_h.isVisible()
 
     def hide_cursor_box(self) -> None:
         self._apply_cursor_view(self._cursor_state.hide())
@@ -168,17 +169,9 @@ class CursorMixin:
             transforms["secondary"] = _axis_transform(secondary, x_rule, y_rule)
         return transforms
 
-    def _read_trace_metadata(
-        self, trace: Trace, fields: Iterable[str],
-    ) -> Mapping[str, Tuple[str, str]]:
-        sources = resolve_curve_metadata_sources(
-            getattr(self.app_context, "project_session", None), getattr(self.app_context, "pool", None))
-        if sources is None:
-            return {}
-        schema, identity_context = sources
-        return read_curve_metadata(
-            trace, fields, schema, identity_context.sources_by_path, identity_context.result_set_labels,
-        )
+    def _update_cursor_at_proxied(self, args) -> None:
+        """The rate-limited mouse move: SignalProxy hands the signal's arguments as one tuple."""
+        self.update_cursor_at(args[0])
 
     def update_cursor_at(self, scene_pos: QPointF) -> None:
         """Show, move or hide the Cursor Box (and Highlight / crosshair) for a mouse at ``scene_pos``."""
@@ -208,56 +201,32 @@ class CursorMixin:
         *,
         button_pressed: bool,
     ) -> CursorView:
-        model = self.curves.model
+        context = self._cursor_context()
         cursor_enabled = self._cursor_enabled()
-        pinned = self._cursor_pinned()
         highlight_enabled = self._highlight_enabled()
-        if model is None:
-            return self._cursor_state.hover_graph(
-                (), {}, None,
-                cursor_enabled=cursor_enabled,
-                pinned=pinned,
-                highlight_enabled=highlight_enabled,
-                button_pressed=button_pressed,
-            )
         transforms: Dict[str, AxisTransform] = {}
-        if mouse_px is not None and not button_pressed and (cursor_enabled or highlight_enabled):
-            transforms = self._cursor_transforms()
-        return self._cursor_state.hover_graph(
-            self.shown_traces(),
-            transforms,
-            mouse_px,
-            radius_px=CURSOR_RADIUS_PX,
-            cursor_enabled=cursor_enabled,
-            pinned=pinned,
-            highlight_enabled=highlight_enabled,
-            button_pressed=button_pressed,
-            config=self._cursor_config(),
-            x_unit=self._x_axis.unit,
-            x_quantity=model.x_domain,
-            two_axes=self.secondary_axis.is_active,
-            prefs=self._unit_preferences(),
-            metadata_reader=self._read_trace_metadata,
+        view_pos: Optional[Tuple[float, float]] = None
+        if mouse_px is not None and not button_pressed:
+            if context.traces and (cursor_enabled or highlight_enabled):
+                transforms = self._cursor_transforms()
+            if context.spectrogram is not None:
+                mouse_view = vb.mapSceneToView(scene_pos)
+                view_pos = (float(mouse_view.x()), float(mouse_view.y()))
+        return self._cursor_state.hover(
+            context, transforms, mouse_px, view_pos=view_pos, radius_px=CURSOR_RADIUS_PX,
+            cursor_enabled=cursor_enabled, pinned=self._cursor_pinned(),
+            highlight_enabled=highlight_enabled, button_pressed=button_pressed,
         )
+
+    def _cursor_context(self) -> CursorContext:
+        """Combine the Graph's coherent drawn state with live Cursor Settings."""
+        return CursorContext(self.drawn_curves(), config=self._cursor_config(), prefs=self._unit_preferences())
 
     def refresh_cursor_box(self) -> None:
         self._apply_cursor_view(self._refresh_cursor_state())
 
     def _refresh_cursor_state(self) -> CursorView:
-        model = self.curves.model
-        if model is None:
-            return self._cursor_state.hide()
-        return self._cursor_state.refresh_graph(
-            self.shown_traces(),
-            x_display=self._x_axis.scale,
-            cursor_enabled=self._cursor_enabled(),
-            config=self._cursor_config(),
-            x_unit=self._x_axis.unit,
-            x_quantity=model.x_domain,
-            two_axes=self.secondary_axis.is_active,
-            prefs=self._unit_preferences(),
-            metadata_reader=self._read_trace_metadata,
-        )
+        return self._cursor_state.refresh(self._cursor_context(), cursor_enabled=self._cursor_enabled())
 
     def _apply_cursor_view(
         self,
@@ -265,15 +234,15 @@ class CursorMixin:
         mouse_px: Optional[Tuple[float, float]] = None,
     ) -> None:
         self._cursor_box.set_draggable(self._cursor_pinned())
-        if self._crosshair_v is not None:
-            if view.crosshair is not None:
-                self._crosshair_v.setPos(view.crosshair[0])
-                self._crosshair_h.setPos(view.crosshair[1])
-                self._crosshair_v.show()
-                self._crosshair_h.show()
-            else:
-                self._crosshair_v.hide()
-                self._crosshair_h.hide()
+        if view.crosshair is not None:
+            self._place_crosshair()
+            self._crosshair_v.setPos(view.crosshair[0])
+            self._crosshair_h.setPos(view.crosshair[1])
+            self._crosshair_v.show()
+            self._crosshair_h.show()
+        else:
+            self._crosshair_v.hide()
+            self._crosshair_h.hide()
         if view.box_visible:
             self._cursor_box.setText("\n".join(f"{label}: {text}" for label, text in view.lines))
             if view.move_box and mouse_px is not None:
@@ -289,39 +258,3 @@ class CursorMixin:
         if hasattr(self, "_set_highlighted_trace"):
             self._set_highlighted_trace(view.highlighted_trace)
 
-
-class SpectrogramCursorMixin(CursorMixin):
-    """Hover crosshair and Cursor Box on SpectrogramDock, sharing CursorMixin's hover gate."""
-
-    def _init_cursor(self) -> None:
-        super()._init_cursor(with_crosshair=True)
-
-    def _hover_cursor_state(
-        self,
-        vb: pg.ViewBox,
-        scene_pos: QPointF,
-        mouse_px: Optional[Tuple[float, float]],
-        *,
-        button_pressed: bool,
-    ) -> CursorView:
-        pos: Optional[Tuple[float, float]] = None
-        if mouse_px is not None and not button_pressed:
-            mouse_view = vb.mapSceneToView(scene_pos)
-            pos = (float(mouse_view.x()), float(mouse_view.y()))
-        return self._cursor_state.hover_spectrogram(
-            self.drawn_spectrogram,
-            pos,
-            cursor_enabled=self._cursor_enabled(),
-            pinned=self._cursor_pinned(),
-            button_pressed=button_pressed,
-            config=self._cursor_config(),
-            prefs=self._unit_preferences(),
-        )
-
-    def _refresh_cursor_state(self) -> CursorView:
-        return self._cursor_state.refresh_spectrogram(
-            self.drawn_spectrogram,
-            cursor_enabled=self._cursor_enabled(),
-            config=self._cursor_config(),
-            prefs=self._unit_preferences(),
-        )

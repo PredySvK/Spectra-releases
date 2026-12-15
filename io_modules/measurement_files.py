@@ -68,7 +68,7 @@ class ReaderDescription:
 
 # One entry per reader, in the order SUPPORTED_EXTENSIONS lists them. ANSYS
 # and MASTA export Peak (MASTA's plain "Amplitude" is Peak, beside its "RMS
-# Amplitude" and "Peak-to-Peak Amplitude", §1.220), processed measurements are
+# Amplitude" and "Peak-to-Peak Amplitude", §1.157), processed measurements are
 # RMS; that default is also the answer for a project written before the
 # question existed. `label` is the Pairing tab's word for the reader.
 READER_DESCRIPTIONS: Tuple[ReaderDescription, ...] = (
@@ -298,6 +298,11 @@ def canonical_path(file_path: str) -> str:
     'D:/data\\run.unv' that never matched the 'D:\\data\\...'
     form used to look them up -- every entry missed and the folder was silently
     re-parsed on every open, whatever its stamps said.
+
+    A pure string fold: two paths to one folder (a mapped drive and its UNC
+    path, a symlink) stay two keys. "Add to Data Pool" respells them to the
+    project's spelling before anything is keyed
+    (`io_modules.pool_ingest_plan.FolderSpellings`, #1145).
     """
     return os.path.normcase(os.path.abspath(file_path))
 
@@ -372,6 +377,30 @@ def discover_measurement_files(directory_path: str, templates: Optional[Tuple[An
         discovered_files.extend(glob.glob(os.path.join(escaped_directory, ext)))
         discovered_files.extend(glob.glob(os.path.join(escaped_directory, ext.upper())))
     return sorted(path for path in set(discovered_files) if is_measurement_file(path, templates))
+
+
+FOLDER_METADATA_SHEET_NAME = "Metadata.xlsx"
+
+
+def folder_metadata_sheet(directory: str) -> str:
+    """
+    Path of the folder's Metadata.xlsx, its name matched case-insensitively.
+
+    Windows matches the name in any case by itself; Linux and a case-sensitive
+    share do not, and a dataset whose sheet is called metadata.xlsx lost every
+    metadata column there. The exact name wins; without any such file the
+    exact name's path comes back, so a caller still checks that it exists.
+    """
+    exact = os.path.join(directory, FOLDER_METADATA_SHEET_NAME)
+    if os.path.isfile(exact):
+        return exact
+    wanted = FOLDER_METADATA_SHEET_NAME.lower()
+    try:
+        with os.scandir(directory) as found:
+            names = sorted(entry.name for entry in found if entry.name.lower() == wanted and entry.is_file())
+    except OSError:
+        return exact
+    return os.path.join(directory, names[0]) if names else exact
 
 
 def holds_measurement_suffix(directory: str) -> bool:

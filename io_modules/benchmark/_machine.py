@@ -18,6 +18,9 @@ UNKNOWN = "unknown"
 
 
 def read_machine_info(input_paths: Iterable[str]) -> Dict[str, Any]:
+    """The facts of this machine a Benchmark report carries: OS, CPU, RAM, library
+    versions, FFT workers, and the disk each of `input_paths` lies on.
+    """
     return {
         "hostname": socket.gethostname(),
         "os": platform.platform(),

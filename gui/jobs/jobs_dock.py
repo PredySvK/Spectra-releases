@@ -16,7 +16,7 @@ job, and re-populating a hundred-row table at that rate would spend more time
 drawing the queue than working through it.
 
 A Batch run waiting its turn is not a job yet -- the job runner does not know
-it -- but the user looks for it here (#966, ADR batch §1.267). The window's
+it -- but the user looks for it here (#966, ADR batch §1.266). The window's
 batch-run handle lists the waiting ones; they sit on top, above the jobs,
 newest first like them, so the one to start next sits right above the job
 computing now. "Cancel Selected" drops just that one; "Clear List" leaves
@@ -43,6 +43,7 @@ STATE_TEXT = {
     JobState.FAILED: "Failed",
     JobState.CANCELLED: "Cancelled",
     JobState.SUPERSEDED: "Superseded",
+    JobState.INTERRUPTED: "Interrupted",
 }
 WAITING_TEXT = "Waiting"
 # Where a waiting row keeps the key it is cancelled by; a job row keeps its

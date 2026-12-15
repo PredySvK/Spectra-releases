@@ -10,7 +10,8 @@ holds fewer humps than N.
 A Local maximum is a point that stands clear of its neighbours by a minimum
 distance along the X axis and a minimum prominence in dB; a point at either
 end of the range counts and carries the edge flag on its SingleValue -- the
-range being the curve's finite samples, shared with Max (_edge.py).
+range being the curve's finite samples, shared with Max (_edge.py) -- on an
+order cut only those inside its Resolved range.
 Distance and prominence are computed in amplitude dB (the square root of
 canonical power for spectra, ADR §1.64 point 4) so a channel sensitivity
 change or an RMS<->Peak toggle never changes which maxima are picked --
@@ -31,18 +32,15 @@ from core.data_block import NVHDataBlock
 from core.evaluation import CurveIdentity, SingleValue
 from signal_processing.evaluation._edge import resolve_edge
 from signal_processing.evaluation._ranking_view import resolve_ranking_amplitude
+from signal_processing.evaluation.resolved_range import resolve_evaluated_values
 
 DEFAULT_N = 3
 DEFAULT_MIN_PROMINENCE_DB = 3.0
 DEFAULT_MIN_DISTANCE_FRACTION = 0.05  # of the curve's own X-axis range, used only when min_distance is not given
 
 
-def _amplitude_db(block: NVHDataBlock, amplitude_mode: str) -> np.ndarray:
-    """Amplitude in dB of the `amplitude_mode` view, Linear whenever the
-    block has it: Format never moves a maximum, Amplitude
-    can -- a spectrum's edge bins are not doubled for Peak. An
-    Imported PSD is ranked on its own density."""
-    amplitude = resolve_ranking_amplitude(block, amplitude_mode)
+def _amplitude_db(amplitude: np.ndarray) -> np.ndarray:
+    """`amplitude` in dB, -inf where it has no finite positive value."""
     with np.errstate(divide="ignore", invalid="ignore"):
         db = 20.0 * np.log10(amplitude)
     return np.where(np.isfinite(db), db, -np.inf)
@@ -131,8 +129,14 @@ def extract_topn_maxima(
     """Extraction on one curve. Returns zero to n rows,
     ranked by height, never padded to n and never a dash row -- a curve with
     no qualifying hump simply contributes no rows to the table (unlike Max,
-    which always returns exactly one)."""
-    db = _amplitude_db(block, amplitude_mode)
+    which always returns exactly one).
+
+    Ranked on the `amplitude_mode` view, Linear whenever the block has it:
+    Format never moves a maximum, Amplitude can -- a
+    spectrum's edge bins are not doubled for Peak. An Imported
+    PSD is ranked on its own density."""
+    amplitude = resolve_evaluated_values(block, resolve_ranking_amplitude(block, amplitude_mode))
+    db = _amplitude_db(amplitude)
     x = np.asarray(block.primary_axis.values, dtype=float)
 
     if min_distance is None:
@@ -144,6 +148,6 @@ def extract_topn_maxima(
 
     return tuple(
         SingleValue(identity=identity, block=block, sample_index=idx,
-                    is_edge=resolve_edge(block.values, idx))
+                    is_edge=resolve_edge(amplitude, idx))
         for idx in selected
     )

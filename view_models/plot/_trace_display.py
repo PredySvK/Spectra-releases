@@ -1,11 +1,11 @@
 """
 Trace in display settings -- the one rule that turns a curve's linear values into
-the finished ``Trace`` a graph draws.
+the finished ``Trace`` a graph draws: the steps of the Shown
+values chain (``_shown_values``), with the curve placed on an axis before dB.
 
-The builders of a graph's first curve and of every curve after it, and the in-memory
-rebuilds (units, RMS/Peak, dB), all end in ``build_trace_in_display_settings`` instead of
-each carrying their own copy of global-unit conversion, dB-last and primary/secondary
-axis routing.
+The one curve builder (``build_curve_trace``) and the in-memory rebuilds (units,
+RMS/Peak, dB) both end in ``build_trace_in_display_settings`` instead of each carrying
+their own copy of global-unit conversion, dB-last and primary/secondary axis routing.
 """
 
 from __future__ import annotations
@@ -25,11 +25,10 @@ from core.units import (
     check_units_compatibility,
     convert_numeric_array,
     convert_signal_to_global_unit,
-    resolve_db_reference,
     sanitize_unit_string,
 )
 
-from ._block_values import to_decibels
+from ._shown_values import to_decibels_against_reference
 from ._legend_settings import build_legend_text, format_display_unit
 from ._plot_model import Trace
 
@@ -76,11 +75,6 @@ class PrimaryAxis:
 
     unit: str
     is_db: bool
-
-
-# The primary axis while a graph holds no curve: everything routes to the
-# secondary axis.
-NO_PRIMARY_AXIS = PrimaryAxis("", False)
 
 
 def resolve_primary_axis(first: Trace, prefs: UnitPreferences) -> PrimaryAxis:
@@ -144,9 +138,8 @@ def build_trace_in_display_settings(
         if axis == "primary" and against.unit and check_units_compatibility(against.unit, unit):
             render_y = convert_numeric_array(render_y, from_unit=unit, to_unit=against.unit)
             unit = against.unit
-    if is_db:
-        reference = resolve_db_reference(unit, trace.channel_type, prefs)
-        render_y, unit = to_decibels(render_y, db_squared, reference), "dB"
+    if db_squared is not None:
+        render_y, unit = to_decibels_against_reference(render_y, unit, trace.channel_type, prefs, db_squared), "dB"
 
     label = build_trace_legend(trace, unit, legend_config)
     return replace(

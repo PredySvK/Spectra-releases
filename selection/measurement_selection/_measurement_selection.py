@@ -5,9 +5,8 @@
 Internal implementation of measurement selection, channel selection for runs,
 and save-spec filtering.
 """
-import os
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from core.channel_drop import build_drop_descriptor
 from core.measurement_selection import (
@@ -41,6 +40,26 @@ def _bounds_are_text(bounds: Tuple[Any, Any]) -> bool:
     return all(isinstance(bound, str) for bound in bounds)
 
 
+def _is_known_column(key: str, schema: Mapping[str, Any]) -> bool:
+    return key in POOL_IDENTITY_COLUMNS or isinstance(schema.get(key), dict)
+
+
+def resolve_unknown_columns(selection: MeasurementSelection,
+                            schema: Mapping[str, Any]) -> Tuple[str, ...]:
+    """
+    The column keys `selection` constrains that `schema` does not know, sorted:
+    a run over it would compute over more than the user picked, so it is
+    refused. The one check the app and the agent tools share.
+
+    `is_active` is not consulted (§1.116), Identity columns are always known,
+    and an empty range is no constraint. A kind that no longer fits is not
+    "unknown"; `resolve` names it and runs on.
+    """
+    keys = set(selection.column_values or {})
+    keys.update(key for key, bounds in (selection.ranges or {}).items() if bounds)
+    return tuple(sorted(key for key in keys if not _is_known_column(key, schema)))
+
+
 def _saved_facet_plan(column_values: Mapping[str, Any],
                       ranges: Mapping[str, Tuple[Any, Any]],
                       schema: Mapping[str, Any],
@@ -62,11 +81,10 @@ def _saved_facet_plan(column_values: Mapping[str, Any],
         if key in POOL_IDENTITY_COLUMNS:
             categorical[key] = tuple(values)
             continue
-        config = schema.get(key)
-        if not isinstance(config, dict):
+        if not _is_known_column(key, schema):
             notes.append(_constraint_note(key, "the field is not in the metadata schema"))
             continue
-        kind = field_kind(config)
+        kind = field_kind(schema[key])
         if kind in RANGE_KINDS:
             notes.append(_constraint_note(
                 key, f"the field kind is {kind!r}, not categorical"))
@@ -76,6 +94,7 @@ def _saved_facet_plan(column_values: Mapping[str, Any],
     for key, bounds in (ranges or {}).items():
         if not bounds:
             continue
+        # Not `_is_known_column`: an Identity column is known but never ranged.
         config = schema.get(key)
         if not isinstance(config, dict):
             notes.append(_constraint_note(key, "the field is not in the metadata schema"))
@@ -137,6 +156,14 @@ class SelectionResolution:
     @property
     def channel_count(self) -> int:
         return len(self.channel_identities)
+
+    @property
+    def channel_types(self) -> frozenset:
+        """The stored types of the channels a run fans out over -- what the selection
+        covers, not what its caller narrowed it to."""
+        types = {source.channels[label].get("type") for source in self.sources
+                 for label in self.channels_by_source.get(source.id, ())}
+        return frozenset(types - {None})
 
     @property
     def leaf_count(self) -> int:
@@ -240,7 +267,7 @@ def _channels_for(sources: List[SourceEntry], picked: Mapping[str, Iterable[str]
     # The stored channel snapshot is ChannelMetadata.to_dict(), so the type sits
     # under \"type\" (compare gui/handlers/filter_routing.py, which reads it the
     # same way). With a type constraint, a channel with no stored type is dropped: a type
-    # constraint is a positive assertion, the same rule a range follows (§1.182).
+    # constraint is a positive assertion, the same rule a range follows (§1.106).
     wanted = set(channel_types) if channel_types is not None else None
     by_id = {source.id: source for source in sources}
     narrowed = {}
@@ -263,59 +290,14 @@ def _channels_for(sources: List[SourceEntry], picked: Mapping[str, Iterable[str]
 def resolve_run_channel_type(source: Optional[SourceEntry],
                              channel_meta: ChannelMetadata) -> Optional[str]:
     """
-    The type a batch judges one of a run's channels by -- offering it, planning
-    it and deciding whether a SaveSpec keeps it all ask this, so the three can
-    no longer disagree. It is the Filter panel's rule: the type the
+    The type a batch judges one of a run's channels by -- planning it and
+    deciding whether a SaveSpec keeps it both ask this, so the two can no
+    longer disagree. It is the Filter panel's rule: the type the
     project stores for that channel, the reader's only where the project is
     silent. None is a channel stored with no type, which no type constraint keeps.
     """
     identity = split_channel_base_and_direction(channel_meta.name)
     return resolve_channel_type(source, identity, channel_meta.type, channel_meta.index)
-
-
-def channel_identities_by_type(runs: Iterable[MeasurementRunIndex],
-                               channel_types: Optional[Set[str]],
-                               entries_by_path: Optional[Mapping[str, SourceEntry]] = None,
-                               ) -> Dict[str, List[Optional[str]]]:
-    """
-    Every distinct (base_name, direction) found across `runs`, restricted to
-    the given channel types (None: any type a channel has at all), grouped as
-    base_name -> sorted directions.
-
-    `entries_by_path` is SourceLocation.entries_by_path: a channel is judged
-    by `resolve_run_channel_type`, so what is offered here is what the plan's
-    typed SaveSpec goes on to keep.
-    """
-    entries_by_path = entries_by_path or {}
-    grouped: Dict[str, Set[Optional[str]]] = {}
-    for run in runs:
-        source = entries_by_path.get(os.path.normcase(os.path.abspath(run.file_path)))
-        for channel_meta in run.computable_channels():
-            channel_type = resolve_run_channel_type(source, channel_meta)
-            if channel_type is None or (channel_types is not None
-                                        and channel_type not in channel_types):
-                continue
-            base, direction = split_channel_base_and_direction(channel_meta.name)
-            grouped.setdefault(base, set()).add(direction)
-
-    return {
-        base: sorted(directions, key=lambda d: (d is None, d))
-        for base, directions in grouped.items()
-    }
-
-
-def select_channels_for_run(run: MeasurementRunIndex,
-                            wanted: Set[ChannelIdentity],
-                            channel_types: Set[str]) -> List[ChannelMetadata]:
-    """The channels in one run whose identity was picked and whose type matches."""
-    matches = []
-    for channel_meta in run.computable_channels():
-        if channel_meta.type not in channel_types:
-            continue
-        identity = split_channel_base_and_direction(channel_meta.name)
-        if identity in wanted:
-            matches.append(channel_meta)
-    return matches
 
 
 def build_channel_drop_descriptors(resolution: SelectionResolution,

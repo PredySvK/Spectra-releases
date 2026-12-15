@@ -5,20 +5,31 @@
 Single synchronous path for turning a loaded time-domain block into a spectrum,
 spectrogram, order cut, or Overall Level.
 
-The asynchronous callers (a live view's `run_live_compute`, FileProcessingWorker)
-run these functions on worker threads so the UI does not block; neither they nor
-the batch save controller duplicate the parameter extraction, units, or
-construction logic here.
+The asynchronous callers (a live view's `run_live_compute`, the workflow and
+benchmark runs) run these functions on worker threads so the UI does not block;
+none of them duplicates the parameter extraction, units, or block construction
+done here -- the DSP itself (`signal_processing.dsp`) only ever sees arrays.
 
 Every function here accepts NVHDataBlock and returns NVHDataBlock (or a list of
 them). None of them knows about UI state, QWidget, or the project session.
 
-History: before this file existed, compute_spectrogram,
-compute_single_sided_spectrum and compute_order_cuts_from_raw were always
-called with loose numpy arrays. Three separate places each extracted the arrays
-from the block, converted the tacho, looked up fs, and reassembled the result
-block with handwritten metadata; every new kind of processing had to be taught
-to all three.
+Where things are, in file order:
+
+- Sampling and tacho -- `resolve_sampling_frequency`,
+  `require_matching_sample_grid`, `resolve_and_convert_tacho` (tacho
+  interpolation and Tacho cleaning), `with_dc_removed`.
+- Block builders (DSP output -> NVHDataBlock with provenance and recipe) --
+  `build_spectrum_block`, `build_spectrogram_block` (+ `UnevenRpmAxisError`,
+  `require_uniform_rpm_axis`), `build_order_cut_block`, `build_order_cut_blocks`,
+  `build_order_tracking_curve_recipe`, `build_overall_level_block`,
+  `build_order_residual_block`.
+- `compute_spectrum` -- time block in, spectrum block out.
+- Tracking plumbing -- invalid (NaN) sample accounting, `_tracking_plan_for`,
+  `TrackingScratch` (the TrackingPlan reused across clicks on one file).
+- `compute_order_cuts` -- order cuts (and the Overall Level / Residual curves
+  of an order tracking run); its log lines `build_overall_level_missing_line`,
+  `build_invalid_samples_line`.
+- `compute_spectrogram`, `compute_overall_level`.
 """
 
 import threading
@@ -597,6 +608,52 @@ def _tracking_plan_for(scratch: Optional[MutableMapping[Any, Any]],
     return plan
 
 
+def _resolve_tracked_rate(vib_block: NVHDataBlock, tacho_block: Optional[NVHDataBlock],
+                          config: Union[SpectrogramConfig, OverallLevelConfig],
+                          scratch: Optional[MutableMapping[Any, Any]],
+                          analysis: str) -> Tuple[bool, float, Optional[np.ndarray]]:
+    """
+    Whether a spectrogram or Overall Level `config` tracks against time, the
+    channel's rate and, tracked against rpm, the tacho converted to rpm.
+
+    An rpm-tracked `analysis` without a tacho raises rather than quietly
+    falling back to time slices: in a batch that fallback would write a result
+    set whose params say "rpm, step 50" over a file that has no speed signal at
+    all, and nothing downstream could tell it from a real one; a raised error
+    becomes a per-file message and a "partial" set instead.
+    """
+    tracking_mode = resolve_dsp_choice(
+        config.tracking_mode, VALID_TRACKING_MODES, "tracking_mode")
+    against_time = tracking_mode == "time"
+    if against_time:
+        return True, resolve_sampling_frequency(vib_block), None
+    if tacho_block is None:
+        raise ValueError(
+            f"An rpm-tracked {analysis} needs a tacho channel; this measurement "
+            "has none. Use the 'Free Run (Time)' tracking mode for files without one."
+        )
+    fs, tacho_rpm = _timed("tacho_to_rpm", resolve_and_convert_tacho, vib_block, tacho_block, scratch,
+                           tacho_cleaning=resolve_tracking_sweep(config).tacho_cleaning)
+    return False, fs, tacho_rpm
+
+
+def _prepare_tracked_values(vib_block: NVHDataBlock,
+                            config: Union[OrderTrackingConfig, SpectrogramConfig, OverallLevelConfig],
+                            scratch: Optional[MutableMapping[Any, Any]],
+                            fs: float, tacho_rpm: Optional[np.ndarray],
+                            ) -> Tuple[np.ndarray, TrackingPlan, Dict[str, int]]:
+    """
+    The samples a tracked computation reads (Remove DC applied when asked),
+    its `TrackingPlan` (`_tracking_plan_for`) and what invalid samples cost it
+    (`_resolve_tracked_loss`): the one preparation every tracked result shares.
+    """
+    values = vib_block.values
+    if config.remove_dc:
+        values = _timed("remove_dc", remove_dc_offset, values, vib_block.channel_type)
+    plan = _tracking_plan_for(scratch, config, tacho_rpm, len(values), fs, vib_block)
+    return values, plan, _resolve_tracked_loss(values, plan, config.fft_size)
+
+
 def _same_samples(a: Optional[np.ndarray], b: Optional[np.ndarray]) -> bool:
     return a is b or (a is not None and b is not None and np.array_equal(a, b))
 
@@ -612,7 +669,7 @@ class TrackingScratch:
     gets a new bag and a fresh read of the same tacho keeps the old one -- at
     the price of one array comparison (~1-2 ms on a 75 s run-up). The sweep is
     part of it so the bag holds one plan per tracking mode and channel grid, not
-    one per step ever tried (each plan is ~15 MB, ADR §1.117). Thread-safe: a job
+    one per step ever tried (each plan is ~15 MB, ADR §1.133). Thread-safe: a job
     keeps the bag it was handed even after a newer call replaces it, and calls that
     meet a grid new to the bag at the same time build its plan once between them (#99).
     """
@@ -628,6 +685,7 @@ class TrackingScratch:
     def resolve_scratch(self, tacho_block: Optional[NVHDataBlock],
                     config: Union[OrderTrackingConfig, SpectrogramConfig, OverallLevelConfig]
                     ) -> MutableMapping[Any, Any]:
+        """The bag for this tacho and sweep, a fresh one when either differs from the last call's."""
         return self._resolve(tacho_block, config)[0]
 
     def _resolve(self, tacho_block, config):
@@ -701,13 +759,7 @@ def compute_order_cuts(vib_block: NVHDataBlock, tacho_block: NVHDataBlock,
     """
     fs, tacho_rpm = _timed("tacho_to_rpm", resolve_and_convert_tacho, vib_block, tacho_block, scratch,
                                tacho_cleaning=resolve_tracking_sweep(config).tacho_cleaning)
-
-    values = vib_block.values
-    if config.remove_dc:
-        values = _timed("remove_dc", remove_dc_offset, values, vib_block.channel_type)
-
-    plan = _tracking_plan_for(scratch, config, tacho_rpm, len(values), fs, vib_block)
-    loss = _resolve_tracked_loss(values, plan, config.fft_size)
+    values, plan, loss = _prepare_tracked_values(vib_block, config, scratch, fs, tacho_rpm)
     overall_level_config = _order_tracking_overall_level_config(config)
     band = None
     if with_overall_level:
@@ -809,11 +861,10 @@ def compute_spectrogram(vib_block: NVHDataBlock, tacho_block: Optional[NVHDataBl
     one place a raw waterfall becomes a block -- not a fourth hand-assembled
     copy of it (§1.12).
 
-    An rpm-tracked waterfall without a tacho raises rather than quietly falling
-    back to time slices. In a batch that fallback would write a result set whose
-    params say "rpm, step 50" over a file that has no speed signal at all, and
-    nothing downstream could tell it from a real one; a raised error becomes a
-    per-file message and a "partial" set instead.
+    An rpm-tracked waterfall without a tacho raises (`_resolve_tracked_rate`),
+    and so does one whose rpm axis the image cannot draw truthfully
+    (`require_uniform_rpm_axis`, #434) -- the one check an Overall Level curve
+    does not need.
 
     `scratch` is the same per-measurement bag `compute_order_cuts` takes. A
     spectrogram and an order cut with the same tracking mode, step and direction
@@ -821,29 +872,9 @@ def compute_spectrogram(vib_block: NVHDataBlock, tacho_block: Optional[NVHDataBl
    , and a multi-channel spectrogram batch builds its plan
     once per file instead of once per channel.
     """
-    tracking_mode = resolve_dsp_choice(
-        config.tracking_mode, VALID_TRACKING_MODES, "tracking_mode")
-    against_time = tracking_mode == "time"
-
-    if not against_time and tacho_block is None:
-        raise ValueError(
-            "An rpm-tracked spectrogram needs a tacho channel; this measurement "
-            "has none. Use the 'Free Run (Time)' tracking mode for files without one."
-        )
-
-    values = vib_block.values
-    if config.remove_dc:
-        values = _timed("remove_dc", remove_dc_offset, values, vib_block.channel_type)
-
-    if against_time:
-        fs = resolve_sampling_frequency(vib_block)
-        tacho_rpm = None
-    else:
-        fs, tacho_rpm = _timed("tacho_to_rpm", resolve_and_convert_tacho, vib_block, tacho_block, scratch,
-                               tacho_cleaning=resolve_tracking_sweep(config).tacho_cleaning)
-
-    plan = _tracking_plan_for(scratch, config, tacho_rpm, len(values), fs, vib_block)
-    loss = _resolve_tracked_loss(values, plan, config.fft_size)
+    against_time, fs, tacho_rpm = _resolve_tracked_rate(
+        vib_block, tacho_block, config, scratch, "spectrogram")
+    values, plan, loss = _prepare_tracked_values(vib_block, config, scratch, fs, tacho_rpm)
 
     frequencies, tracking_values, magnitude_matrix, window = compute_tracked_spectrogram_with_window(
         vib_data=values, fs=fs, fft_size=config.fft_size,
@@ -894,38 +925,18 @@ def compute_overall_level(vib_block: NVHDataBlock, tacho_block: Optional[NVHData
     Vibration block (and tacho, unless tracking against time) in, one Overall
     Level curve out: the energy of one fixed band per tracking step.
 
-    Refuses rpm tracking without a tacho for the reason compute_spectrogram
-    does.
+    Refuses rpm tracking without a tacho as compute_spectrogram does
+    (`_resolve_tracked_rate`), and a band empty for this file before any
+    tracking plan is built (`_effective_overall_level_band`).
 
     `scratch` is the same per-measurement bag, under the same plan key: an
     order cut and an Overall Level with equal sweep settings over one file place
     their triggers once.
     """
-    tracking_mode = resolve_dsp_choice(
-        config.tracking_mode, VALID_TRACKING_MODES, "tracking_mode")
-    against_time = tracking_mode == "time"
-
-    if not against_time and tacho_block is None:
-        raise ValueError(
-            "An rpm-tracked Overall Level needs a tacho channel; this measurement "
-            "has none. Use the 'Free Run (Time)' tracking mode for files without one."
-        )
-
-    if against_time:
-        fs = resolve_sampling_frequency(vib_block)
-        tacho_rpm = None
-    else:
-        fs, tacho_rpm = _timed("tacho_to_rpm", resolve_and_convert_tacho, vib_block, tacho_block, scratch,
-                               tacho_cleaning=resolve_tracking_sweep(config).tacho_cleaning)
-
+    against_time, fs, tacho_rpm = _resolve_tracked_rate(
+        vib_block, tacho_block, config, scratch, "Overall Level")
     band = _effective_overall_level_band(config, fs)
-
-    values = vib_block.values
-    if config.remove_dc:
-        values = _timed("remove_dc", remove_dc_offset, values, vib_block.channel_type)
-
-    plan = _tracking_plan_for(scratch, config, tacho_rpm, len(values), fs, vib_block)
-    loss = _resolve_tracked_loss(values, plan, config.fft_size)
+    values, plan, loss = _prepare_tracked_values(vib_block, config, scratch, fs, tacho_rpm)
 
     axis_values, levels = compute_tracked_overall_level(
         values, fs, config.fft_size, config.window_type,

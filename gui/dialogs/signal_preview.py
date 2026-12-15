@@ -12,8 +12,9 @@ as a quiet background job over the JobRunner port (see
 io_modules.signal_generation.compute_preview_arrays) rather than on the GUI
 thread -- otherwise every parameter edit at a high sampling rate would freeze the
 dialog while tens of millions of samples are regenerated.
-Submitting onto slot 'signal_generator_preview' supersedes any in-flight preview
-automatically.
+The handler is the dialog's Job owner (background-work §1.412), opened below the
+one it is handed: a newer preview replaces the in-flight one, and `shutdown()`
+ends the owner, so nothing of a preview lands once the dialog is closed.
 All internal documentation strings and variable labels are standardly written in English.
 """
 
@@ -22,19 +23,24 @@ import pyqtgraph as pg
 
 from gui.appearance import GRAPH_TOKENS
 from core.jobs import job_step
-from orchestration.jobs import JobRunner
+from gui.job_owner import end_when_destroyed
+from orchestration.job_owner import DIALOG_CLOSED, JobOwner, JobOwnerLevel, WorkKind
 from io_modules.signal_generation import compute_preview_arrays, compute_preview_start_rpm
 
-PREVIEW_SLOT_KEY = "signal_generator_preview"
+# The live preview: only the preview of the parameters shown now is wanted.
+SIGNAL_PREVIEW = WorkKind("signal_preview", replaces=True)
 # Curve palette indices of the red and the amber hue, readable on either Graph theme.
 _RPM_PALETTE_INDEX = 0
 _VIBRATION_PALETTE_INDEX = 10
 
 
 class SignalPreviewHandler:
-    def __init__(self, view, job_runner: JobRunner):
+    """`owner`: the Job owner the dialog's own lives below (the application's)."""
+
+    def __init__(self, view, owner: JobOwner):
         self.view = view
-        self.job_runner = job_runner
+        self._jobs = jobs = owner.open(JobOwnerLevel.TAB, "Signal Generator")
+        end_when_destroyed(view, lambda: jobs.end(DIALOG_CLOSED))
         self.preview_timer = QTimer()
         self.preview_timer.setSingleShot(True)
         self.preview_timer.timeout.connect(self.update_live_preview)
@@ -114,11 +120,10 @@ class SignalPreviewHandler:
         # Read from the widgets here, on the GUI thread; hand plain data to the worker.
         active_components = self.view.get_active_channel_components()
 
-        self.job_runner.submit(
-            "Signal generator preview",
-            steps=[job_step("Compute preview", compute_preview_arrays, params, active_components)],
+        self._jobs.run(
+            SIGNAL_PREVIEW, "Signal generator preview",
+            [job_step("Compute preview", compute_preview_arrays, params, active_components)],
             lane="interactive",
-            slot_key=PREVIEW_SLOT_KEY,
             quiet=True,
             on_step=lambda payload, _idx: self._on_preview_ready(payload),
             on_error=lambda message, _idx: self._on_preview_error(message),
@@ -127,14 +132,14 @@ class SignalPreviewHandler:
     def shutdown(self):
         """Stop accepting preview results before the dialog is destroyed.
 
-        An in-flight preview job calls back later; without cancelling the slot,
-        its on_step/on_error would draw into plot widgets whose C++ objects
-        the dialog's deleteLater() already freed -> RuntimeError in a Qt slot
-        -> crash popup (audit 02, S11/11.1). Cancelling the slot marks any
-        running job superseded/cancelled so its callbacks are suppressed.
+        An in-flight preview job calls back later; left alone, its
+        on_step/on_error would draw into plot widgets whose C++ objects the
+        dialog's deleteLater() already freed -> RuntimeError in a Qt slot ->
+        crash popup (audit 02, S11/11.1). Ending the dialog's Job owner stops
+        the job and drops every callback of it.
         """
         self.preview_timer.stop()
-        self.job_runner.cancel_slot(PREVIEW_SLOT_KEY)
+        self._jobs.end(DIALOG_CLOSED)
 
     def _on_preview_ready(self, data: dict):
         self.view.rpm_plot.clear()

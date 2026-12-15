@@ -18,7 +18,7 @@ from core.channel_types import (
     CHANNEL_TYPE_GENERAL_DYNAMIC, CHANNEL_TYPE_MICROPHONE, CHANNEL_TYPE_TACHO, CHANNEL_TYPE_VOLTAGE,
 )
 from core.models import READING_IMPORTED_RESULT, READING_UNREADABLE, resolve_channel_reading
-from core.units import strip_channel_name_prefix
+from selection.channel_identity import format_channel_name
 from io_modules.measurement_files import canonical_path
 
 from ._group_by_setup import UNASSIGNED_SETUP, group_by_setup
@@ -231,11 +231,13 @@ def _channel_node(run, path, unique_label, channel) -> PoolTreeNode:
     else:
         marker, tooltip = MARKER_NONE, ""
 
+    # The row names the channel by its Channel name; the tooltip keeps the name the
+    # file wrote, sign included (metadata §1.392).
     return PoolTreeNode(
         kind=NODE_CHANNEL,
-        text=f"{icon} {strip_channel_name_prefix(channel.name)} [{unit}]",
+        text=f"{icon} {format_channel_name(channel.name)} [{unit}]",
         key=(NODE_CHANNEL, path, unique_label),
-        tooltip=tooltip,
+        tooltip=f"{channel.name}\n\n{tooltip}" if tooltip else channel.name,
         marker=marker,
         run=run,
         channel=channel,

@@ -20,6 +20,10 @@ Každý řádek sady uvádí její název, číslo **Parameter Set** a počet zd
 
 Odškrtnutím sady nebo jejího nadpisu Result Kind odstraníte křivky dané sady z aktivního grafu. Změní se pouze obsah grafu: uložená sada se nesmaže z projektu ani se neodstraní její soubory mezipaměti. Křivky, které k odškrtnuté sadě nepatří, zůstanou v grafu. Živá křivka připojená k této sadě se odstraní spolu s ní. Uložená sada zůstane v Result Poolu a její soubory mezipaměti se nezmění.
 
+## Smazání sady výsledků
+
+Pravé tlačítko na sadě › **Delete…**. Po potvrzení se její soubory smažou ze složky mezipaměti projektu, projekt se uloží a její křivky zmizí ze všech otevřených grafů. Ostatní křivky zůstanou.
+
 ## Chybějící soubory výsledků
 
 Pokud projekt sadu stále eviduje, ale její soubor mezipaměti chybí, řádek se zobrazí šedě s varovnou ikonou a nelze jej zaškrtnout. Nápověda po najetí myší vysvětluje, že soubor chybí. Křivky znovu zpřístupníte novým výpočtem a uložením sady.

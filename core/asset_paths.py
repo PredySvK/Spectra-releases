@@ -36,7 +36,7 @@ def resource_path(*parts: str) -> str:
 def perf_report_dir() -> str:
     """Default folder of the Benchmark reports: ``docs/perf`` in a checkout, a
     per-user folder in a frozen build (the install folder is read-only)."""
-    if getattr(sys, "frozen", False):
+    if is_frozen_build():
         return str(user_data_dir() / "perf")
     return str(_bundle_root() / "docs" / "perf")
 
@@ -53,3 +53,23 @@ def user_data_dir() -> Path:
     else:
         base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
     return Path(base) / APP_DIRNAME
+
+
+SERVER_EXECUTABLE = "spectra-mcp.exe"
+"""The MCP server's executable, beside Spectra.exe in an installed Spectra (mcp-gui-host §1.361)."""
+
+
+def is_frozen_build() -> bool:
+    """True in the packaged Spectra (PyInstaller), False from the sources."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def build_installed_path(name: str, executable: str) -> str:
+    """
+    Where the installed executable `name` (``Spectra.exe``, ``spectra-mcp.exe``)
+    lies: beside `executable`, both in one folder of the packaged Spectra;
+    without ``.exe`` where `executable` has none (off Windows).
+    """
+    if not executable.lower().endswith(".exe"):
+        name = Path(name).stem
+    return str(Path(executable).parent / name)

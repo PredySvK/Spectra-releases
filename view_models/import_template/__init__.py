@@ -32,6 +32,12 @@ view_models.import_template -- the import wizard's state and preview, without Qt
   (`RolesView`), `resolve_sheet_texts` and `resolve_text` (`TextView`); the field
   and cut dialogs get `FieldAsk` (`FieldOffer`, `build_metadata_field`) and
   `CutAsk` (`CutOffer`). Its listener is told ROLES_*.
+- build_filled_template (#1178): an Import template from a draft dict and
+  samples without the window, through TemplateWizard -- the left-out fields
+  filled by the wizard's guesses and said (`FilledTemplate.filled`), step 4's
+  Channel preview and every problem; the samples are read with
+  `build_draft_text_format`. resolve_listed_sheets: the sheets a "listed"
+  rule starts with (the ones the preview reads), for step 2 and the draft.
 - ChannelPreview: the table of steps 3 and 4, one row per channel with what the
   template makes of it (`RolesView.channel_preview`, `build_read_channel_preview`
   for step 4: what the reader read, with the skipped sheets and misfit files).
@@ -64,6 +70,12 @@ from view_models.import_template._ending import (
 )
 from view_models.import_template._channel_preview import ChannelPreview, build_read_channel_preview
 from view_models.import_template._chip_cuts import CutOffer
+from view_models.import_template._filled_template import (
+    FilledField,
+    FilledTemplate,
+    build_filled_template,
+    build_draft_text_format,
+)
 from view_models.import_template._role_slots import (
     CHIP_ONE_VALUE,
     ROLES_CHANGED,
@@ -97,6 +109,7 @@ from view_models.import_template._sample_preview import (
     SampleUnits,
     SkippedSampleSheet,
     build_sample_preview,
+    resolve_listed_sheets,
     resolve_sample_label,
 )
 from view_models.import_template._wizard import (
@@ -194,4 +207,9 @@ __all__ = [
     "resolve_library_save_problem",
     "resolve_name_suggestion",
     "resolve_sample_label",
+    "resolve_listed_sheets",
+    "FilledField",
+    "FilledTemplate",
+    "build_filled_template",
+    "build_draft_text_format",
 ]

@@ -70,7 +70,9 @@ from orchestration.batch import (
     resolve_data_pool_scope,
     resolve_selection_scope,
 )
-from orchestration.data_pool import REGISTRATION_SLOT_KEY, run_pool_registration
+from orchestration.data_pool import POOL_REGISTRATION, run_pool_registration
+from orchestration.job_owner import JobOwner
+from view_models.analysis_kinds import ANALYSIS_ORDERS
 from view_models.batch import DATA_POOL_TYPE_OPTIONS
 
 WHAT = CALCULATE_AND_SAVE_WHAT
@@ -163,28 +165,35 @@ def _ask_wait(parent, choices: str, interrupt_text: str) -> QMessageBox.Standard
     return box.exec()
 
 
-def confirm_leaving_batch_runs(batch_runs, parent, action_label: str, retry: Callable[[], None]) -> bool:
+def _go_on() -> None:
+    """What leaving costs while no Batch run computes or waits: nothing."""
+
+
+def ask_leaving_batch_runs(batch_runs, parent, action_label: str, retry: Callable[[], None],
+                           owner: JobOwner) -> Optional[Callable[[], None]]:
     """
     The Wait / Interrupt / Cancel question New, Open, Save As and closing the
     window ask before their own questions, only while a Batch run computes or
     waits (#968). Work the user did not start (scans, caches, quiet jobs) is
     never asked about.
 
-    True: go on now (nothing computes, or Interrupt stopped it all). False:
-    stop here -- Cancel, or Wait, which calls `retry` once the line has
-    finished. `retry` runs from a fresh event-loop turn, not from inside the
-    last run's finish.
+    Returns what the action does about the Batch runs once its last question
+    is answered, right before it acts: nothing, or Interrupt -- so Cancel on
+    a later question leaves them running (background-work §1.412 b.9, NEW-5).
+    None: stop here -- Cancel, or Wait, which runs `retry` once the line has
+    finished and no modal dialog is open, while `owner` (the project as
+    opened) lives; never inside another dialog's loop (NEW-2).
     """
     if batch_runs is None or not batch_runs.busy:
-        return True
+        return _go_on
     answer = ask_wait_or_interrupt_before(parent, action_label)
     if answer == QMessageBox.StandardButton.Yes:
-        batch_runs.run_when_idle(action_label, lambda: QTimer.singleShot(0, retry))
-        return False
+        # From a fresh event-loop turn, not from inside the last run's finish.
+        batch_runs.run_when_idle(action_label, lambda: QTimer.singleShot(0, lambda: owner.when_no_dialog(retry)))
+        return None
     if answer == QMessageBox.StandardButton.No:
-        batch_runs.interrupt()
-        return True
-    return False
+        return batch_runs.interrupt
+    return None
 
 
 class BatchRunHandler:
@@ -194,13 +203,15 @@ class BatchRunHandler:
     """
 
     def __init__(self, app_context, ribbon, workflow_run_bridge, workflow_view,
-                 parent_widget, *, job_runner):
+                 parent_widget, *, project_jobs):
         self.app_context = app_context
         self.ribbon = ribbon
         self.workflow_run_bridge = workflow_run_bridge
         self.workflow_view = workflow_view
         self.parent_widget = parent_widget
-        self.job_runner = job_runner
+        # The Job owner of the project as opened: the folder registration
+        # before a run is its work (background-work §1.412 b.3).
+        self.project_jobs = project_jobs
 
     # ---- the four ribbon entry points ---------------------------------
 
@@ -382,7 +393,7 @@ class BatchRunHandler:
         session = context.project_session
         loaded_runs = list(context.pool.loaded_runs)
         # In-memory counts over the pool index, no file read: synchronous on
-        # purpose (§1.218, §1.219).
+        # purpose (§1.218).
         entries = session.source_location.entries_by_path
         schema = context.pool.schema().master
         data_pool_scopes = {
@@ -398,6 +409,7 @@ class BatchRunHandler:
             settings_prefix=section._settings_prefix, settings=getattr(context, "settings", None),
             data_pool_scopes=data_pool_scopes, selection_scopes=selection_scopes,
             extra_orders=extra_orders, folder_count=len(loaded_runs),
+            ribbon_orders=context.dsp_parameters.value(ANALYSIS_ORDERS, "orders_to_extract"),
             parent=self.parent_widget,
         )
         if not dialog.exec():
@@ -444,14 +456,17 @@ class BatchRunHandler:
         session = context.project_session
         from gui.handlers.project_document import ensure_project_saved
 
-        self.job_runner.cancel_slot(REGISTRATION_SLOT_KEY)
+        owner = self.project_jobs.current
+        owner.cancel(POOL_REGISTRATION)
         if not ensure_project_saved(context, self.parent_widget):
             context.log(f"SYSTEM: {what} cancelled -- a result set needs a saved project to live in.")
             return
 
+        # `on_ready` asks (skipped chains, overwrite), and a job's callback
+        # never opens a dialog itself (background-work §1.412 b.9).
         run_pool_registration(
-            session, self.job_runner, tuple(context.pool.pool_directories),
-            on_ready=on_ready, log=context.log)
+            session, owner, tuple(context.pool.pool_directories),
+            on_ready=lambda sources: owner.when_no_dialog(lambda: on_ready(sources)), log=context.log)
 
     # ---- the Workflow tab's Run button ---------------------------------
 

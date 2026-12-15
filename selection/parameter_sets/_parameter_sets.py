@@ -1,8 +1,7 @@
-from __future__ import annotations
-
 """
 Implementation of Parameter Set grouping, shape signatures, and order comparison.
 """
+from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -101,6 +100,7 @@ def result_set_signature(result_set: ResultSetRef) -> Signature:
 
 @dataclass
 class ParameterSet:
+    """Result sets of one kind computed with the same settings (one shape signature)."""
     index: int  # 1-based display label, renumbered as sets come and go; identity is `signature` (filter-semantics §1.93)
     signature: Signature
     result_set_ids: List[str] = field(default_factory=list)
@@ -168,7 +168,7 @@ def signature_value_matches(left: Any, right: Any) -> bool:
 def signatures_match(a: Signature, b: Signature) -> bool:
     """Two parameter-set signatures, tolerant of float noise on the values. Both
     sides come from `parameter_signature` now (dock trace and project result
-    set alike, ADR §1.41), so the shapes already line up."""
+    set alike, ADR §1.93), so the shapes already line up."""
     if len(a) != len(b):
         return False
     return all(
@@ -186,6 +186,9 @@ def signature_matches_any(signature: Signature, signatures: Iterable[Signature])
 
 def parameter_set_for_signature(signature: Optional[Signature],
                                 parameter_sets: Tuple[ParameterSet, ...]) -> Optional[ParameterSet]:
+    """The Parameter Set whose signature matches `signature` (`signatures_match`),
+    or None for no signature or no match.
+    """
     if signature is None:
         return None
     return next((ps for ps in parameter_sets if signatures_match(signature, ps.signature)), None)
@@ -199,8 +202,8 @@ def parameter_sets_from_traces(identities: List[TraceIdentity]) -> List[Paramete
     `build_parameter_sets`'s project-wide one, since these curves need not
     even trace back to a ResultSetRef the project still knows about.
 
-    Public because `filter_card.builtin_column_cardinalities_from_traces` needs
-    the same dock-local numbering to count Parameter Set values (§1.33).
+    Public because a Local card's Facet universe (`selection.trace_filter.
+    FacetUniverse`) offers and counts Parameter Sets by this numbering (§1.33).
     """
     parameter_sets: List[ParameterSet] = []
     for identity in identities:

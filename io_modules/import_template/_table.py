@@ -219,6 +219,7 @@ def resolve_head_row_count(template: ImportTemplate) -> int:
 
 
 def resolve_cell_text(cell) -> str:
+    """A table cell as stripped text; an empty cell is ""."""
     return "" if cell is None else str(cell).strip()
 
 

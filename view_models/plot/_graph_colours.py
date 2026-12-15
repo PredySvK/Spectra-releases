@@ -52,7 +52,7 @@ def resolve_curve_look(pen: Pen, mode: RenderingMode, palette: Tuple[str, ...]) 
     """How a curve with ``pen`` is drawn in ``mode``.
 
     A pen without a slot keeps its own colour, solid. OpenGL
-    walks the whole palette solid (§1.162); raster walks the first round's
+    walks the whole palette solid (§1.163); raster walks the first round's
     twelve hues, then the next line style, and starts over after 72 slots.
     """
     if pen.slot is None:

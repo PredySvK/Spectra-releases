@@ -44,13 +44,7 @@ class TabHistory:
 
     def remove(self, tab_id: Any) -> None:
         """Removes `tab_id` from history when closed."""
-        if tab_id in self._items:
-            self._items.remove(tab_id)
-        if self._cycle_index is not None:
-            if not self._items:
-                self._cycle_index = None
-            elif self._cycle_index >= len(self._items):
-                self._cycle_index = len(self._items) - 1
+        self._set_items([item for item in self._items if item != tab_id])
 
     def sync(self, current_tab_ids: Collection[Any]) -> None:
         """Synchronizes history with the currently existing tab IDs.
@@ -63,12 +57,19 @@ class TabHistory:
         for tid in current_tab_ids:
             if tid not in new_items:
                 new_items.append(tid)
-        self._items = new_items
-        if self._cycle_index is not None:
-            if not self._items:
-                self._cycle_index = None
-            elif self._cycle_index >= len(self._items):
-                self._cycle_index = len(self._items) - 1
+        self._set_items(new_items)
+
+    def _set_items(self, items: List[Any]) -> None:
+        """Replaces the members; an active cycle keeps the tab it selected,
+        by identity, and ends when that tab is gone (S19-1)."""
+        selected = self.current_cycle_item
+        self._items = items
+        if self._cycle_index is None:
+            return
+        if selected in items:
+            self._cycle_index = items.index(selected)
+        else:
+            self._cycle_index = None
 
     def start_cycle(self, direction: int = 1) -> Optional[Any]:
         """Begins a Ctrl+Tab cycle.

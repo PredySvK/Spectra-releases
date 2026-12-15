@@ -60,7 +60,7 @@ class DataPoolInput:
 class SelectionsInput:
     """
     Saved Selections as a run's input, by name: each one is its own result set
-    (§1.219). Their channels are narrowed to
+    (§1.218). Their channels are narrowed to
     `MAIN_INPUT_CHANNEL_TYPES`, so a rule that lets the tacho through still
     never makes it a main input.
     """
@@ -84,7 +84,8 @@ class SelectionScope:
     """
     What one saved Selection covers in the loaded Data Pool, tacho left out.
     `channel_types` is what the count was narrowed to and what the planned save
-    block keeps, so the dialog and the plan read one set of types.
+    block keeps, so the dialog and the plan read one set of types;
+    `covered_channel_types` are the types its counted channels have.
     `dropped_without_channels` counts matched measurements with no channel of
     those types (`SelectionResolution`).
     """
@@ -93,6 +94,7 @@ class SelectionScope:
     channel_count: int = 0
     channel_types: frozenset = MAIN_INPUT_CHANNEL_TYPES
     dropped_without_channels: int = 0
+    covered_channel_types: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -184,7 +186,8 @@ def resolve_selection_scope(
     resolution = _resolve_in_pool(selection, loaded_runs, sources_by_path, schema,
                                   MAIN_INPUT_CHANNEL_TYPES)
     return SelectionScope(selection.name, resolution.measurement_count, resolution.channel_count,
-                          MAIN_INPUT_CHANNEL_TYPES, resolution.dropped_without_channels)
+                          MAIN_INPUT_CHANNEL_TYPES, resolution.dropped_without_channels,
+                          resolution.channel_types)
 
 
 def _plan_result_set(block_type: str, config: Any, selection: MeasurementSelection, *,

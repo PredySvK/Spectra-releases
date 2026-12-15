@@ -5,14 +5,14 @@
 One resolver, one flat result: what the Filter panel should draw for the
 active profile.
 
-Resolves workspace state (pool sources, open dock identities, focused dock identities,
-card, schema) to a flat ResolvedFacets, and resolves that against the active
-FilterSelection into a single PanelRender.
+Resolves a card's Facet universe (filter-card §1.371) and the card to a flat
+ResolvedFacets, and resolves that against the active FilterSelection into a
+single PanelRender.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from core.filter_card_config import (
     COLUMN_ANALYSIS_TYPE, COLUMN_CHANNEL, COLUMN_ORDER, COLUMN_PARAMETER_SET,
@@ -21,18 +21,16 @@ from core.filter_card_config import (
 from core.models import ChannelIdentity
 from core.project_model import FilterSelection
 from selection.parameter_sets import Signature
-from selection.source_facets import (
-    build_channel_facet, build_identity_facets_from_sources, build_metadata_facets,
-    build_range_facets,
-)
+from selection.source_facets import categorical_schema_fields, ranged_schema_fields
+from ._facet_universe import FacetUniverse
 from ._filter_card import (
     card_identity_facet_keys, card_metadata_keys, card_offers_channel,
 )
+from ._curve_value import IDENTITY_FACET_ATTR
 from ._trace_filter import (
-    OfferedFacets, TraceIdentity, facet_value_availability, facets_from_traces,
-    global_calculated_facets, identity_facets_from_traces, offering_from_facets,
-    resolve_default_checks, resolve_drawn_checks, selection_from_defaulted,
-    traces_without_parameter_set,
+    OfferedFacets, TraceIdentity, facet_value_availability,
+    offering_from_facets, resolve_default_checks, resolve_drawn_checks,
+    selection_from_defaulted,
 )
 
 @dataclass(frozen=True)
@@ -146,67 +144,36 @@ class ResolvedFacets:
         )
 
 
-def resolve_panel_facets(scope: str, card: FilterCardConfig, schema: Dict[str, dict],
-                         *, project, pool_sources,
-                         focused_identities: List[TraceIdentity],
-                         open_dock_identities: List[TraceIdentity]) -> ResolvedFacets:
+def resolve_panel_facets(universe: FacetUniverse, card: FilterCardConfig) -> ResolvedFacets:
     """
-    The single path from workspace state to a `ResolvedFacets` (§1.38). One
-    `if scope`, branch inside -- the caller does not know Local and Global are
-    two code paths.
+    The single path from a card's Facet universe to a `ResolvedFacets` (§1.38,
+    filter-card §1.371): the offer view of `universe`, narrowed to the card's
+    own metadata, Identity and Channel columns. The Local/Global split is the
+    universe's; nothing here branches on the scope.
 
-    - `scope`: "global" reads the whole Data Pool for the measurement facets
-      and unions the open docks with the Result Pool for the Calculated ones
-      (§1.36); anything else is treated as Local and reads only
-      `focused_identities`.
-    - `card`: already resolved by the caller (a Local card needs the focused
-      dock's block kinds, which need the session -- that stays in
-      `gui/handlers` glue, §1.38 "Zamietnuté: FilterPanel volá resolver sám").
-      Its metadata / Identity columns narrow the offering the same way in
-      both branches.
-    - `project`, `pool_sources`, `open_dock_identities`: the Global inputs.
-      `project` is not in §1.38's field sketch but the Global helpers
-      (`global_calculated_facets`, `build_identity_facets_from_sources`)
-      genuinely need `result_sets`.
-    - `focused_identities` / `open_dock_identities` are each dock's traces
-      resolved to `TraceIdentity` once by the caller via `identity_for_trace`
-      (with the project's result-set labels, ticket #166) -- this module
-      reads only the identity, never the Trace itself.
+    `card` is already resolved by the caller (a Local card needs the focused
+    dock's block kinds, which need the session -- that stays in `gui/handlers`
+    glue, §1.38 "Zamietnuté: FilterPanel volá resolver sám").
     """
-    allowed_keys = card_metadata_keys(card)
-    identity_keys = card_identity_facet_keys(card)
+    def offered(keys: Iterable[str]) -> Dict[str, Any]:
+        offers = {key: universe.offer(key) for key in keys}
+        return {key: offer for key, offer in offers.items() if offer}
 
-    if scope == "global":
-        metadata = build_metadata_facets(pool_sources, schema, allowed_keys)
-        ranges = build_range_facets(pool_sources, schema, allowed_keys)
-        orders, result_kinds, parameter_sets = global_calculated_facets(
-            project, open_dock_identities
-        )
-        channel: List[Any] = []
-        if card_offers_channel(card):
-            channel = build_channel_facet(pool_sources)
-        identity = build_identity_facets_from_sources(
-            pool_sources, project.result_sets, identity_keys
-        )
-        parameter_set_has_empty = traces_without_parameter_set(
-            open_dock_identities, parameter_sets
-        )
-        identities = open_dock_identities
-    else:
-        metadata, channel, orders, result_kinds, parameter_sets, ranges = facets_from_traces(
-            focused_identities, schema, allowed_keys
-        )
-        identity = identity_facets_from_traces(focused_identities, identity_keys)
-        parameter_set_has_empty = traces_without_parameter_set(
-            focused_identities, parameter_sets
-        )
-        identities = focused_identities
-
+    metadata_keys = card_metadata_keys(card)
     return ResolvedFacets(
-        metadata=metadata, channel=channel, orders=orders, result_kinds=result_kinds,
-        parameter_sets=parameter_sets, ranges=ranges, identity=identity,
-        schema=schema, card=card, parameter_set_has_empty=parameter_set_has_empty,
-        identities=identities,
+        metadata=offered(key for key in categorical_schema_fields(universe.schema)
+                         if key in metadata_keys),
+        channel=universe.offer(COLUMN_CHANNEL) if card_offers_channel(card) else [],
+        orders=universe.offer(COLUMN_ORDER),
+        result_kinds=universe.offer(COLUMN_ANALYSIS_TYPE),
+        parameter_sets=universe.parameter_sets(),
+        ranges=offered(key for key in ranged_schema_fields(universe.schema)
+                       if key in metadata_keys),
+        identity=offered(key for key in card_identity_facet_keys(card)
+                         if key in IDENTITY_FACET_ATTR),
+        schema=universe.schema, card=card,
+        parameter_set_has_empty=universe.parameter_set_has_empty(),
+        identities=universe.identities,
     )
 
 
@@ -257,7 +224,7 @@ def resolve_panel_render(facets: ResolvedFacets, selection: FilterSelection,
                          provisional: bool) -> PanelRender:
     """
     One full round of the Filter panel's own decisions, pure: the
-    §1.29 default-check heuristic (was `populate_plan.plan_populate`, §1.42) plus
+    §1.56 default-check heuristic (was `populate_plan.plan_populate`, §1.172) plus
     the ordered list of boxes to draw.
 
     `previously_offered` is what the panel recorded for this (profile, dock) the

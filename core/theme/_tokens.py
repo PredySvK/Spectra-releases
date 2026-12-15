@@ -7,11 +7,13 @@ from typing import Mapping, Tuple
 
 
 class Theme(str, Enum):
+    """The application Theme a user picks in Settings: Dark or Light."""
     DARK = "dark"
     LIGHT = "light"
 
 
 class GraphTheme(str, Enum):
+    """The Graph theme a user picks: follow the application Theme, or Dark / Light of its own."""
     FOLLOW = "follow"
     DARK = "dark"
     LIGHT = "light"
@@ -259,8 +261,10 @@ _LIGHT_GRAPH = GraphTokens(
 
 
 def app_tokens(theme: Theme) -> AppTokens:
+    """The window colours of `theme`."""
     return _LIGHT_APP if theme is Theme.LIGHT else _DARK_APP
 
 
 def graph_tokens(look: GraphLook) -> GraphTokens:
+    """The plot-area colours of a resolved Graph look."""
     return _LIGHT_GRAPH if look is GraphLook.LIGHT else _DARK_GRAPH

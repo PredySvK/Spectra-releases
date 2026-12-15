@@ -17,8 +17,26 @@ to io_modules/project_store. It stays free of Qt so the lifecycle rules below
 can be tested without starting a GUI; the file dialog is injected as a
 callback instead.
 
-All internal documentation strings and variable labels are standardly written
-in English.
+Where things are, in file order:
+
+- `view_state` keys and the callback types the GUI plugs in (`PathProvider`,
+  `CacheAdopter`, `OpenTabsCapture`, `SavedListener`, ...).
+- `ProjectSession` -- the class docstring holds the View/Work change rule.
+  Its sections (marked `# ---- <name>`):
+  - state -- `project`, `path`, the source-location snapshot and moves,
+    `set_*` plug-ins for the GUI callbacks, dirty flag (`mark_work_changed`,
+    `mark_view_changed`), X axis unit, Filter panel state and cards,
+    acknowledged schema conflicts.
+  - lifecycle -- `new_project`, `read_project_file` / `install_project_file`
+    (open), `save`, `save_edit`, `save_as`, `ensure_saved`, and the write
+    itself (`_write`, `_finish_write`, Tab cache clean-up).
+  - data folders, metadata (schema, channel pairs), Import templates (the
+    project's copies), measurement selections, block-diagram workflows (with
+    in-memory undo/redo).
+  - `cache_finder`, `entry_cache_finder` -- the result-set lookup handed to a
+    worker thread.
+- Mixed in from sibling modules: `session.project_folder` (Save As copy of the
+  project folder), `session.result_sets`, `session.source_entries`.
 """
 
 import logging
@@ -50,9 +68,10 @@ from io_modules.import_template import (
 from io_modules.tab_cache import remove_unreferenced_tab_cache_files
 from .tab_cache import build_referenced_tab_cache_names
 from session.project_folder import ProjectFolderMixin, ProjectFolderCopy
-from session.result_sets import ResultSetsMixin
+from session.result_sets import ResultSetsMixin, prune_unknown_result_sets
 from session.source_entries import SourceEntriesMixin
 from session.source_location import SourceLocation, build_source_location, resolve_moved_entries
+from session.trace_filter import BUILTIN_GLOBAL_ID, BUILTIN_LOCAL_ID
 
 UNTITLED_NAME = "Untitled"
 
@@ -316,13 +335,28 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         """The user-added Filter cards' identities, as saved."""
         return [dict(profile) for profile in self._project.filter_profiles]
 
-    def set_filter_profiles(self, profiles: Sequence[Dict]) -> None:
-        """Records the user-added Filter cards. A Work change when they differ."""
+    def set_filter_profiles(self, profiles: Sequence[Dict], *, is_change: bool = True) -> None:
+        """
+        Records the user-added Filter cards, and forgets the configuration of
+        every card no longer among them or the two builtins -- deleted, gone
+        with its graph, or orphaned on open (#1153, ADR filter-card §1.369).
+        A Work change when either differs, unless `is_change` is False: the
+        tidy-up right after a project opens is no edit of the user's.
+        """
         profiles = [dict(profile) for profile in profiles]
-        if profiles == self._project.filter_profiles:
+        existing = {BUILTIN_GLOBAL_ID, BUILTIN_LOCAL_ID}
+        existing.update(profile["id"] for profile in profiles)
+        configs_dropped = self._project.retain_filter_cards(existing)
+        if profiles == self._project.filter_profiles and not configs_dropped:
             return
         self._project.filter_profiles = profiles
-        self.mark_work_changed()
+        if is_change:
+            self.mark_work_changed()
+
+    def filter_card_by_id(self, card_id: str):
+        """One Filter card's stored configuration, or None while the card has
+        never been configured."""
+        return self._project.filter_card_by_id(card_id)
 
     def put_filter_card(self, card) -> None:
         """Stores one Filter card's configuration. A Work change."""
@@ -331,6 +365,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
 
     @property
     def acknowledged_schema_conflicts(self) -> List[str]:
+        """Keys of the schema conflicts the user has already been shown."""
         return list(self._project.view_state.get(ACKNOWLEDGED_KEY) or [])
 
     def acknowledge_schema_conflicts(self, keys) -> None:
@@ -345,6 +380,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
     # ---- lifecycle ----------------------------------------------------
 
     def new_project(self, name: str = UNTITLED_NAME) -> NVHProject:
+        """Replaces the open project by an empty, clean one without a file and returns it."""
         self._project = NVHProject(name=name)
         self._workflow_history.clear()
         self._channel_pairs = []
@@ -364,8 +400,18 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         """
         return load_project(project_path)
 
-    def install_project_file(self, project_path: str, project: NVHProject) -> None:
-        """Makes a project read by read_project_file the open one, clean."""
+    def install_project_file(self, project_path: str, project: NVHProject, *,
+                             may_write: bool) -> None:
+        """
+        Makes a project read by read_project_file the open one, clean.
+
+        `may_write` says whether this process is the project's writer
+        (mcp-gui-host §1.360 b.6): a window that is opening it is, a headless
+        reader beside a window that holds it is not. Only the writer tidies
+        the project's cache on open -- that tidy-up renames and deletes on
+        disk, and a reader's would undo a change the writer is in the middle
+        of (results §1.370).
+        """
         self._project = project
         self._workflow_history.clear()
         self._channel_pairs = []
@@ -374,7 +420,9 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         self._source_location = SourceLocation()
         self._source_moves = {}
         self._install_import_templates()
-        self._remove_unreferenced_tab_cache()
+        if may_write:
+            self._remove_unreferenced_tab_cache()
+            self._recover_cache_leftovers()
 
     def save(self) -> str:
         """
@@ -397,6 +445,11 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         if self._path is None:
             raise ValueError("Project has never been saved; a path is required.")
         self._capture_open_tabs()
+        # A tab never names a result set the project no longer has (#1149):
+        # a reopened tab still landing keeps its saved ids, and headless has
+        # no window to unload a deleted set from.
+        self._project.open_tabs = prune_unknown_result_sets(
+            self._project.open_tabs, {rs.id for rs in self._project.result_sets})
         save_project(self._project, self._path)
         self._dirty = False
 
@@ -648,6 +701,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         return list(self._project.selections)
 
     def find_selection(self, name: str) -> Optional[MeasurementSelection]:
+        """The stored selection of this name, or None."""
         return self._project.selection_by_name(name)
 
     def save_selection(self, selection: MeasurementSelection) -> MeasurementSelection:
@@ -670,6 +724,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         return stored
 
     def remove_selection(self, name: str) -> bool:
+        """Removes the stored selection of this name; True (and a Work change) when there was one."""
         removed = self._project.remove_selection(name)
         if removed:
             self.mark_work_changed()
@@ -720,6 +775,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         return list(self._project.workflows)
 
     def find_workflow(self, name: str) -> Optional[Workflow]:
+        """The stored workflow of this name, or None."""
         return self._project.workflow_by_name(name)
 
     def save_workflow(self, workflow: Workflow, *, record_history: bool = True) -> Workflow:
@@ -779,6 +835,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         return stored
 
     def remove_workflow(self, name: str) -> bool:
+        """Removes the stored workflow and its undo history; True (and a Work change) when there was one."""
         removed = self._project.remove_workflow(name)
         if removed:
             self._workflow_history.pop(name, None)
@@ -791,8 +848,8 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         result already on disk?" for any block kind. The returned callable owns
         the project, its path and the path <-> entry snapshot as they are now,
         so the worker neither reads the disk to find the entry nor touches the
-        live session. It returns a cache_lookup.CachedResult (stored blocks plus
-        the set they came from) or None on a miss (unknown source, no saved
+        live session. It returns a cache_lookup.CachedResult (where the channel lies, its
+        block headers and the set they came from) or None on a miss (unknown source, no saved
         result set with matching settings, or a requested block not present),
         and never persists `cache/index.json`.
 
@@ -801,9 +858,7 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
         same-named channels of one file apart; every caller that has the
         channel's metadata in hand should pass it.
         """
-        from io_modules.result_cache import find_cached_result
-
-        project, project_path, location = self._project, self._path, self._source_location
+        by_entry, location = self.entry_cache_finder(), self._source_location
 
         def finder(absolute_path: str, channel_name: str, kind: str, live_params: Dict,
                    wanted_block_params: Optional[List[Dict]] = None,
@@ -811,6 +866,24 @@ class ProjectSession(ProjectFolderMixin, ResultSetsMixin, SourceEntriesMixin):
             entry = location.entry_for_path(absolute_path)
             if entry is None:
                 return None
+            return by_entry(entry, channel_name, kind, live_params, wanted_block_params, channel_index)
+
+        return finder
+
+    def entry_cache_finder(self) -> Callable:
+        """
+        `cache_finder` for a caller that holds the measurement's SourceEntry
+        already rather than its path: a batch step, which runs on the copy of
+        the entry its plan took (results §1.406). The same lookup, the same
+        answers, and never persists `cache/index.json` either.
+        """
+        from io_modules.result_cache import find_cached_result
+
+        project, project_path = self._project, self._path
+
+        def finder(entry, channel_name: str, kind: str, live_params: Dict,
+                   wanted_block_params: Optional[List[Dict]] = None,
+                   channel_index: Optional[int] = None):
             return find_cached_result(project, project_path, entry, channel_name, kind,
                                       live_params, wanted_block_params,
                                       write_index=False, channel_index=channel_index)

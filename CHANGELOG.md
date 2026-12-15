@@ -4,6 +4,13 @@ What changed in Spectra, written for users. Rules for writing it: [docs/agents/r
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-15
+
+- AI agents (MCP): an AI client can open projects, compute, evaluate, export and write PowerPoint Reports in Spectra. See Help, "AI agents (MCP)".
+  ![AI agents (MCP)](docs/site/img/whats_new_0_4_0_ai_agents.png)
+- Much lower memory use with many files, and a closed graph now frees its memory.
+- One graph can hold several spectrograms, and Spectra handles each of them like a curve.
+
 ## 0.3.2 - 2026-12-01
 
 - `.ldsf` reader fix.

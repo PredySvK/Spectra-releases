@@ -16,7 +16,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QCheckBox, QMessageBox, QWidget
 
 from core.settings import AUTO_REFRESH_KEY, RIBBON_SWITCH_KEYS
-from gui.workspace.workspace_dock import WorkspaceDock
+from gui.workspace.graph_dock import GraphDock
 from orchestration.auto_refresh import SLOW_AUTO_REFRESH_SECONDS, AutoRefresh, FrontDock
 from orchestration.dock_tasks import DockSettled
 
@@ -60,7 +60,7 @@ class AutoRefreshHandler:
             is_on=lambda: bool(settings_store.value(AUTO_REFRESH_KEY)),
             set_on=lambda on: settings_store.apply({AUTO_REFRESH_KEY: on}),
             front_dock=self._front_dock,
-            start_refresh=lambda analysis_kind: workspace.refresh_active_tab(analysis_kind, quiet=True),
+            start_refresh=lambda analysis_kind: workspace.refresh_active_tab(analysis_kind, silent_if_nothing=True),
             is_quiet=self._is_quiet,
             set_quiet=workspace.set_auto_refresh_quiet,
             clock=clock,
@@ -95,13 +95,13 @@ class AutoRefreshHandler:
     # ---- the workspace ------------------------------------------------------
     def _front_dock(self) -> Optional[FrontDock]:
         widget = self._workspace.tabs.currentWidget()
-        if not isinstance(widget, WorkspaceDock) or widget is self._workspace.placeholder_graph:
+        if not isinstance(widget, GraphDock) or widget is self._workspace.placeholder_graph:
             return None
         return FrontDock(widget.dock_id, widget.analysis_kind)
 
     def _is_quiet(self, dock_id: str) -> bool:
         dock = self._workspace.find_dock_by_id(dock_id)
-        return isinstance(dock, WorkspaceDock) and dock.auto_refresh_quiet
+        return isinstance(dock, GraphDock) and dock.auto_refresh_quiet
 
     def _on_dock_settled(self, settled: DockSettled) -> None:
         if self.auto_refresh.plan_question(settled):
@@ -110,7 +110,7 @@ class AutoRefreshHandler:
 
     def _ask_about(self, dock_id: str) -> None:
         dock = self._workspace.find_dock_by_id(dock_id)
-        if not isinstance(dock, WorkspaceDock):
+        if not isinstance(dock, GraphDock):
             return
         tabs = self._workspace.tabs
         turn_off, quiet = self._ask(tabs.window(), tabs.tabText(tabs.indexOf(dock)))

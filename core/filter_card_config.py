@@ -59,7 +59,7 @@ WIDGET_MULTI_SELECT = "multi_select"
 
 WIDGETS = (WIDGET_CHECKBOX_LIST, WIDGET_RANGE, WIDGET_MULTI_SELECT)
 
-# The two widgets that draw a set mask (§1.29: offered and unchecked => hide).
+# The two widgets that draw a set mask (§1.56: offered and unchecked => hide).
 # They are the same thing bit for bit -- same `checked_*` state, same mask, an
 # empty pick hides everything in both -- and differ only in how much room they
 # take on the card (§1.34).

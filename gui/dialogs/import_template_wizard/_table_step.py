@@ -19,7 +19,9 @@ from core.import_template import (
 )
 from io_modules.import_template import resolve_x_units
 from orchestration.import_template import TemplateWizardJobs
-from view_models.import_template import SamplePreview, TemplateWizard, resolve_amplitude_unit_options
+from view_models.import_template import (
+    SamplePreview, TemplateWizard, resolve_amplitude_unit_options, resolve_listed_sheets,
+)
 
 from ._choices import DECIMAL_LABELS, DELIMITER_LABELS, ENCODING_LABELS, select_data
 from ._sample_grid import RED, muted_color
@@ -270,8 +272,6 @@ class TableStep(QWidget):
         rule = self.sheet_rule.currentData()
         wizard = self.jobs.wizard
         if rule == SHEETS_LISTED and wizard is not None and not wizard.table.sheets:
-            preview = self.jobs.preview
-            read = tuple(dict.fromkeys(sheet.sheet for sheet in preview.sheets if not sheet.skipped)) if preview else ()
-            self.jobs.choose_table(sheet_rule=rule, sheets=read)
+            self.jobs.choose_table(sheet_rule=rule, sheets=resolve_listed_sheets(self.jobs.preview))
         else:
             self.jobs.choose_table(sheet_rule=rule)

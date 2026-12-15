@@ -17,17 +17,41 @@ Two things every ribbon control funnels through here:
 `tooltip` is a first-class argument on both: the visible label stays short and
 scannable, the sentence that explains what the control actually does lives in
 the hover tooltip (styled dark to match, see RIBBON_TOOLTIP_QSS).
+
+`is_being_edited` tells a field the user is typing in, which a reload of the
+Current DSP parameters from another process leaves alone (mcp-project §1.358 b.3).
 """
 from typing import Iterable, Optional, Union
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QLabel, QLayout, QMenu, QSizePolicy, QSpinBox,
-    QToolButton, QVBoxLayout, QWidget, QWidgetAction,
+    QCheckBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu,
+    QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from gui.appearance import APP_TOKENS
+from gui.number_edit import NumberEdit
 from gui.ribbon.icons import ribbon_icon
+
+
+def is_being_edited(widget: QWidget) -> bool:
+    """
+    Whether the user is typing in `widget`: it has the focus and holds text not
+    yet committed -- a number spin box whose text is not its value (it commits
+    on Enter or leaving it), a number field whose text is not the number it
+    shows (typed back to it, there is nothing to keep), a line edit changed
+    since it was last shown or committed. A list, a check box or an untouched
+    field is never being edited.
+    """
+    if not widget.hasFocus():
+        return False
+    if isinstance(widget, QDoubleSpinBox):
+        return widget.cleanText() != widget.textFromValue(widget.value())
+    if isinstance(widget, NumberEdit):
+        return widget.has_typed_text()
+    if isinstance(widget, QLineEdit):
+        return widget.isModified()
+    return False
 
 
 # Tooltip roles follow the application palette.

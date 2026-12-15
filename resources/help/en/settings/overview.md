@@ -13,6 +13,7 @@
 | **Graphic › Global** | Application theme and graph theme (below). |
 | **Graphic › Graph Rendering** | Downsampling and drawing of curves. See [Graph Rendering](topic:settings/graph_defaults). |
 | **Computation › Result Cache** | Compression and reuse of cached results. |
+| **Reports** | The **Slide master**: your company's PowerPoint file (.potx or .pptx) whose layouts, fonts, colours and logo every Report takes. Empty, or a file that is gone or unreadable, gives a neutral built-in one. See [AI agents](topic:ai_agents/intro). |
 | **Maintenance** | Check for updates on startup, resets. See [Updates](topic:updates/intro). |
 | **About Spectra** | Version and changelog. |
 

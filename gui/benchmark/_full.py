@@ -22,7 +22,7 @@ from orchestration.benchmark import (build_benchmark_report, build_benchmark_run
                                      resolve_benchmark_files, resolve_benchmark_runs_per_case,
                                      resolve_benchmark_skip)
 from selection.tacho import find_tacho_channel
-from view_models.analysis_kinds import ANALYSIS_KINDS, resolve_analysis_kind, resolve_analysis_mode_of_kind
+from view_models.analysis_kinds import ANALYSIS_KINDS, resolve_analysis_mode_of_kind
 
 # Analysis -> the ribbon tab clicked to enter its mode; the mode and the AppContext
 # attribute its config is read from come from the Analysis mode register.
@@ -72,13 +72,15 @@ def _run(app, build_window, plan, baseline, settings_folder):
     files = resolve_benchmark_files(plan)  # generates the reference signal before the window opens
     window = build_window()
     frame = window.workspace_frame
-    context, jobs = frame.app_context, frame.job_runner
+    # The runner is only read here (running jobs, records); a timed-out case is
+    # cancelled through the application's Job owner, which every job runs under.
+    context, job_runner, owner = frame.app_context, frame.job_runner, frame.project_jobs.application
     # Isolated settings above: this is never written to the user's own.
     context.settings_store.apply({"use_result_cache_lookup": False})
-    _settle(app, jobs, deadline=None)
+    _settle(app, job_runner, deadline=None)
     if not frame.project_document.new_project():
         raise RuntimeError("could not start an empty project")
-    _settle(app, jobs, deadline=None)
+    _settle(app, job_runner, deadline=None)
 
     runs_per_case = resolve_benchmark_runs_per_case(plan)
     indexes, cases = {}, []
@@ -90,7 +92,7 @@ def _run(app, build_window, plan, baseline, settings_folder):
             case.update(status="skipped", reason="not run: a job of a timed-out case is still running")
         else:
             try:
-                still_running = _run_case(app, frame.ribbon, frame.workspace, context, jobs, case,
+                still_running = _run_case(app, frame.ribbon, frame.workspace, context, job_runner, owner, case,
                                           indexes, runs_per_case, plan.timeout_s)
             except Exception as error:
                 discard_benchmark_recording()
@@ -103,7 +105,8 @@ def _run(app, build_window, plan, baseline, settings_folder):
     return build_benchmark_report(plan, cases, machine, baseline=baseline)
 
 
-def _run_case(app, ribbon, workspace, context, jobs, case, indexes, runs_per_case, timeout_s) -> bool:
+def _run_case(app, ribbon, workspace, context, job_runner, owner, case, indexes, runs_per_case,
+              timeout_s) -> bool:
     """Run the case into `case`; True when it timed out and a job of it would not stop."""
     # The timeout covers the whole case, all its runs, as in the Headless variant.
     deadline = time.perf_counter() + timeout_s if timeout_s > 0 else None
@@ -121,10 +124,6 @@ def _run_case(app, ribbon, workspace, context, jobs, case, indexes, runs_per_cas
     rows = [(run_index, meta, meta.name)
             for meta in resolve_benchmark_channels(run_index, tacho, case["channels"])]
     analysis_mode = resolve_analysis_mode_of_kind(next(kind.name for kind in ANALYSIS_KINDS if kind.block_kind == case["analysis"]))
-    capacity = resolve_analysis_kind(analysis_mode.analysis_kind).max_channels
-    if capacity is not None and len(rows) > capacity:
-        case.update(status="skipped", reason=f"the {analysis_mode.analysis_kind} tab shows only the first of several channels")
-        return False
 
     # Entered as a click; setting current_analysis_mode alone does not switch the view.
     tab = _RIBBON_TAB[case["analysis"]]
@@ -141,35 +140,35 @@ def _run_case(app, ribbon, workspace, context, jobs, case, indexes, runs_per_cas
     runs = []
     for _ in range(runs_per_case):
         workspace.close_all_tabs()
-        run = _time_one_click(app, workspace, jobs, rows, deadline) if _settle(app, jobs, deadline) else None
+        run = _time_one_click(app, workspace, job_runner, rows, deadline) if _settle(app, job_runner, deadline) else None
         if run is None:
-            jobs.cancel_all()
+            owner.cancel_all()
             # A job deaf to cancel gets this long; after that the rest is skipped.
-            _settle(app, jobs, deadline=time.perf_counter() + max(timeout_s, 2 * _QUIET_S))
+            _settle(app, job_runner, deadline=time.perf_counter() + max(timeout_s, 2 * _QUIET_S))
             case.update(status="timeout", reason=f"exceeded {timeout_s}s timeout")
-            return bool(jobs.running_jobs())
+            return bool(job_runner.running_jobs())
         runs.append(run)
     case.update(status="ok", runs=runs)
     return False
 
 
-def _time_one_click(app, workspace, jobs, rows, deadline):
+def _time_one_click(app, workspace, job_runner, rows, deadline):
     """One click to a settled screen, or None when it ran past the deadline.
     Raises when a job of the click failed: its short time is no speed-up."""
-    seen = {record.job_id for record in jobs.all_records()}
+    seen = {record.job_id for record in job_runner.all_records()}
     start = time.perf_counter()
     with record_benchmark_steps(read_process_rss_mb) as steps, _failed_tabs(workspace) as messages:
         with benchmark_step("create_tab"):
             workspace.open_channels_tab(rows)
         with benchmark_step("gui_wait"):
-            computed = _wait(lambda: not jobs.running_jobs(), deadline)
+            computed = _wait(lambda: not job_runner.running_jobs(), deadline)
         if computed:
             done = time.perf_counter()
-            settled = _settle(app, jobs, deadline)
+            settled = _settle(app, job_runner, deadline)
     if not computed or not settled:
         discard_benchmark_recording()
         return None
-    started = [record for record in jobs.all_records() if record.job_id not in seen]
+    started = [record for record in job_runner.all_records() if record.job_id not in seen]
     failed = [record for record in started if record.state is JobState.FAILED or record.errors]
     if failed or messages or not started:
         raise RuntimeError("; ".join([f"job {record.label!r} {record.state.value}: {record.errors}"
@@ -204,9 +203,9 @@ def _failed_tabs(workspace):
         del context.log  # the class's own log again
 
 
-def _settle(app, jobs, deadline) -> bool:
+def _settle(app, job_runner, deadline) -> bool:
     """Wait for no running jobs and _QUIET_S without a paint; False past the deadline."""
-    return _wait(lambda: not jobs.running_jobs() and time.perf_counter() - app.last_paint >= _QUIET_S,
+    return _wait(lambda: not job_runner.running_jobs() and time.perf_counter() - app.last_paint >= _QUIET_S,
                  deadline)
 
 

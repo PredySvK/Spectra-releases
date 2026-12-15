@@ -72,6 +72,7 @@ def write_channel_pairing(path: str, pairs) -> None:
 
 
 def resolve_channel_pairing_path(project_path: str) -> str:
+    """Where the project's channel pairing workbook lies: in the Project folder."""
     return os.path.join(project_folder(project_path), PAIRING_FILE_NAME)
 
 

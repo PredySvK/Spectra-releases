@@ -5,7 +5,7 @@ Per key: its default, how a stored value is coerced into a valid one, and
 whether it takes effect only after a restart. No labels -- how a
 setting is shown is view_models/settings; where it is held is session/settings.
 Besides the Settings window's fields, the store holds the Tools tab switches
-(`TOOL_SWITCH_KEYS`, ADR §1.290), the ribbon's Auto Refresh switch (`RIBBON_SWITCH_KEYS`)
+(`TOOL_SWITCH_KEYS`, ADR §1.164), the ribbon's Auto Refresh switch (`RIBBON_SWITCH_KEYS`)
 and `DIALOG_ONLY_KEYS`, which that window never shows.
 
 The window's other fields are not here: panel toggles are layout and the
@@ -78,6 +78,13 @@ def _choice(allowed) -> Callable[[object], str]:
             raise ValueError(value)
         return str(value)
     return coerce
+
+
+def _file_path(value: object) -> str:
+    # Windows' "Copy as path" puts the path in quotes.
+    if not isinstance(value, str):
+        raise TypeError(value)
+    return value.strip().strip('"').strip()
 
 
 PREFIX_CHOICES: tuple[str, ...] = ("none", "auto", "µ", "m", "k", "M", "scientific")
@@ -154,6 +161,9 @@ SETTING_DEFINITIONS: dict[str, SettingDefinition] = {
     # Auto Refresh (#1054): one switch for every analysis tab, remembered across starts,
     # never shown in the Settings window -- its checkbox sits under each Refresh.
     "auto_refresh_enabled": SettingDefinition(False, _flag),
+    # The user's Slide master (#1217): the .potx or .pptx every Report is dressed in;
+    # "" = the built-in neutral one. Whether the file is still there is the Report's to find.
+    "report_slide_master": SettingDefinition("", _file_path),
 }
 
 # Settings that only a tool's own dialog edits; the Settings window never shows them.
@@ -162,6 +172,9 @@ DIALOG_ONLY_KEYS: frozenset[str] = frozenset({"track_table_opacity"})
 # Switches the analysis ribbon tabs show; the Settings window never shows them.
 AUTO_REFRESH_KEY = "auto_refresh_enabled"
 RIBBON_SWITCH_KEYS: frozenset[str] = frozenset({AUTO_REFRESH_KEY})
+
+# The user's Slide master every Report is dressed in; the Report reads it, the Settings window picks it.
+REPORT_SLIDE_MASTER_KEY = "report_slide_master"
 
 TOOL_SWITCH_KEYS: frozenset[str] = frozenset({
     "cursor_enabled", "cursor_pinned", "highlight_enabled", "track_cursor_enabled", "track_cursor_pinned",

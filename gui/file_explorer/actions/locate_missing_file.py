@@ -62,17 +62,7 @@ def execute_locate_missing_file(app_context, explorer_widget, run_index, data_po
         return False
 
     app_context.log(f"PROJECT: '{run_index.file_name}' re-pointed at {chosen}.")
-
-    # The pool still holds a run built from the old path, so the folder it now
-    # lives in is re-read; that is also what pulls in a whole folder's worth of
-    # files if the data moved wholesale.
-    app_context.pool.remove_pool_runs([run_index.file_path])
-    # The user just picked the file, so it exists: its marker goes now, not
-    # after a check on a worker.
-    app_context.pool.drop_missing_paths([run_index.file_path])
-
-    explorer_widget.rebuild_tree_view()
-    data_pool.add_paths([chosen])
+    data_pool.relocate_measurement(run_index.file_path, chosen)
 
     return True
 

@@ -15,8 +15,9 @@ Architecture:
   picked point, so a Track table cell reads the same text; read_curve_metadata
   reads the curve's own metadata fields for them; resolve_box_position
   places the box next to the mouse and flips it at the graph edges.
-- Highlight: resolve_highlighted_trace names the curve to emphasise (the Cursor's
-  nearest-curve rule); HIGHLIGHT_DIM_ALPHA is how faint the others become.
+- Highlight: CursorState names the curve to emphasise with the Cursor's
+  nearest-curve rule (resolve_cursor_point); HIGHLIGHT_DIM_ALPHA is how faint
+  the others become.
 
 What does NOT belong here: Qt widgets or drawing (gui/), the persisted
 field list's shape (core/cursor_config), Band RMS Cursors or other helper lines
@@ -24,8 +25,8 @@ field list's shape (core/cursor_config), Band RMS Cursors or other helper lines
 """
 
 from ._box import build_cursor_box_lines, build_curve_field, resolve_box_position
-from ._cursor_state import CursorState, CursorView
-from ._highlight import HIGHLIGHT_DIM_ALPHA, resolve_highlighted_trace
+from ._cursor_state import CursorContext, CursorState, CursorView
+from ._highlight import HIGHLIGHT_DIM_ALPHA
 from ._hit_test import AxisTransform, CursorPoint, resolve_cursor_point
 from ._metadata import read_curve_metadata
 from ._spectrogram import SpectrogramPoint, resolve_spectrogram_pixel
@@ -33,6 +34,7 @@ from ._spectrogram import SpectrogramPoint, resolve_spectrogram_pixel
 __all__ = [
     "HIGHLIGHT_DIM_ALPHA",
     "AxisTransform",
+    "CursorContext",
     "CursorPoint",
     "CursorState",
     "CursorView",
@@ -42,6 +44,5 @@ __all__ = [
     "read_curve_metadata",
     "resolve_box_position",
     "resolve_cursor_point",
-    "resolve_highlighted_trace",
     "resolve_spectrogram_pixel",
 ]

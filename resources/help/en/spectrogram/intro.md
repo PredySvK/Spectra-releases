@@ -4,6 +4,10 @@ This module computes a time-frequency or RPM-frequency map of the signal. Each c
 
 ![Spectrogram 2D tab with its settings groups and a spectrogram](module_spectrogram.en.png)
 
+## Several spectrograms in one graph
+
+One graph can hold several spectrograms, like curves. A channel dragged onto the graph adds its spectrogram and shows it; a loaded [result set](topic:results/intro) adds its spectrograms without changing the one shown. The list beside the colour scale names them, marks the shown one ◉ and follows the [Filter panel](topic:filtering/intro). Click a row, or press **Up** / **Down**, to show another one; only one is drawn at a time. The ⚙ in the list's header opens [Legend Settings](topic:graphs/legend_settings). The project remembers which spectrogram the graph showed.
+
 ## Where blocks are cut
 
 One block of $N$ samples is placed **centred on every trigger**; there is no overlap setting and no averaging. The trigger spacing (the *Step*) decides whether neighbouring blocks overlap or leave gaps. Triggers come from [Tacho tracking](topic:shared/tracking):

@@ -18,10 +18,11 @@ Lives in `io_modules/` because it is pure filesystem I/O with no model or Qt
 dependency -- the layer where, as `project_store` puts it, "everything that can
 fail because of the filesystem lives".
 """
+import contextlib
 import json
 import os
 import uuid
-from typing import Any, BinaryIO, Callable, Optional, TextIO
+from typing import Any, BinaryIO, Callable, Optional, Sequence, TextIO, Tuple
 
 
 def write_file_atomic(path: str, build: Callable[[str], None]) -> str:
@@ -90,3 +91,43 @@ def write_json_atomic(path: str, payload: Any, *, indent: int = 2) -> str:
         ),
         encoding="utf-8",
     )
+
+
+def is_folder_name_taken(parent: str, name: str) -> bool:
+    """Whether `parent` / `name` exists already, so `write_files_in_new_folder` would not use it."""
+    return os.path.exists(os.path.join(parent, name))
+
+
+def write_files_in_new_folder(parent: str, name: str, files: Sequence[Tuple[str, bytes]]) -> str:
+    """
+    Write `files` (file name, bytes) into a folder made new for them: `parent`
+    (created when missing) / `name`, or `name_2`, `name_3`... when that exists,
+    so nothing already on disk is ever overwritten. Each file goes through
+    `write_file_atomic`. Returns the folder.
+
+    All or nothing: a write that fails removes the files written so far and
+    the new folder, then raises -- no folder with half the files is left.
+    """
+    os.makedirs(parent, exist_ok=True)
+    folder, number = os.path.join(parent, name), 2
+    while True:
+        try:
+            os.mkdir(folder)
+            break
+        except FileExistsError:
+            folder, number = os.path.join(parent, f"{name}_{number}"), number + 1
+    written = []
+    try:
+        for file_name, data in files:
+            written.append(write_file_atomic(
+                os.path.join(folder, file_name),
+                lambda temp_path, data=data: _write_synced(temp_path, lambda handle: handle.write(data),
+                                                           "wb", None)))
+    except BaseException:
+        for path in written:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+        with contextlib.suppress(OSError):
+            os.rmdir(folder)
+        raise
+    return folder

@@ -1,6 +1,7 @@
-# =====================================================================
-# FILE: signal_processing/dsp/windows.py
-# =====================================================================
+"""
+FFT window shapes: one periodic window per name of `VALID_WINDOW_TYPES`,
+with its amplitude (ACF) and energy (ECF) correction and ENBW factor.
+"""
 from typing import Callable, Mapping, Tuple
 
 import numpy as np

@@ -11,13 +11,13 @@ A tab -- a spectrogram's too (#1063) -- is reopened the way one is opened
 (#1062): an empty tab (`Workspace.open_empty_graph_tab`), then a channel drop
 of its saved channels with their recipes, Tab cache files, places, pens and
 the tacho the user dropped onto one, then a read of its saved result sets
-(`Workspace.fill_new_tab`). A channel that cannot be brought back is left out
-with a line in the log; a tab left with nothing is not opened.
+(`Workspace.fill_new_tab`). A channel or set that cannot be brought back stays
+in the tab's Graph recipe as missing, a line in the log says why, and the tab
+opens all the same (dock §1.413 b.4).
 
-One fact about a dock lives here instead of as an attribute written onto the
-widget, the *restored spec*: the whole saved `TabSpec` the tab was rebuilt from,
-kept while the tab is still landing -- so a Save made meanwhile writes what
-has not landed yet too.
+A Save writes each tab's Graph recipe (`GraphDock.graph_recipe`, dock §1.413),
+never what has landed: a reopened tab is a tab whose Graph recipe came from
+the file, so a Save while it still lands writes what the user holds now.
 
 The names of the Tab cache files a tab's channels save are not kept here:
 `capture` takes them from the workspace's `tab_cache.TabCacheFiles`; a channel
@@ -25,12 +25,15 @@ brings its name back with its drop.
 """
 
 import weakref
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Tuple
 
 from gui.workspace.graph_dock import GraphDock
-from gui.workspace.spectrogram_dock import SpectrogramDock
-from orchestration.open_tabs import build_channel_drop_descriptor, build_channel_trace_specs, build_tab_spec
-from session.open_tabs import RestoreTab, TabSpec, TraceSpec, build_restore_plan
+from orchestration.open_tabs import (
+    build_channel_drop_descriptor, build_channel_trace_specs, build_returned_channel_drops, build_tab_spec,
+)
+from session.open_tabs import (
+    RestoreTab, TabSpec, TraceSpec, build_recipe_channel, build_restore_plan, build_unresolved_recipe_channel,
+)
 from view_models.tab_label import build_tab_source
 
 
@@ -42,18 +45,17 @@ _REOPENING = "__reopening__"
 class OpenTabs:
     def __init__(self, workspace):
         self._ws = workspace
-        # Weak, so a closed dock takes its state with it.
-        self._restored_specs: "weakref.WeakKeyDictionary[Any, TabSpec]" = weakref.WeakKeyDictionary()
+        # Reopened tabs still landing, whose Filter panel rounds decide nothing
+        # yet. Weak, so a closed dock leaves it.
+        self._landing: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
-    def restored_spec(self, dock) -> Optional[TabSpec]:
-        return self._restored_specs.get(dock)
-
-    def forget_restored(self, dock) -> bool:
+    def settle_reopened(self, dock) -> bool:
         """A reopened tab has landed everything it was given back, or closed:
-        from now on a Save writes what it holds, and the Filter panel's rounds
-        for it decide again. True when `dock` was still landing."""
-        if self._restored_specs.pop(dock, None) is None:
+        the Filter panel's rounds for it decide again. True when
+        `dock` was still landing."""
+        if dock not in self._landing:
             return False
+        self._landing.discard(dock)
         store = self._filter_store()
         if store is not None:
             store.release_landed(dock.dock_id)
@@ -65,21 +67,23 @@ class OpenTabs:
 
     # ---- capture ---------------------------------------------------------
     def _traces(self, dock) -> List[TraceSpec]:
-        """The live channels of `dock` in legend order, each with its recipe,
-        Tab cache file and pens (#1062) -- a graph's curves and a spectrogram's
-        channels alike, the tacho the user dropped onto one included (#1063)."""
-        holder = dock.curves if isinstance(dock, GraphDock) else dock.spectrogram
-        context = self._ws.app_context
-        return build_channel_trace_specs(holder, context.pool.loaded_runs,
-                                         context.project_session.source_location,
-                                         self._ws.tab_cache_files.dropped_channel_names(dock.dock_id))
+        """The channels of `dock`'s Graph recipe in legend order, each with its
+        recipe, Tab cache file and pens (#1062) -- a graph's curves and a
+        spectrogram's channels alike, the tacho the user dropped onto one
+        included (#1063). A channel not landed yet names the Tab cache file
+        it was saved with; a landed one the file `TabCacheFiles` names."""
+        context, recipe = self._ws.app_context, dock.graph_recipe
+        names = {channel.key: channel.tab_cache_file for channel in recipe.channels if channel.tab_cache_file}
+        names.update(self._ws.tab_cache_files.dropped_channel_names(dock.dock_id))
+        return build_channel_trace_specs(recipe, context.pool.loaded_runs,
+                                         context.project_session.source_location, names)
 
     def capture(self) -> List[Dict[str, Any]]:
         """
         The workspace's tabs -> one `TabSpec` dict per live analytical dock, in
-        tab order. The startup placeholder is excluded on purpose (session
-        persistence plan, "out of scope"); so is a tab that holds no channel
-        and no result set.
+        tab order: its Graph recipe, landed or not (dock §1.413). The startup
+        placeholder is excluded on purpose (session persistence plan, "out of
+        scope"); so is a tab whose recipe holds no channel and no result set.
         """
         ws = self._ws
         placeholder = ws.placeholder_graph
@@ -89,35 +93,76 @@ class OpenTabs:
             dock = ws.tabs.widget(idx)
             if dock is placeholder:
                 continue
-            if not isinstance(dock, (GraphDock, SpectrogramDock)):
+            if not isinstance(dock, GraphDock):
                 continue
-            is_graph = isinstance(dock, GraphDock)
-            restored = self.restored_spec(dock)
             spec = build_tab_spec(
                 analysis_kind=dock.analysis_kind,
                 dock_id=dock.dock_id,
                 traces=self._traces(dock),
-                restored=restored,
-                # Until a reopened tab has landed, its saved channels and
-                # result sets are not all on the dock (#384).
-                awaiting=restored is not None,
-                # A set whose read is still queued is saved too -- a Refresh
-                # puts every loaded set back in that state for a moment (#427).
-                loaded_result_set_ids=(
-                    sorted(dock.curves.loaded_or_pending_result_set_ids) if is_graph else []
-                ),
+                loaded_result_set_ids=list(dock.graph_recipe.result_set_ids),
+                shown_set_spectrogram=dock.content.result_sets.shown_set_spectrogram,
                 filter_selections=(
                     panel.selection_store.export_local_selections_for_dock(dock.dock_id)
                     if panel is not None else {}
                 ),
                 evaluation_config=dock.evaluation_config,
                 custom_label=dock.custom_tab_label,
-                legend_config=dock.curves.legend_config if is_graph else None,
+                legend_config=dock.content.legend_config,
                 auto_refresh_quiet=dock.auto_refresh_quiet,
             )
             if spec is not None:
                 specs.append(spec.to_dict())
         return specs
+
+    # ---- missing channels come back --------------------------------------
+    def bring_back(self, paths) -> None:
+        """Files of the Data Pool are readable again: every open graph drops
+        the missing channels of its Graph recipe those files hold again, at
+        their places and with their recipes, pens and Tab cache files (dock
+        §1.413 b.4). Such a drop is a restore: it marks nothing changed, and
+        a channel whose compute fails again stays missing. A disk back may
+        hold the project's result sets too: the workspace's
+        `MissingResultSetCheck` looks for what the tabs miss of them."""
+        ws = self._ws
+        context = ws.app_context
+        for dock in self._graph_docks():
+            recipe = dock.graph_recipe
+            drops = build_returned_channel_drops(recipe, dock.accounted_channels(), context.pool.loaded_runs,
+                                                 context.project_session.source_location, paths)
+            if not drops:
+                continue
+            for key, descriptor in drops:
+                recipe.replace_channel(key, build_recipe_channel(descriptor))
+            ws.route_channel_drop(dock, [descriptor for _key, descriptor in drops])
+        ws.missing_result_set_check.start()
+
+    # ---- missing result sets come back -----------------------------------
+    def missing_result_sets(self) -> Dict[str, Tuple[str, ...]]:
+        """Each open graph's result sets its Graph recipe holds that have
+        neither landed nor are being read (dock id -> ids): what its legend
+        shows as missing."""
+        return {dock.dock_id: tuple(dock.missing_result_sets())
+                for dock in self._graph_docks() if dock.missing_result_sets()}
+
+    def bring_back_result_sets(self, dock_id: str, ids) -> bool:
+        """The files of the result sets ``ids`` the tab ``dock_id`` misses are
+        back: those it still misses are read onto it the way a check in the
+        Result Pool reads them, the curve-limit question included (dock
+        §1.413 b.4). Such a read is a restore: it marks nothing changed, and
+        a set whose read fails again stays missing. False when the user
+        declined the question."""
+        dock = self._ws.find_dock_by_id(dock_id)
+        handler = self._ws.result_content_handler
+        if not isinstance(dock, GraphDock) or handler is None:
+            return True
+        wanted = set(ids)
+        still_missing = [ref_id for ref_id in dock.missing_result_sets() if ref_id in wanted]
+        return handler.load_into_dock(dock, still_missing) if still_missing else True
+
+    def _graph_docks(self) -> List[GraphDock]:
+        tabs = self._ws.tabs
+        return [dock for dock in (tabs.widget(index) for index in range(tabs.count()))
+                if isinstance(dock, GraphDock)]
 
     # ---- restore ---------------------------------------------------------
     def restore(self) -> None:
@@ -175,14 +220,22 @@ class OpenTabs:
             legend_config=spec.legend_config,
             auto_refresh_quiet=spec.auto_refresh_quiet,
         )
-        # What `capture` writes for whatever has not landed yet (#384).
-        self._restored_specs[dock] = spec
+        # The tab's Graph recipe comes from the file (dock §1.413 b.2), a channel
+        # the Data Pool does not hold at its place, missing (b.4).
+        descriptors = [build_channel_drop_descriptor(c) for c in restored_tab.channels]
+        placed = [(c.place, build_recipe_channel(d)) for c, d in zip(restored_tab.channels, descriptors, strict=True)]
+        placed += [(u.place, build_unresolved_recipe_channel(u.trace, u.file_path, u.reason))
+                   for u in restored_tab.unresolved]
+        dock.graph_recipe.add_channels(channel for _place, channel in sorted(placed, key=lambda p: p[0]))
+        dock.graph_recipe.add_result_sets(spec.loaded_result_set_ids, fresh=False)
+        self._landing.add(dock)
         store = self._filter_store()
         if store is not None:
             store.hold_while_landing(dock.dock_id)
         self._import_filter(dock, spec)
-        ws.fill_new_tab(dock, [build_channel_drop_descriptor(c) for c in restored_tab.channels],
-                        result_set_ids=spec.loaded_result_set_ids)
+        if spec.shown_set_spectrogram is not None:
+            dock.content.result_sets.show_when_landed(spec.shown_set_spectrogram)
+        ws.fill_new_tab(dock, descriptors, result_set_ids=spec.loaded_result_set_ids)
 
     def _import_filter(self, dock, spec: TabSpec) -> None:
         """The tab's saved Local filter content, applied before anything lands

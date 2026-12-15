@@ -23,10 +23,10 @@ Three ideas do the work here:
   tree fills in progressively and the disk is not thrashed. Both are correct,
   and neither is a property of "background work" in general.
 
-* slot_key replaces the generation counters. Submitting a job with a slot_key
-  cancels the live job holding that slot, so the "am I still current?"
-  arithmetic happens once, here, instead of in every caller -- per-dock reads
-  included, whose slot is the dock and the task's purpose.
+* No slots and no generation counters. Whether a newer job replaces an older
+  one is the Job owner's (background-work §1.412): it cancels the older one
+  SUPERSEDED, so the "am I still current?" decision happens once, there,
+  instead of in every caller.
 
 Ownership: one QtJobRunner per MainWindowFrame, passed to controllers by
 constructor, and required wherever it is taken -- no component builds a
@@ -124,12 +124,12 @@ class QtJobRunner(QObject):
 
     def submit(self, label: str, steps: Optional[List[tuple]] = None, *,
                fn: Optional[Callable] = None, args=(), kwargs=None,
-               lane: str = "batch", slot_key: Optional[str] = None,
+               lane: str = "batch",
                max_parallel: Optional[int] = None, quiet: bool = False,
                cancel_token_keyword: Optional[str] = None,
                progress_keyword: Optional[str] = None,
                step_sizes: Optional[List[int]] = None, delay_ms: int = 0,
-               on_step=None, on_error=None, on_done=None) -> int:
+               on_step=None, on_error=None, on_done=None, on_submitted=None) -> int:
         """
         Queues a job and returns its id.
 
@@ -150,21 +150,18 @@ class QtJobRunner(QObject):
         `step_sizes` counts the job in units (channels) rather than steps --
         see JobRunner.submit.
 
-        `slot_key` makes this job supersede the live job holding that key.
-
         `delay_ms` keeps the job QUEUED that long before its first step is
-        dispatched; superseded meanwhile, it ends without running anything.
+        dispatched; cancelled meanwhile, it ends without running anything.
+
+        `on_submitted(job_id)` runs before anything of the job does.
         """
         if steps is None:
             steps = [(label, fn, args, kwargs or {})]
 
-        if slot_key is not None:
-            self.cancel_slot(slot_key)
-
         self._next_id += 1
         job_id = self._next_id
         record = JobRecord(job_id=job_id, label=label, total=len(steps), lane=lane,
-                           slot_key=slot_key, quiet=quiet)
+                           quiet=quiet)
         pool = self._pools.get(lane) or self._pools["batch"]
         width = max_parallel if max_parallel is not None else pool.maxThreadCount()
 
@@ -176,6 +173,8 @@ class QtJobRunner(QObject):
         self._records[job_id] = record
         self._order.append(job_id)
         self._trim_history()
+        if on_submitted is not None:
+            on_submitted(job_id)
 
         self.job_added.emit(job_id)
 
@@ -296,25 +295,24 @@ class QtJobRunner(QObject):
 
     # ---- cancellation and queries -------------------------------------
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: int, state: JobState = JobState.CANCELLED) -> None:
         """
-        Abandons a job. Steps already in flight are allowed to finish (their
+        Abandons a job, ending it `state`. Steps already in flight are allowed to finish (their
         results are dropped); nothing further is dispatched. A step that takes
         a CancelToken can also stop mid-way.
         """
         job = self._jobs.get(job_id)
         if job is None:
             return
-        job.cancel()
+        job.cancel(stopped_as=state)
         self.job_changed.emit(job_id)
         if job.in_flight == 0:
             self._finish(job, job.stopped_state)
 
-    def cancel_slot(self, slot_key: str) -> None:
-        for job_id, job in list(self._jobs.items()):
-            if job.record.slot_key == slot_key:
-                job.cancel(superseded=True)
-                self.cancel(job_id)
+    def is_stopping(self, job_id: int) -> bool:
+        """Whether the live job `job_id` was cancelled and waits for its step in flight."""
+        job = self._jobs.get(job_id)
+        return job is not None and job.cancel_token.is_cancelled and job.record.is_running
 
     def cancel_all(self) -> None:
         for job_id in list(self._jobs):

@@ -6,12 +6,12 @@ Ribbon tab for the 2D tracked waterfall.
 
 Left to right: Refresh, then RibbonGroups -- Spectrum, Tacho Tracking (the
 tab's TrackingSweepFields), View, Options -- then Batch, then Help.
-Generates a SpectrogramConfig DTO for the DSP backend.
+Bound to the Current DSP parameters (RibbonDspTab), which compose its
+SpectrogramConfig for the DSP backend.
 """
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout
 
-from core.dsp_configs import SpectrogramConfig
 from gui.ribbon.ribbon_dsp_tab import RibbonDspTab
 from gui.ribbon.ribbon_widgets import (
     RibbonGroup, build_tab_layout, make_auto_refresh_check, make_refresh_button, stack_buttons, vertical_separator
@@ -22,7 +22,7 @@ from view_models.analysis_kinds import ANALYSIS_SPECTROGRAM
 
 class TabAccSpectrogram(RibbonDspTab):
     sig_display_settings_changed = Signal()
-    # cb_remove_dc is the last widget get_dsp_config() reads to be built.
+    # cb_remove_dc is the last widget built.
     _settings_attr = "spectrogram_settings"
     _ready_widget_name = "cb_remove_dc"
     _analysis_kind = ANALYSIS_SPECTROGRAM
@@ -58,7 +58,7 @@ class TabAccSpectrogram(RibbonDspTab):
         layout.addWidget(vertical_separator())
 
         # -- Tacho Tracking --
-        layout.addWidget(self._build_tracking_sweep("spec2d").group)
+        layout.addWidget(self._build_tracking_sweep().group)
         layout.addWidget(vertical_separator())
 
         # -- View --
@@ -93,16 +93,3 @@ class TabAccSpectrogram(RibbonDspTab):
         build_tab_layout(self, layout, "2d_spectrogram")
 
         self._push_dsp_config()
-
-    def get_dsp_config(self) -> SpectrogramConfig:
-        """Translates UI selections into standard DTOs for the DSP layer."""
-        return SpectrogramConfig(
-            fft_size=self._resolve_choice_value("fft_size", self.combo_fft_size),
-            window_type=self._resolve_choice_value("window_type", self.combo_window_type),
-            amplitude_mode=self._resolve_choice_value("amplitude_mode", self.combo_amplitude_mode),
-            spectrum_format=self._resolve_choice_value("spectrum_format", self.combo_spectrum_format),
-            remove_dc=self.cb_remove_dc.isChecked(),
-            color_scale=self._resolve_choice_value("color_scale", self.combo_color_scale),
-            **self.tracking_sweep.resolve_config_fields(),
-        )
-

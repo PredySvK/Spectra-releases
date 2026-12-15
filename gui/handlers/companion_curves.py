@@ -8,7 +8,7 @@ from orchestration.dock_tasks import PURPOSE_CURVES
 
 
 def _curve_identities(dock):
-    model = dock.curves.model
+    model = dock.content.model
     return {
         identity
         for trace in (model.traces if model else [])

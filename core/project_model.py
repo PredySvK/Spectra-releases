@@ -21,7 +21,7 @@ in English.
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Container, Dict, List, Optional, Set, Tuple
 import os.path
 import uuid
 
@@ -317,7 +317,7 @@ class FilterSelection:
     checked_metadata_values: Dict[str, Set[str]] = field(default_factory=dict)
     # Built-in Identity facets other than Channel (Direction, Channel type, File
     # name, Data Pool label, Result set): column key (core.filter_card_config
-    # COLUMN_*) -> checked string values. Gated the §1.29 "offered ∧ unchecked
+    # COLUMN_*) -> checked string values. Gated the §1.56 "offered ∧ unchecked
     # ⇒ hide" way, same as Channel -- they are Identity columns like it, not
     # metadata (whose empty selection imposes nothing). See ARCHITECTURE_DECISIONS
     # §1.33.
@@ -331,7 +331,7 @@ class FilterSelection:
     # go (#349). Compared float-tolerantly (signatures_match), never with `in`.
     checked_parameter_set_signatures: Set[Tuple] = field(default_factory=set)
     # Result Kind facet (plan F4): which core.block_kinds kinds a Local dock's
-    # own traces are allowed to show, gated the same §1.29 way as Channel/Order
+    # own traces are allowed to show, gated the same §1.56 way as Channel/Order
     # rather than Metadata/Parameter Set's "empty means no constraint".
     checked_result_kinds: Set[str] = field(default_factory=set)
     # Numeric/date facets: field key -> (lo, hi)
@@ -344,7 +344,7 @@ class FilterSelection:
     # value-less traces stay visible. A token is a GATING_FACETS family name for
     # the scalar families (`order`, `result_kind`, `parameter_set`) and the
     # column key for the keyed ones (Identity columns, metadata fields). Gated
-    # the same §1.29 way as every other value -- offered and unchecked hides the
+    # the same §1.56 way as every other value -- offered and unchecked hides the
     # value-less trace; unchecking "(Empty)" in Order is what finally hides a
     # time record on a mixed dock.
     checked_empty_buckets: Set[str] = field(default_factory=set)
@@ -367,8 +367,8 @@ class FilterProfile:
     went with it) is gone.
 
     `builtin` marks the two fixed tabs ("Global filter", "Local filter") that
-    FilterPanel always creates and that cannot be deleted or have their scope
-    flipped -- see FilterPanel._add_profile.
+    session.trace_filter.FilterCards always creates and that cannot be deleted
+    or have their scope flipped.
 
     `owner_dock_id` is set only on a custom "local" profile and drives only
     which dock's tab bar shows its tab -- see ARCHITECTURE_DECISIONS §1.37 for
@@ -376,7 +376,7 @@ class FilterProfile:
 
     Stored as identity dicts in `NVHProject.filter_profiles` (a Work field,
     ADR §1.170), round-tripped through
-    `session.trace_filter.FilterProfileRegistry.serialize_profile_identities`/
+    `session.trace_filter.FilterCards.serialize_profile_identities`/
     `restore_profile_identities` -- selections live elsewhere, see that
     module's docstring.
     """
@@ -630,6 +630,18 @@ class NVHProject:
         else:
             self.filter_cards[self.filter_cards.index(existing)] = card
         return card
+
+    def retain_filter_cards(self, card_ids: Container[str]) -> bool:
+        """
+        Forgets the configuration of every card whose id is not in `card_ids`
+        -- a card that no longer exists must not keep handing its Default pins
+        to every new graph (#1153). Returns whether anything was dropped.
+        """
+        kept = [card for card in self.filter_cards if card.id in card_ids]
+        if len(kept) == len(self.filter_cards):
+            return False
+        self.filter_cards = kept
+        return True
 
     def touch(self) -> None:
         self.modified_utc = utc_now()

@@ -1,12 +1,14 @@
 """Pure Python tab search filtering logic (#848)."""
 
 from dataclasses import dataclass
-from typing import Iterable, List
+from typing import Any, Iterable, List
 
 
 @dataclass(frozen=True)
 class TabSearchEntry:
-    index: int
+    """One open graph tab as the tab-list search shows it; `tab` is its
+    identity, never its position, which shifts when another tab closes (AS02)."""
+    tab: Any
     title: str
     tooltip: str = ""
     is_active: bool = False

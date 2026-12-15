@@ -20,7 +20,7 @@ from core.project_model import NVHProject
 from io_modules.project_folder import ProjectFolderListing
 from io_modules.project_store import (
     CACHE_DIR_NAME, adopt_untitled_scan_caches, cache_folder, names_a_cache_subfolder,
-    project_files_in, project_folder, scan_cache_folder, tab_cache_folder)
+    project_files_in, project_folder, project_identity, scan_cache_folder, tab_cache_folder)
 from io_modules.tab_cache import resolve_tab_cache_path
 
 if TYPE_CHECKING:
@@ -245,11 +245,15 @@ class ProjectFolderMixin:
                 or listing.label_taken(label))
 
     def _moves_folder(self, new_path: str) -> bool:
-        """Whether saving to `new_path` leaves the folder the cache lives in."""
+        """
+        Whether saving to `new_path` leaves the folder the cache lives in --
+        compared as project identities, so the same folder reached through
+        a mapped drive or a symlink is not a move (#1144).
+        """
         if not self._path:
             return False
-        return (os.path.normcase(project_folder(self._path))
-                != os.path.normcase(project_folder(new_path)))
+        return (project_identity(project_folder(self._path))
+                != project_identity(project_folder(new_path)))
 
     def _apply_project_folder_copy(self, new_path: str,
                                plan: Optional[ProjectFolderCopy]) -> List:
@@ -292,9 +296,10 @@ class ProjectFolderMixin:
         """
         One folder holds one project: projects in a folder share
         its `cache/`, so a second one would read and overwrite the first's
-        results. Saving over the open project's own file is just a save.
+        results. Saving over the open project's own file -- however the path
+        to it is spelled (#1144) -- is just a save.
         """
-        if self._path and os.path.normcase(self._path) == os.path.normcase(new_path):
+        if self._path and project_identity(self._path) == project_identity(new_path):
             return
         folder = project_folder(new_path)
         existing = project_files_in(folder)

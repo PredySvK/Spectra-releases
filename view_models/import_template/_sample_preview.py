@@ -115,6 +115,17 @@ def resolve_sample_label(path: str, sheet: str) -> str:
     return stem if sheet == stem else f"{stem} › {sheet}"
 
 
+def resolve_listed_sheets(preview: Optional[SamplePreview]) -> Tuple[str, ...]:
+    """
+    The sheets a "listed" sheet rule starts with when it lists none yet: the
+    ones `preview` reads (a sheet without the heading row is not), in sample
+    order, each name once; none without a preview.
+    """
+    if preview is None:
+        return ()
+    return tuple(dict.fromkeys(sheet.sheet for sheet in preview.sheets if not sheet.skipped))
+
+
 def _cells(rows: Sequence[tuple]) -> Tuple[Tuple[str, ...], ...]:
     shown = rows[:PREVIEW_ROWS]
     width = max((len(row) for row in shown), default=0)

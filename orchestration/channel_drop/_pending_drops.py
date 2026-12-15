@@ -49,3 +49,8 @@ class PendingDrops:
     def recomputing(self) -> Set[tuple]:
         """The ``drop_key`` of every channel a recompute is in flight for."""
         return set(self._recomputes)
+
+    def computing_channels(self) -> Set[tuple]:
+        """The ``drop_key`` of every channel any claim -- a new drop, a
+        companion's orders or a recompute -- still computes."""
+        return {key[:2] for key in self._claims} | set(self._recomputes)

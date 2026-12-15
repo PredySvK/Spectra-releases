@@ -255,6 +255,20 @@ def resolve_block_params(block_type: str, params: Mapping[str, Any]) -> Dict[str
     return {key: value for key, value in params.items() if key not in display_only}
 
 
+def resolve_unread_ports(workflow_block: WorkflowBlock) -> Set[str]:
+    """
+    The bound ports `workflow_block`'s computation ignores under its own params:
+    the optional tacho of a block tracking against time (Free Run), which
+    `compute_spectrogram` and `compute_overall_level` never read. A runner need
+    not read a channel for such a port -- a live compute and a drop do not.
+    """
+    spec = spec_for(workflow_block.block_type)
+    params = {**_config_defaults(spec.config_cls), **workflow_block.params}
+    if params.get("tracking_mode") != "time":
+        return set()
+    return {port.name for port in spec.extra_ports if port.name == _TACHO_PORT and port.optional}
+
+
 def build_workflow_with_tacho_cleaning(workflow: Workflow, tacho_cleaning: TachoCleaning) -> Workflow:
     """
     `workflow` with the Tacho cleaning from Settings in every block whose

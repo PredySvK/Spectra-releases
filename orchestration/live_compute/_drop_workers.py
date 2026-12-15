@@ -7,7 +7,7 @@ from core.block_kinds import KIND_ORDER_CUT, KIND_OVERALL_LEVEL, KIND_SPECTROGRA
 from core.channel_drop import TAB_CACHE_KEY, TACHO_KEY
 from io_modules.data_accessor import DataAccessor
 from orchestration.live_compute._cache_hit import build_curve_subject
-from orchestration.live_compute._file_tracking import FileTracking
+from orchestration.live_compute._file_tracking import FileTracking, order_by_file
 from orchestration.live_compute._live_result import (
     LiveFailure, LiveRequest, run_live_compute,
 )
@@ -53,9 +53,9 @@ def read_simple_drops(prepared, spectrum_config, finder=None, progress_fn=None, 
     restored channel finds in its Tab cache file (`restore`).
 
     Returns `(rendered, log_lines)`; a row is `(desc, data_block,
-    spectrum_result)` -- `data_block` the raw channel read (None for a hit),
-    `spectrum_result` the spectrum's `LiveResult`, None without a
-    `spectrum_config`.
+    spectrum_result)` -- without a `spectrum_config` `data_block` is the raw
+    channel read and `spectrum_result` None; with one `data_block` is None and
+    `spectrum_result` the spectrum's `LiveResult`.
     """
     rendered, log_lines = [], []
     for position, (desc, mock_run, mock_meta) in enumerate(prepared):
@@ -78,7 +78,7 @@ def read_simple_drops(prepared, spectrum_config, finder=None, progress_fn=None, 
             if isinstance(result, LiveFailure):
                 failure = result.message
             else:
-                rendered.append((desc, result.vib_block, result))
+                rendered.append((desc, None, result))
         if failure is not None:
             log_lines.append(
                 f"ERROR: Dropped channel processing failed for "
@@ -87,30 +87,28 @@ def read_simple_drops(prepared, spectrum_config, finder=None, progress_fn=None, 
     return rendered, log_lines
 
 
-def run_order_drops(prepared, finder, config, held_tachos=None, shared_scratch=None,
+def run_order_drops(prepared, finder, config, shared_scratch=None,
                     with_overall_level=False, progress_fn=None, *,
                     restore: Optional[DropRestore] = None):
     """
     The order cuts of one dropped batch, one `run_live_compute` per channel.
     `with_overall_level` adds each channel's Overall Level and Residual
     curves -- and then nothing comes from the cache (ADR §1.141 point 10,
-    decided inside `run_live_compute`). `held_tachos` and `shared_scratch`
-    are what the tab already read and built (`FileTracking`).
+    decided inside `run_live_compute`). `shared_scratch` is the workspace's
+    TrackingPlan bag (`FileTracking`).
     """
-    return _run_live_drops(prepared, finder, config, KIND_ORDER_CUT, held_tachos, shared_scratch,
+    return _run_live_drops(prepared, finder, config, KIND_ORDER_CUT, shared_scratch,
                            progress_fn, with_overall_level=with_overall_level, restore=restore)
 
 
-def run_overall_level_drops(prepared, finder, config, held_tachos=None, shared_scratch=None,
+def run_overall_level_drops(prepared, finder, config, shared_scratch=None,
                             progress_fn=None, *, restore: Optional[DropRestore] = None):
     """The Overall Level of one dropped batch, one `run_live_compute` per channel."""
-    if config.tracking_mode == "time":
-        held_tachos = None
-    return _run_live_drops(prepared, finder, config, KIND_OVERALL_LEVEL, held_tachos, shared_scratch,
+    return _run_live_drops(prepared, finder, config, KIND_OVERALL_LEVEL, shared_scratch,
                            progress_fn, restore=restore)
 
 
-def _run_live_drops(prepared, finder, config, block_kind, held_tachos, shared_scratch,
+def _run_live_drops(prepared, finder, config, block_kind, shared_scratch,
                     progress_fn, with_overall_level=False, restore: Optional[DropRestore] = None):
     """
     `(rendered, log_lines)`: a `(desc, channel_name, LiveResult)` row per
@@ -119,9 +117,11 @@ def _run_live_drops(prepared, finder, config, block_kind, held_tachos, shared_sc
     `ProjectSession.cache_finder` callable, None to skip the cache; `restore`
     is what restored channels read first (their Tab cache files).
     """
-    rendered, log_lines = [], []
-    tracking = FileTracking(held_tachos, shared_scratch)
-    for position, (desc, ch_name, mock_run, mock_meta, tacho_meta) in enumerate(prepared):
+    paths = [row[2].file_path for row in prepared]
+    tracking = FileTracking(paths, shared_scratch)
+    landed, log_lines = {}, []
+    for position, index in enumerate(order_by_file(paths)):
+        desc, ch_name, mock_run, mock_meta, tacho_meta = prepared[index]
         # Channels finished so far; the last is counted when the task returns.
         if progress_fn is not None and position:
             progress_fn(position, len(prepared))
@@ -134,11 +134,11 @@ def _run_live_drops(prepared, finder, config, block_kind, held_tachos, shared_sc
         if isinstance(result, LiveFailure):
             log_lines.append(f"ERROR: Dropped channel processing failed for {ch_name}: {result.message}")
             continue
-        rendered.append((desc, ch_name, result))
-    return rendered, log_lines
+        landed[index] = (desc, ch_name, result)
+    return [landed[index] for index in sorted(landed)], log_lines
 
 
-def run_spectrogram_drops(prepared, finder, config, held_tachos=None, shared_scratch=None,
+def run_spectrogram_drops(prepared, finder, config, shared_scratch=None,
                           progress_fn=None, *, restore: Optional[DropRestore] = None):
     """
     The spectrogram of each channel of one drop, read and computed in this one
@@ -146,19 +146,20 @@ def run_spectrogram_drops(prepared, finder, config, held_tachos=None, shared_scr
     channel_name, run_index, channel_meta, tacho_meta, tacho_block)`.
 
     A channel tracked against its file's own tacho goes as on every tracked
-    lane: `held_tachos` and `shared_scratch` are what the tab already read and
-    built (`FileTracking`), and the result-set cache is asked (`finder`). One
+    lane: `shared_scratch` is the workspace's TrackingPlan bag
+    (`FileTracking`), and the result-set cache is asked (`finder`). One
     the user dropped a tacho onto (`TACHO_KEY`) is tracked against that one --
     `tacho_meta` names it, `tacho_block` is it as the tab already read it, None
     to read it -- and never asks the cache, whose waterfall was tracked
-    against the tacho its batch chose (dock-tasks §1.168). In Time mode no tacho is
+    against the tacho its batch chose (dock-tasks §1.167). In Time mode no tacho is
     read at all.
     """
-    if config.tracking_mode == "time":
-        held_tachos = None
-    rendered, log_lines = [], []
-    tracking = FileTracking(held_tachos, shared_scratch)
-    for position, (desc, ch_name, run_index, channel_meta, tacho_meta, tacho_block) in enumerate(prepared):
+    paths = [row[2].file_path for row in prepared]
+    tracking = FileTracking([row[2].file_path for row in prepared if not row[0].get(TACHO_KEY)],
+                            shared_scratch)
+    landed, log_lines = {}, []
+    for position, index in enumerate(order_by_file(paths)):
+        desc, ch_name, run_index, channel_meta, tacho_meta, tacho_block = prepared[index]
         # Channels finished so far; the last is counted when the task returns.
         if progress_fn is not None and position:
             progress_fn(position, len(prepared))
@@ -173,5 +174,5 @@ def run_spectrogram_drops(prepared, finder, config, held_tachos=None, shared_scr
         if isinstance(result, LiveFailure):
             log_lines.append(f"ERROR: Dropped channel processing failed for {ch_name}: {result.message}")
             continue
-        rendered.append((desc, ch_name, result))
-    return rendered, log_lines
+        landed[index] = (desc, ch_name, result)
+    return [landed[index] for index in sorted(landed)], log_lines

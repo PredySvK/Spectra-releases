@@ -28,7 +28,7 @@ from selection.measurement_selection import (
 )
 from selection.source_facets import all_pool_sources
 from selection.trace_filter import (
-    CardCardinalities, ResolvedFacets, build_column_for_key, resolve_card_cardinalities,
+    CardCardinalities, FacetUniverse, ResolvedFacets, build_column_for_key, resolve_card_cardinalities,
     resolve_panel_facets, write_checks,
 )
 from session.trace_filter import FilterSelectionStore
@@ -84,18 +84,21 @@ class MeasurementSelectionDraft:
         go through one render round, so a newly shown column starts checked and
         the checks already made stay."""
         self.card = card
-        facets = resolve_panel_facets(
-            "global", card, self._schema, project=self._project,
-            pool_sources=self.pool_sources, focused_identities=[], open_dock_identities=[])
+        facets = resolve_panel_facets(self._facet_universe(), card)
         self.facets = resolve_selection_facets(facets)
         self.store.resolve_render(*self.selection_key, self.facets)
 
     def resolve_cardinalities(self) -> CardCardinalities:
         """The "(N)" counts Configure shows, in the editor's shape (Channel by base name)."""
-        counts = resolve_card_cardinalities(
-            "global", self._schema, project=self._project, pool_sources=self.pool_sources,
-            focused_identities=[], open_dock_identities=[])
-        return resolve_selection_cardinalities(counts, self.pool_sources)
+        universe = self._facet_universe()
+        return resolve_selection_cardinalities(resolve_card_cardinalities(universe), universe)
+
+    def _facet_universe(self) -> FacetUniverse:
+        """The editor's Facet universe: a Global card's, with no graph open --
+        a Measurement selection picks measurements, not drawn curves."""
+        return FacetUniverse("global", self._schema, project=self._project,
+                             pool_sources=self.pool_sources, focused_identities=[],
+                             open_dock_identities=[])
 
     def resolve_selection(self) -> MeasurementSelection:
         """The rule the current checkmarks describe, under the draft's name.

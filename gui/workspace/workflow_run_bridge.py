@@ -53,13 +53,15 @@ class _FinishedCallback:
 class WorkflowRunBridge:
     """One job with one step per source file."""
 
-    def __init__(self, app_context, job_runner):
+    def __init__(self, app_context, project_jobs):
         self.app_context = app_context
-        self.job_runner = job_runner
+        # The window's ProjectJobOwner: a Batch run runs under the project
+        # open when it starts (background-work §1.412).
+        self.project_jobs = project_jobs
         # (label, was_anything_written)
         self.run_finished = _FinishedCallback()
         self._waiting_listeners: List[Callable[[], None]] = []
-        self._batch_runs = BatchRuns(job_runner, on_message=self._log, on_finished=self._on_finished,
+        self._batch_runs = BatchRuns(lambda: self.project_jobs.current, on_message=self._log, on_finished=self._on_finished,
                                      on_waiting_changed=self._on_waiting_changed)
 
     def build_chain_batches(self, chains: tuple[WorkflowChainPlan, ...]) -> tuple[WorkflowChainBatch, ...]:
@@ -129,7 +131,8 @@ class WorkflowRunBridge:
         context = self.app_context
         self._batch_runs.start(
             chains, context.project_session, wait=wait,
-            compression=getattr(context, "result_cache_compression", None), on_started=on_started,
+            compression=getattr(context, "result_cache_compression", None),
+            cache_lookup=bool(getattr(context, "use_result_cache_lookup", False)), on_started=on_started,
             on_finished=None if on_finished is None else (
                 lambda outcome: on_finished(outcome.label, outcome.written)),
         )

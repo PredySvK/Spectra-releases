@@ -10,7 +10,7 @@ from core.cursor_config import (
 )
 from core.units import UnitPreferences
 from view_models.display_prefix import resolve_number_format
-from view_models.plot import Trace, format_display_unit, resolve_ordinate_quantity
+from view_models.plot import AxisFrame, Trace, format_display_unit, resolve_ordinate_quantity, resolve_trace_axis
 
 from ._hit_test import CursorPoint
 from ._spectrogram import SpectrogramPoint
@@ -28,6 +28,7 @@ def build_cursor_box_lines(
     x_unit: str = "",
     x_quantity: str = "",
     two_axes: bool = False,
+    axis_frame: AxisFrame = AxisFrame(),
     metadata: Mapping[str, Tuple[str, str]] = _NO_METADATA,
     prefs: UnitPreferences | None = None,
 ) -> List[Tuple[str, str]]:
@@ -62,7 +63,7 @@ def build_cursor_box_lines(
             lines.append(("X", text(point.x, x_unit, quantity=x_quantity)))
             continue
         line = build_curve_field(
-            point.trace, key, point.y, two_axes=two_axes, metadata=metadata, prefs=prefs)
+            point.trace, key, point.y, two_axes=two_axes, axis_frame=axis_frame, metadata=metadata, prefs=prefs)
         if line is not None:
             lines.append(line)
     return lines
@@ -74,6 +75,7 @@ def build_curve_field(
     y: float,
     *,
     two_axes: bool = False,
+    axis_frame: AxisFrame = AxisFrame(),
     metadata: Mapping[str, Tuple[str, str]] = _NO_METADATA,
     prefs: UnitPreferences | None = None,
 ) -> Optional[Tuple[str, str]]:
@@ -85,9 +87,10 @@ def build_curve_field(
     ``metadata`` (read_curve_metadata); None for a field the curve has no value
     for and for X and Z, which belong to the graph, not the curve.
     """
+    # The Axis frame decides the drawn axis, including curves over a Shown spectrogram.
     if key == FIELD_Y:
         unit = format_display_unit(trace.unit)
-        label = "Y (Secondary)" if two_axes and trace.axis == "secondary" else "Y"
+        label = "Y (Secondary)" if two_axes and resolve_trace_axis(trace, axis_frame) == "secondary" else "Y"
         number_format = resolve_number_format(
             unit, prefs, quantity=resolve_ordinate_quantity(trace), db=unit == "dB")
         return label, number_format.format_with_unit(y)

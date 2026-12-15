@@ -6,7 +6,7 @@ Where in a record an analysis block is cut, and the speed trace that decides it.
 
 `clean_rpm_profile` is Tacho cleaning: it turns a raw tacho, on its own rate,
 into a usable speed trace; `compute_interpolated_rpm` (Tacho interpolation,
-ADR §1.306) carries it onto the channel's time axis. `build_tracking_plan` takes
+ADR §1.211) carries it onto the channel's time axis. `build_tracking_plan` takes
 that trace and places the
 sample indices a spectrum is computed at -- every N seconds (time mode) or
 every N rpm on the way up or down a sweep (rpm mode). The trigger search behind
@@ -419,7 +419,7 @@ def build_tracking_plan(
 
     `sweep` is taken as `resolve_tracking_sweep` gave it: its mode and, in
     rpm mode, its direction are checked, not normalised (a time sweep has
-    none, ADR §1.302), and its Tacho cleaning is used as is
+    none, ADR §1.208), and its Tacho cleaning is used as is
    . The plan keeps this very sweep, even when a missing tacho
     runs it in time mode.
 
@@ -436,8 +436,7 @@ def build_tracking_plan(
     every step, so the grid is not on multiples of the step. Rpm
     mode ignores them.
 
-    `sweep.tacho_cleaning` is what `speed_rpm` was cleaned with (ADR §1.211,
-    §1.306): it keeps a plan apart from another cleaning's, the plan does not
+    `sweep.tacho_cleaning` is what `speed_rpm` was cleaned with: it keeps a plan apart from another cleaning's, the plan does not
     clean again.
     """
     resolve_dsp_choice(sweep.mode, VALID_TRACKING_MODES, "tracking_mode")

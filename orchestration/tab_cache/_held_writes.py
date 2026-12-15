@@ -9,7 +9,8 @@ class HeldTabCacheWrite:
     """
     One Tab cache file not written yet. `name` is already the one the
     `TraceSpec` saves, so the first Save names it; `on_failed(name)`
-    is what the curve's owner does when the write later fails.
+    is what the curve's owner does when the write later fails, and
+    `on_written(path)` what it does once the file is there.
     """
     dock_id: str
     name: str
@@ -17,6 +18,7 @@ class HeldTabCacheWrite:
     blocks: Tuple[Any, ...]
     recipe: Optional[dict]
     on_failed: Optional[Callable[[str], None]] = None
+    on_written: Optional[Callable[[str], None]] = None
 
 
 class HeldTabCacheWrites:

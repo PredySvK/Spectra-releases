@@ -5,6 +5,8 @@ from decimal import Decimal
 from typing import Any, Dict, Optional, Tuple
 
 from core.dsp_configs import (
+    COLOR_SCALE_DB,
+    COLOR_SCALE_LINEAR,
     OrderTrackingConfig,
     OverallLevelConfig,
     SpectrogramConfig,
@@ -71,10 +73,6 @@ class StepRule:
     maximum: float
     decimals: int
     default: float
-
-    def clamp(self, step: float) -> float:
-        """`step` brought into [minimum, maximum]."""
-        return min(max(float(step), self.minimum), self.maximum)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -180,7 +178,7 @@ def _rpm_step(config_cls: type) -> StepRule:
                     default=_dto_default(config_cls, "step"))
 
 
-# The weight of the old average (dsp §1.303): a percent on screen as in Testlab,
+# The weight of the old average (dsp §1.283): a percent on screen as in Testlab,
 # 100 % is not offered -- the average would stay the first block for ever.
 _EXPONENTIAL_PARAMETER = NumberRule(
     minimum=0.0, maximum=99.0, decimals=0, scale=100.0, unit="%",
@@ -207,7 +205,7 @@ _REGISTER: Tuple[DspChoices, ...] = (
             _from_dto(SpectrogramConfig, "tracking_mode", _TRACKING_MODES),
             _from_dto(SpectrogramConfig, "direction", _DIRECTIONS),
             _from_dto(SpectrogramConfig, "color_scale",
-                      (("Linear", "Linear"), ("dB (Log)", "dB (Log)"))),
+                      (("Linear", COLOR_SCALE_LINEAR), ("dB (Log)", COLOR_SCALE_DB))),
         ),
         step_rules=(("rpm", _rpm_step(SpectrogramConfig)), ("time", _TIME_STEP)),
     ),

@@ -50,6 +50,7 @@ class SourceInfo:
     mtime_ns: int
     channel_names: List[str]
     excel_metadata: Dict[str, Any] = field(default_factory=dict)
+    read_by: str = ""   # the Import template fingerprint; blank without one, or in a set written before it
 
 
 class ResultCacheReader:
@@ -114,21 +115,32 @@ class ResultCacheReader:
                     for channel in (entry.get("channels") or [])
                 ],
                 excel_metadata=dict(entry.get("excel_metadata") or {}),
+                read_by=str(entry.get("read_by") or ""),
             )
             for entry in ((self._manifest or {}).get("sources") or [])
         ]
 
     # ---- reading ---------------------------------------------------------
 
-    def read_blocks(self, source_id: str, channel_name: str) -> List[StoredBlock]:
+    def read_blocks(self, source_id: str, channel_name: str,
+                    with_values: bool = True) -> List[StoredBlock]:
         """
-        Every stored block of one channel, in write order.
+        Every stored block of one channel, in write order; their headers only
+        with `with_values=False`.
 
         Raises KeyError when the source or channel is not in this set -- the
         signal the callers already treat as "skip this one".
         """
         group = self._shard(source_id)[layout.channel_group_key(channel_name)]
-        return block_io.read_channel_blocks(group)
+        return block_io.read_channel_blocks(group, with_values)
+
+    def read_extent(self, source_id: str, channel_name: str) -> block_io.ChannelExtent:
+        """
+        One channel's blocks without their values: Channel type, axis ends and
+        value units. Raises KeyError as `read_blocks` does.
+        """
+        group = self._shard(source_id)[layout.channel_group_key(channel_name)]
+        return block_io.read_channel_extent(group)
 
     def _shard(self, source_id: str) -> h5py.File:
         shard = self._shards.get(source_id)

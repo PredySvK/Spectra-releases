@@ -2,20 +2,21 @@
 Project-wide lookups a Trace needs to be resolved into a TraceIdentity.
 
 Pure function (no Qt, no AppContext): reads the open project once, so every
-caller of `identity_for_trace` builds identities from the same inputs.
+caller of `identity_for_item` builds identities from the same inputs.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from core.project_model import SourceEntry
+from view_models.curve_metadata import build_curve_metadata
 
 
 @dataclass(frozen=True)
 class IdentityContext:
     """
-    What `identity_for_trace` and the curve-identity builders read off the
+    What `identity_for_item` and the curve-identity builders read off the
     project: measurements by path, Result set labels (without them the Result
     set Identity facet stays None, §1.33).
     """
@@ -44,3 +45,17 @@ def resolve_curve_metadata_sources(
     if session is None or pool is None:
         return None
     return pool.schema().master, build_identity_context(session)
+
+
+def build_curve_metadata_records(session: Optional[Any], pool: Optional[Any],
+                                 traces: Sequence[Any]) -> List[Dict[str, Any]]:
+    """One Curve metadata record per trace, read through the open project's
+    lookups (`resolve_curve_metadata_sources`) -- what a graph's legend names
+    its curves by, a graph tab's and an exported graph's alike; an empty record
+    each with no project. In memory only, no disk."""
+    sources = resolve_curve_metadata_sources(session, pool)
+    if sources is None:
+        return [{} for _ in traces]
+    schema, identity_context = sources
+    return build_curve_metadata(
+        traces, identity_context.sources_by_path, identity_context.result_set_labels, schema)

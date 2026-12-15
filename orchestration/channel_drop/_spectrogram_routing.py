@@ -25,23 +25,24 @@ class SpectrogramDropPlan:
 def plan_spectrogram_drop(
     dropped: Sequence[tuple[dict, bool]],
     held: Sequence[Mapping],
-    capacity: Optional[int],
+    shown: Optional[Mapping],
     *,
     kind_name: str,
 ) -> SpectrogramDropPlan:
     """Decide what the pooled channels ``dropped`` -- ``(descriptor, is_tacho)``
-    in drop order -- do to a spectrogram holding the channels ``held`` (their
-    descriptors, ``TACHO_KEY`` included), of an Analysis kind that holds
-    ``capacity`` channels.
+    in drop order -- do to a graph holding the spectrograms ``held`` (their
+    descriptors, ``TACHO_KEY`` included), ``shown`` the Shown one among them
+    (None when it is none of them).
 
-    - A channel the spectrogram holds (the plan marked it a recompute) is
+    - A channel the graph holds (the plan marked it a recompute) is
       computed again, with the tacho the user dropped onto it, if any.
-    - A new channel is taken, the first ``capacity`` in drop order; the rest
-      are logged. At the limit a new one replaces the oldest when it lands,
-      and a held channel it pushes out is not computed again.
+    - Every new channel is channels; each lands beside the ones held (dock
+      §1.378 b.5).
     - A tacho is one the user drops onto a channel: it rides on the new
-      channel the drop brings, else on the channels held, which are computed
-      again against it. A tacho of another file than its channel is refused.
+      channels the drop brings, else on the recomputed ones, else on the
+      Shown spectrogram's channel, computed again against it -- not on every
+      one held, whose other files would refuse it. With none shown it is
+      refused. A tacho of another file than its channel is refused.
       Onto an empty spectrogram, with no other channel in the drop, a tacho is
       a channel of its own -- as when it is opened. One tacho per drop.
     """
@@ -59,32 +60,25 @@ def plan_spectrogram_drop(
     if not channels and not held and not recomputes and tachos:
         channels.append(tachos.pop(0))
 
-    taken = channels if capacity is None else channels[:capacity]
-    if len(channels) > len(taken):
-        messages.append(f"WARN: {kind_name} holds {capacity} channel(s); not added: "
-                        f"{_names(channels[len(taken):])}.")
-    if taken and capacity is not None and len(held) + len(taken) > capacity:
-        messages.append(f"SYSTEM: Replacing previous spectrogram channel with '{taken[-1]['channel_name']}'.")
-        # The held channels the new ones push out are not computed again.
-        evicted = {drop_key(desc) for desc in held[:len(held) + len(taken) - capacity]}
-        recomputes = [desc for desc in recomputes if drop_key(desc) not in evicted]
-
     of_held: list[dict] = []
     if tachos:
         tacho = tachos[0]
         if len(tachos) > 1:
             messages.append(f"WARN: {kind_name} tracks a channel against one tacho; not added: "
                             f"{_names(tachos[1:])}.")
-        if taken:
-            taken = [_tracked(desc, tacho, messages) or desc for desc in taken]
+        if channels:
+            channels = [_tracked(desc, tacho, messages) or desc for desc in channels]
         elif recomputes:
             recomputes = [_tracked(desc, tacho, messages) or desc for desc in recomputes]
+        elif shown is not None:
+            # Nothing else in the drop: the Shown channel is computed again against it.
+            tracked = _tracked(build_channel_address(dict(shown)), tacho, messages)
+            of_held = [tracked] if tracked is not None else []
         else:
-            # Nothing else in the drop: the channels held are computed again against it.
-            of_held = [desc for desc in (_tracked(build_channel_address(dict(held_desc)), tacho, messages)
-                                         for held_desc in held) if desc is not None]
+            messages.append(f"WARN: {kind_name} shows no channel of yours to track against "
+                            f"'{tacho['channel_name']}'; show one, then drop the tacho again.")
 
-    computes = (*recomputes, *of_held, *taken)
+    computes = (*recomputes, *of_held, *channels)
     return SpectrogramDropPlan(
         computes=computes,
         of_held=frozenset(drop_key(desc) for desc in (*recomputes, *of_held)),

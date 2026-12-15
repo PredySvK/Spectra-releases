@@ -17,7 +17,7 @@ from typing import Any, List, Mapping, Optional, Sequence, Set, Tuple
 from core.measurement_selection import MeasurementSelection
 from core.workflow_graph import SaveSpec, Workflow
 from io_modules.project_store import resolve_root
-from selection.measurement_selection import resolve as resolve_selection
+from selection.measurement_selection import resolve as resolve_selection, resolve_unknown_columns
 from orchestration.batch._in_pool_sources import resolve_in_pool_sources
 from orchestration.batch._overwrite import UpcomingTarget
 from signal_processing.workflow import check_versions, save_block_ids
@@ -79,11 +79,17 @@ class BatchPlan:
     messages: Tuple[str, ...] = ()
     save_blocks: Tuple[PlannedSaveBlock, ...] = ()
     steps: Tuple[BatchStep, ...] = ()
-    #: Failures known before the job starts (a file whose data folder is gone).
-    #: They ride along to the end and are reported with the run's own errors.
-    errors: Tuple[str, ...] = ()
+    #: Failures known before the job starts (a file whose data folder is gone),
+    #: as (Source ID, log line). They ride along to the end and are reported
+    #: with the run's own errors.
+    source_errors: Tuple[Tuple[str, str], ...] = ()
     #: The line announcing the submitted job, emitted by `run_batch`.
     submit_message: str = ""
+
+    @property
+    def errors(self) -> Tuple[str, ...]:
+        """The failures known before the job starts, as log lines."""
+        return tuple(message for _source_id, message in self.source_errors)
 
     @property
     def job_label(self) -> str:
@@ -149,6 +155,15 @@ def plan_batch(workflow: Workflow, selection: MeasurementSelection, *,
     if issues:
         return _refused(label, what, [f"ERROR: {what} skipped -- {issues[0].text}"])
 
+    unknown = resolve_unknown_columns(selection, schema)
+    if unknown:
+        # Running on would compute over more than the user picked (§1.366).
+        columns = ", ".join(repr(key) for key in unknown)
+        noun = "a column" if len(unknown) == 1 else "columns"
+        return _refused(label, what, [
+            f"ERROR: {what} skipped -- Selection {selection.name!r} names {noun} "
+            f"the metadata schema does not know: {columns}."])
+
     save_ids = save_block_ids(workflow)
 
     messages = [f"WARNING: {what} -- {warning}" for warning in check_versions(workflow)]
@@ -187,12 +202,12 @@ def plan_batch(workflow: Workflow, selection: MeasurementSelection, *,
             save=workflow_block.save, sink_what=sink_what,
         ))
 
-    errors: List[str] = []
+    errors: List[Tuple[str, str]] = []
     steps: List[BatchStep] = []
     for entry in resolution.sources:
         directory = directory_by_root.get(entry.root_id)
         if directory is None:
-            errors.append(f"{entry.relpath}: its data folder is not available")
+            errors.append((entry.id, f"{entry.relpath}: its data folder is not available"))
             continue
         steps.append(BatchStep(
             entry=deepcopy(entry), directory=directory,
@@ -209,7 +224,7 @@ def plan_batch(workflow: Workflow, selection: MeasurementSelection, *,
     set_count = f"{len(save_ids)} result set(s)" if not single_save else "1 result set"
     return BatchPlan(
         label=label, what=what, runnable=True, messages=tuple(messages),
-        save_blocks=tuple(save_blocks), steps=tuple(steps), errors=tuple(errors),
+        save_blocks=tuple(save_blocks), steps=tuple(steps), source_errors=tuple(errors),
         submit_message=(f"PROJECT: {what} '{label}' over {len(steps)} file(s) "
                         f"-> {set_count}..."),
     )

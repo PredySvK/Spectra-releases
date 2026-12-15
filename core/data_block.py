@@ -52,6 +52,24 @@ from core.unit_label import build_unit_label
 from core.units import format_order_unit
 
 
+def resolve_display_unit(kind: str, value_unit: str, spectrum_format: str = "linear",
+                         amplitude_mode: str = "rms") -> str:
+    """
+    The Unit label `NVHDataBlock.to_display_values` gives a block of `kind`
+    stored in `value_unit`, read without its values: a spectrum or
+    spectrogram in the Format x Amplitude, a kind that scales with RMS / Peak
+    in the Amplitude, anything else its own unit.
+    """
+    if kind in (KIND_SPECTRUM, KIND_SPECTROGRAM):
+        return build_unit_label(
+            value_unit, resolve_dsp_choice(spectrum_format, VALID_SPECTRUM_FORMATS, "spectrum_format"),
+            resolve_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode"))
+    if spec_for(kind).scales_with_rms_peak:
+        return format_order_unit(
+            value_unit, "linear", resolve_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode"))
+    return value_unit
+
+
 def _readonly(values) -> np.ndarray:
     """
     A read-only view of `values`.
@@ -292,7 +310,7 @@ class NVHDataBlock:
         Whether this block has a `spectrum_format` view. A canonical spectrum
         averaged by Linear average shows only Linear: a mean amplitude is not
         the mean power, nor a density (§1.283). A pre-scaled spectrum has no
-        window to turn into or out of a density: PSD shows only PSD (§1.320).
+        window to turn into or out of a density: PSD shows only PSD (§1.256).
         Every other block shows every format.
         """
         if self.kind not in (KIND_SPECTRUM, KIND_SPECTROGRAM):
@@ -314,7 +332,7 @@ class NVHDataBlock:
 
     def _own_view(self) -> Tuple[str, str]:
         """The Format x Amplitude a pre-scaled spectrum is stored in; without
-        processing settings (an Imported result) Linear RMS (§1.320)."""
+        processing settings (an Imported result) Linear RMS (§1.256)."""
         processing = self.processing
         own_format = (processing.spectrum_format if processing else "") or "linear"
         own_amplitude = (processing.amplitude_mode if processing else "") or "rms"
@@ -322,9 +340,9 @@ class NVHDataBlock:
                 resolve_dsp_choice(own_amplitude, VALID_AMPLITUDE_MODES, "amplitude_mode"))
 
     def _pre_scaled_view(self, spectrum_format: str, amplitude_mode: str) -> Tuple[np.ndarray, str]:
-        display_unit = build_unit_label(self.value_unit, spectrum_format, amplitude_mode)
+        display_unit = resolve_display_unit(self.kind, self.value_unit, spectrum_format, amplitude_mode)
         if not self.can_show(spectrum_format):
-            # NaN, not a number: no plot, cursor or Evaluation may read one (§1.320).
+            # NaN, not a number: no plot, cursor or Evaluation may read one (§1.256).
             return np.full(np.shape(self.values), np.nan), display_unit
         own_format, own_amplitude = self._own_view()
         scaled = scale_pre_scaled_to_amplitude(
@@ -345,7 +363,7 @@ class NVHDataBlock:
         computes the requested Format x Amplitude view on-the-fly via core.scaling_table
         and generates the display unit. A pre-scaled spectral block (an Imported result,
         already in its stored Format x Amplitude) is turned into the view by the rules
-        that need no window, NaN where it has none (§1.320) -- the block decides, so no
+        that need no window, NaN where it has none (§1.256) -- the block decides, so no
         caller has to ask `is_canonical` first (#943).
         For order cut and Overall Level blocks, scales Peak as sqrt(2) * y_rms and formats the unit.
         For other blocks, returns (values, value_unit).
@@ -371,7 +389,7 @@ class NVHDataBlock:
 
             fft_size = self.processing.fft_size if (self.processing and self.processing.fft_size) else (2 * (n_freqs - 1))
 
-            display_unit = build_unit_label(self.value_unit, spectrum_format, amplitude_mode)
+            display_unit = resolve_display_unit(self.kind, self.value_unit, spectrum_format, amplitude_mode)
             if not self.can_show(spectrum_format):
                 # NaN, not a number: no plot, cursor or Evaluation may read one (§1.283).
                 return np.full(np.shape(self.values), np.nan), display_unit
@@ -388,8 +406,7 @@ class NVHDataBlock:
                 scaled = self.values * np.sqrt(2.0)
             else:
                 scaled = np.asarray(self.values)
-            display_unit = format_order_unit(self.value_unit, "linear", amplitude_mode)
-            return scaled, display_unit
+            return scaled, resolve_display_unit(self.kind, self.value_unit, amplitude_mode=amplitude_mode)
 
         return np.asarray(self.values), self.value_unit
 
@@ -617,3 +634,40 @@ class NVHDataBlock:
             channel_type=channel_type, processing=processing,
             **cls._carry_through(acquisition, source, provenance, metadata),
         )
+
+
+@dataclass(frozen=True)
+class BlockHeader:
+    """
+    One block without its values: its axes, units and identity, read from a
+    file's header only (results §1.379). What a graph holds of a spectrogram
+    it does not show -- a map's values are megabytes, its axes kilobytes.
+
+    Not a lazy block: `validate` needs the values (data-block §1.18), so a
+    header is its own shape and becomes a block only with them, where the
+    result cache deserialises (io_modules.result_cache).
+    """
+    name: str
+    kind: str
+    axes: Tuple[Axis, ...]
+    value_unit: str = "dimensionless"
+    value_quantity: str = ""
+    channel_type: str = CHANNEL_TYPE_GENERAL_DYNAMIC
+    acquisition: Acquisition = field(default_factory=Acquisition)
+    processing: Optional[SpectralProcessing] = None
+    source: SourceRef = field(default_factory=SourceRef)
+    provenance: Provenance = field(default_factory=Provenance)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(self, "axes", tuple(self.axes))
+
+
+def build_block_header(block: NVHDataBlock) -> BlockHeader:
+    """`block` without its values."""
+    return BlockHeader(
+        name=block.name, kind=block.kind, axes=block.axes, value_unit=block.value_unit,
+        value_quantity=block.value_quantity, channel_type=block.channel_type,
+        acquisition=block.acquisition, processing=block.processing, source=block.source,
+        provenance=block.provenance, metadata=block.metadata,
+    )

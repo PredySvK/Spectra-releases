@@ -1,7 +1,7 @@
 """The Analysis kind register -- see the component facade."""
 
 import dataclasses
-from typing import Dict, Optional, Tuple
+from typing import Dict, FrozenSet, Optional, Tuple
 
 from core.block_kinds import (
     KIND_ORDER_CUT,
@@ -10,6 +10,8 @@ from core.block_kinds import (
     KIND_SPECTROGRAM,
     KIND_SPECTRUM,
     KIND_TIME_RESPONSE,
+    KINDS,
+    is_map_kind,
     spec_for,
 )
 
@@ -26,8 +28,6 @@ class AnalysisKind:
     What one Analysis kind means everywhere outside its compute dispatch.
 
     `name` is the one value on `dock.analysis_kind` and `TabSpec.analysis_kind`.
-    `max_channels` is how many channels one dock of the kind holds (None: no
-    limit) -- a property of the dock, not of the Analysis mode that opens it.
 
     `refresh_action` names the ribbon action that recomputes a tab of the kind
     in a refusal, `refresh_title` is what the graph says meanwhile; a kind
@@ -42,7 +42,6 @@ class AnalysisKind:
     display_name: str
     block_kind: str
     icon: str = ""
-    max_channels: Optional[int] = None
     refresh_action: str = ""
     refresh_title: str = ""
     cache_hit_settings: str = "FFT settings"
@@ -68,7 +67,7 @@ ANALYSIS_KINDS: Tuple[AnalysisKind, ...] = (
     ),
     AnalysisKind(
         name=ANALYSIS_SPECTROGRAM, display_name="Spectrogram",
-        block_kind=KIND_SPECTROGRAM, icon="📦", max_channels=1,
+        block_kind=KIND_SPECTROGRAM, icon="📦",
         refresh_action="Refresh Spectrogram", refresh_title="⏳ Recalculating...",
         tacho_missing_message=(
             "ERROR: Spectrogram tracked against RPM needs a Tacho channel in '{file_name}'. "
@@ -118,3 +117,21 @@ _SHOWN_BY: Dict[str, str] = {
 def resolve_imported_analysis_kind(block_kind: Optional[str]) -> Optional[str]:
     """The Analysis kind that shows an Imported result of this Block kind, None for a kind no graph shows it in."""
     return _SHOWN_BY.get(block_kind or "")
+
+
+def resolve_curve_analysis_kind(block_kind: Optional[str]) -> str:
+    """The kind of a graph whose first curve is of this Block kind (dock §1.331): the
+    Analysis kind that shows it, a time record's for a curve no graph kind shows (no
+    block, a time record). Names the graph; the tab's own Analysis kind is the tab's."""
+    return resolve_imported_analysis_kind(block_kind) or ANALYSIS_TIME
+
+
+def resolve_result_set_kinds(analysis_kind: str) -> FrozenSet[str]:
+    """
+    The Block kinds of the Result sets a graph of `analysis_kind` takes
+    (dock §1.378, results §1.379 b.4): a spectrogram graph its spectrograms,
+    every other graph the curve kinds -- any of them, side by side (§1.30).
+    """
+    if analysis_kind == ANALYSIS_SPECTROGRAM:
+        return frozenset({KIND_SPECTROGRAM})
+    return frozenset(kind for kind in KINDS if not is_map_kind(kind))

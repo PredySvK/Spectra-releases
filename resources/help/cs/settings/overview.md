@@ -13,6 +13,7 @@
 | **Graphic › Global** | Téma aplikace a téma grafu (viz níže). |
 | **Graphic › Graph Rendering** | Prořeďování a kreslení křivek. Viz [Graph Rendering](topic:settings/graph_defaults). |
 | **Computation › Result Cache** | Komprese a opětovné použití výsledků v cache. |
+| **Reports** | **Slide master**: soubor PowerPointu vaší firmy (.potx nebo .pptx), jejíž rozvržení, písma, barvy a logo převezme každý Report. Prázdné pole, nebo soubor, který chybí či nejde přečíst, dá neutrální vestavěný. Viz [AI agenti](topic:ai_agents/intro). |
 | **Maintenance** | Kontrola aktualizací při spuštění, resety. Viz [Aktualizace](topic:updates/intro). |
 | **About Spectra** | Verze a seznam změn. |
 

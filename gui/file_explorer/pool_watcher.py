@@ -108,7 +108,12 @@ class PoolWatcher(QObject):
             self._settle.start()
 
     def stop(self):
-        """Drops every watch. Used when the window closes."""
+        """
+        Drops every watch and every folder waiting for a re-read. Used when the
+        window closes, and when a project swap replaces the pool: the watched
+        folders belong to the project (NEW-1); the next `sync` watches the
+        incoming pool's.
+        """
         self._settle.stop()
         directories = self._watcher.directories()
         if directories:
@@ -161,7 +166,11 @@ class PoolWatcher(QObject):
         # ask it again every settle cycle. The folder is asked about again the
         # next time something in it changes.
         if not outcome.completed and not outcome.declined:
-            self._pending.update(fingerprints_before_scan)
+            # Only a folder the pool still holds is read again: one that left
+            # it meanwhile (removed, or the project replaced) is not this
+            # project's to read (NEW-1).
+            held = set(self.app_context.pool.pool_directories)
+            self._pending.update(directory for directory in fingerprints_before_scan if directory in held)
             self._refreshing.difference_update(fingerprints_before_scan)
             if not self.data_pool.is_running:
                 self._settle.start()

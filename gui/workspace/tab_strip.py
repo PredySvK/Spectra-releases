@@ -14,8 +14,8 @@ from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QTabWidget, QToolButton
 
-from gui.workspace.tab_list_popup import TabListPopup
-from gui.workspace.workspace_dock import WorkspaceDock
+from gui.workspace.tab_list_popup import TabListPopup, holds_tab
+from gui.workspace.graph_dock import GraphDock
 from view_models.tab_history import TabHistory
 
 
@@ -42,7 +42,7 @@ class TabStrip:
     The tab strip's own behaviour over one QTabWidget.
 
     Public interface
-        `build_context_menu`, `rename`, `close_others`, `close_all`,
+        `build_context_menu`, `rename`, `close_all`,
         `switch_mru`, `commit_mru_cycle`, `cancel_mru_cycle`,
         `show_tab_list`, `forget` (the Workspace calls it as a tab ends),
         `history` (the TabHistory), `tabs`, `tab_list_button`.
@@ -56,8 +56,8 @@ class TabStrip:
 
     def __init__(self, tabs: QTabWidget, *, placeholder,
                  close_dock: Callable[[object], None],
-                 set_label: Callable[[int, str], None],
-                 reset_label: Callable[[int], None]):
+                 set_label: Callable[[GraphDock, str], None],
+                 reset_label: Callable[[GraphDock], None]):
         self.tabs = tabs
         self._placeholder = placeholder
         self._close_dock = close_dock
@@ -100,6 +100,11 @@ class TabStrip:
     def _is_dock_index(self, index: int) -> bool:
         return self._is_tab_index(index) and self.tabs.widget(index) is not self._placeholder
 
+    def _is_open(self, dock) -> bool:
+        """True while `dock` is still a tab -- the check an action waiting on a
+        menu or dialog makes on the dock it captured (AS02)."""
+        return holds_tab(self.tabs, dock)
+
     def _docks(self) -> list:
         widgets = (self.tabs.widget(i) for i in range(self.tabs.count()))
         return [widget for widget in widgets if widget is not self._placeholder]
@@ -117,11 +122,11 @@ class TabStrip:
 
         action_rename = menu.addAction("Rename Tab...")
         action_rename.setEnabled(not is_home)
-        action_rename.triggered.connect(lambda: self.rename(index))
+        action_rename.triggered.connect(lambda: self._rename_dock(target))
 
-        if not is_home and isinstance(target, WorkspaceDock) and target.custom_tab_label:
+        if not is_home and isinstance(target, GraphDock) and target.custom_tab_label:
             action_reset = menu.addAction("Reset Tab Label")
-            action_reset.triggered.connect(lambda: self._reset_label(index))
+            action_reset.triggered.connect(lambda: self._reset_label(target))
 
         menu.addSeparator()
 
@@ -132,7 +137,7 @@ class TabStrip:
         docks = self._docks()
         action_close_others = menu.addAction("Close Others")
         action_close_others.setEnabled(any(dock is not target for dock in docks))
-        action_close_others.triggered.connect(lambda: self.close_others(index))
+        action_close_others.triggered.connect(lambda: self._close_others_than(target))
 
         action_close_all = menu.addAction("Close All")
         action_close_all.setEnabled(bool(docks))
@@ -151,26 +156,32 @@ class TabStrip:
 
     def rename(self, index: int) -> None:
         """Prompts the user to rename the tab at `index`; an empty name resets it (#847)."""
-        if not self._is_dock_index(index):
+        if self._is_dock_index(index):
+            self._rename_dock(self.tabs.widget(index))
+
+    def _rename_dock(self, dock: GraphDock) -> None:
+        """Renames `dock`, held by identity across the dialog: a tab closed
+        meanwhile gets no name and no other tab gets it (AS02)."""
+        if not self._is_open(dock):
             return
-        dock = self.tabs.widget(index)
+        index = self.tabs.indexOf(dock)
         initial_text = dock.custom_tab_label or self.tabs.tabText(index)
         new_name, ok = QInputDialog.getText(self.tabs, "Rename Tab", "Tab label:", text=initial_text)
         if not ok:
             return
         new_name = new_name.strip()
         if new_name:
-            self._set_label(index, new_name)
+            self._set_label(dock, new_name)
         else:
-            self._reset_label(index)
+            self._reset_label(dock)
 
     # -- Close many -----------------------------------------------------
 
-    def close_others(self, keep_index: int) -> None:
-        """Closes every dock except the one at `keep_index` and brings it to front (#845)."""
-        if not self._is_tab_index(keep_index):
+    def _close_others_than(self, keep: GraphDock) -> None:
+        """Closes every dock but `keep` and brings it to front (#845). `keep` is
+        held by identity: when it has closed meanwhile, nothing closes (AS02)."""
+        if not self._is_open(keep):
             return
-        keep = self.tabs.widget(keep_index)
         for dock in self._docks():
             if dock is not keep:
                 self._close_dock(dock)

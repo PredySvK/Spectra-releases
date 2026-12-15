@@ -31,7 +31,6 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from core.benchmark import benchmark_step
-from core.dsp_configs import VALID_AMPLITUDE_MODES, resolve_dsp_choice
 from signal_processing.dsp.levels import compute_overall_level_rows
 from signal_processing.dsp.windows import generate_window
 from signal_processing.dsp.tracking import TrackingPlan
@@ -99,12 +98,12 @@ def order_cut_from_spectrogram(
 def compute_tracked_order_cuts(
         vib_data: np.ndarray, fs: float, orders_to_extract: List[float],
         order_width: float, fft_size: int, window_type: str,
-        amplitude_mode: str = "rms", plan: Optional[TrackingPlan] = None,
+        plan: Optional[TrackingPlan] = None,
 ) -> Tuple[np.ndarray, Dict[float, np.ndarray]]:
     """Rpm axis (from `plan`) and one Linear RMS amplitude array per requested order."""
     rpm_axis, order_cuts, _, _ = _tracked_order_cuts(
         vib_data, fs, orders_to_extract, order_width, fft_size, window_type,
-        amplitude_mode, plan, overall_band=None,
+        plan, overall_band=None,
     )
     return rpm_axis, order_cuts
 
@@ -125,7 +124,7 @@ def compute_tracked_order_cuts_with_overall_level(
     """
     rpm_axis, order_cuts, levels, residual = _tracked_order_cuts(
         vib_data, fs, orders_to_extract, order_width, fft_size, window_type,
-        "rms", plan, overall_band=(f_start, f_stop),
+        plan, overall_band=(f_start, f_stop),
     )
     assert levels is not None and residual is not None  # an overall band was given
     return rpm_axis, order_cuts, levels, residual
@@ -134,13 +133,10 @@ def compute_tracked_order_cuts_with_overall_level(
 def _tracked_order_cuts(
         vib_data: np.ndarray, fs: float, orders_to_extract: List[float],
         order_width: float, fft_size: int, window_type: str,
-        amplitude_mode: str, plan: Optional[TrackingPlan],
+        plan: Optional[TrackingPlan],
         overall_band: Optional[Tuple[float, float]],
 ) -> Tuple[np.ndarray, Dict[float, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     plan = require_plan(plan)
-
-    if amplitude_mode != "rms":
-        resolve_dsp_choice(amplitude_mode, VALID_AMPLITUDE_MODES, "amplitude_mode")
 
     matrix = compute_tracked_power_matrix(
         vib_data, fs, fft_size, window_type, plan,

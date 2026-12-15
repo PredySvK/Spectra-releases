@@ -93,6 +93,7 @@ def build_result_set_label(orders: Sequence[float],
                            selected_base_directions: Dict[str, List[Optional[str]]],
                            total_available_bases: int, *,
                            channel_component: Optional[str] = None) -> str:
+    """The Result set label of an order-cut set: `Order_Tracking_<orders>_<channels>`."""
     order_component = build_order_component(orders)
     if channel_component is None:
         channel_component = build_channel_component(selected_base_directions, total_available_bases)

@@ -24,7 +24,7 @@ what a linear scan can carry, the entries below are already shaped like rows.
 """
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from core.project_model import NVHProject
 from io_modules.atomic_write import write_json_atomic
@@ -164,9 +164,12 @@ def entries_for(project: NVHProject, project_path: Optional[str],
 
 
 def candidates(entries: List[Dict[str, Any]], kind: str, source_id: str,
-               channel_name: Optional[str] = None) -> List[Dict[str, Any]]:
+               filed_names: Optional[Collection[str]] = None) -> List[Dict[str, Any]]:
     """
     Index entries that could satisfy a request, cheapest checks first.
+
+    `filed_names` are the names the requested channel may be stored under
+    (FiledChannel.filed_names); an entry listing none of them cannot hold it.
 
     `channels` of None means "not known from the index alone" (an entry that
     does not record them), which passes rather than fails -- the index may only ever narrow the search,
@@ -179,7 +182,8 @@ def candidates(entries: List[Dict[str, Any]], kind: str, source_id: str,
         if entry.get("status") != "complete":
             continue
         channels = entry.get("channels")
-        if channel_name is not None and channels is not None and channel_name not in channels:
+        if (filed_names is not None and channels is not None
+                and not any(name in channels for name in filed_names)):
             continue
         matches.append(entry)
     return matches

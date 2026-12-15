@@ -16,14 +16,14 @@ single-column order the panel drew before ticket #50.
 
 Builds and displays the facets computed by selection.source_facets --
 from the whole Data Pool for a Global profile, or from whatever the focused
-dock is actually drawing for a Local one (selection.trace_filter.
-facets_from_traces, ARCHITECTURE_DECISIONS §1.30) -- one group box per
+dock is actually drawing for a Local one (the card's Facet universe,
+selection.trace_filter.FacetUniverse, §1.30, filter-card §1.371) -- one group box per
 opted-in metadata field (opted in from Metadata and Filter Settings' "Active
 Status" column; this panel's own "Configure Filters…" can only narrow that
 set further, not opt a new field in), a Channel group (opt-in exclusively
 through "Configure Filters…", since Channel has no row in Metadata and Filter
 Settings), and an Order group -- both read straight off whatever traces are on
-a dock (selection.trace_filter.facets_from_traces), a result-content
+a dock (selection.trace_filter.FacetUniverse), a result-content
 dock's included, no separate Compare-only path any more. A Parameter Set
 group (io_modules.parameter_sets) existed for the pre-§1.30 Compare tab's own
 project-wide selection; deriving it from a dock's loaded traces the same way
@@ -67,8 +67,8 @@ card app-wide" still holds.
 
 The profile list, the active pointer, the focused-dock id and that per-dock
 restore memory are all Qt-free, so they live in
-session.trace_filter.FilterProfileRegistry, held here as
-self._profile_registry. This panel calls it and reacts on the Qt side (tab
+session.trace_filter.FilterCards, held here as
+self._cards. This panel calls it and reacts on the Qt side (tab
 bar, checkboxes, signals) -- `self._profiles` / `self._active_profile_id` /
 `self._current_dock_id` below are read-only properties onto it, kept so the
 bulk of this file did not need rewriting call site by call site.
@@ -89,7 +89,8 @@ per (card, dock) for "local" -- rather than on the profile itself.
 method reads and mutates its `checked_*` fields through, resolving to whichever selection
 self._active_profile_id + self._current_dock_id currently name
 (store.active_selection). The store is told
-each card's scope by _add_profile / set_profile_scope / remove_profile; it is
+each card's scope by session.trace_filter.FilterCards, which owns every card's
+add, duplicate, delete and scope flip (#1155); it is
 stateless about which card is active. Which sources a profile's facets are
 built from -- all_pool_sources() for a Global card's measurement facets (its
 Calculated columns come from the open docks plus the Result Pool, ADR §1.36),
@@ -109,7 +110,7 @@ actually turns the active profile into a redraw on a given dock -- the same
 in-memory mask for every dock now (T4); this panel just tracks and exposes
 the selection it reads. The "did this dock
 already see this content" bookkeeping that used to live here as
-_last_applied_snapshot now lives on the dock's curves (dock.curves.applied_mask_key) --
+_last_applied_snapshot now lives on the dock's curves (dock.content.applied_mask_key) --
 state bound to a dock's own lifetime, not the panel's.
 
 The store itself is reached from outside through the read-only `selection_store`
@@ -150,7 +151,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QHBoxLayout, QLabel, QPushButton, QTabBar, QVBoxLayout, QWidget,
 )
 
-from session.trace_filter import BUILTIN_GLOBAL_ID, BUILTIN_LOCAL_ID, FilterProfileRegistry, FilterSelectionStore
+from session.trace_filter import FilterCards
 
 from core.project_model import FilterSelection
 from selection.source_facets import ColumnRule
@@ -189,17 +190,12 @@ class FilterPanel(ProfileTabsMixin, QWidget):
     # and no caller that rebuilds the panel has to remember the pool (#1075).
     pool_query_changed = Signal()
 
-    # A card was duplicated from its tab's context menu -- (source id, new id).
-    # The panel side (a copy of the checked state) is already done by the time
-    # this fires; gui.handlers.filter_routing listens for it to carry the other
-    # half across -- the stored FilterCardConfig, which lives in the project,
-    # not here -- and to persist the new profile into the project.
-    profile_duplicated = Signal(str, str)
-
-    # The user edited the card list -- a rename, delete, scope flip or "+"
-    # (issue #400). gui.handlers.filter_routing listens for this to persist the
-    # profiles into the project. Never fired by a restore or by a
-    # dock-focus change's §1.37 fallback / restore: those are refreshes, not edits.
+    # The user edited the card list -- a rename, delete, duplicate, scope flip,
+    # "+" or a closed graph (issue #400). The cards themselves are already in
+    # the project (session.trace_filter.FilterCards); gui.handlers.filter_routing
+    # listens for this to store the panel's switches, Global values and active
+    # card alongside. Never fired by a restore or by a dock-focus change's §1.37
+    # fallback / restore: those are refreshes, not edits.
     profiles_changed = Signal()
 
     # The user clicked another card's tab. Remembered in the project
@@ -207,30 +203,24 @@ class FilterPanel(ProfileTabsMixin, QWidget):
     # edit -- it never marks the project unsaved on its own.
     active_profile_chosen = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, cards: FilterCards, parent=None):
         super().__init__(parent)
         self._init_profile_state()
 
-        # The Qt-free checked-state half: one shared FilterSelection
-        # per profile for "global", one per (profile, dock) for "local" --
-        # lazily created on first access (store.active_selection).
-        self._selection_store = FilterSelectionStore()
-
-        # The list of filter profiles (two fixed builtins, plus any custom
-        # ones), which one is active app-wide -- one pointer, not a per-dock
-        # choice, see the module docstring for why T1 replaced the S1-S4
-        # two-pointer resolution with this -- which dock has focus, and the
-        # per-dock active-card restore memory. All
-        # Qt-free, so it lives in session.trace_filter.FilterProfileRegistry
-        #; this panel calls it and reacts on the Qt side
-        # (tab bar, checkboxes, signals).
-        self._profile_registry = FilterProfileRegistry(self._selection_store)
+        # The list of Filter cards (two fixed builtins, plus any custom
+        # ones), which one is active app-wide, which dock has focus, the
+        # per-dock active-card restore memory and the
+        # checked values behind every card. All Qt-free and built
+        # outside this widget (app_context.AppContext); this panel calls it and
+        # reacts on the Qt side (tab bar, checkboxes, signals).
+        self._cards = cards
+        self._selection_store = cards.selection_store
 
         self.init_ui()
 
-        self._add_profile("Global", scope="global", builtin=True, profile_id=BUILTIN_GLOBAL_ID)
-        self._add_profile("Local", scope="local", builtin=True, profile_id=BUILTIN_LOCAL_ID,
-                          make_active=True)
+        self._rebuild_tab_bar()
+        self._update_data_pool_checkbox_enabled()
+        self._update_profile_scope_checkbox()
         self._update_add_profile_enabled()
 
     def init_ui(self):

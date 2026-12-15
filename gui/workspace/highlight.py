@@ -71,12 +71,14 @@ class HighlightSample(pg.ItemSample):
 class HighlightMixin:
     """Hover Highlight pen and legend styling, mixed into GraphDock."""
 
-    # The `H` shortcut emits WorkspaceDock.sig_highlight_toggle_requested; the
-    # Settings store owns the state (Workspace.toggle_tool_switch, ADR §1.290).
+    # The `H` shortcut emits GraphDock.sig_highlight_toggle_requested; the
+    # Settings store owns the state (Workspace.toggle_tool_switch, ADR §1.164).
 
     def _init_highlight(self) -> None:
         """Called at the end of GraphDock.init_ui, after _init_cursor."""
         self._highlight_items: List[Tuple[Trace, Any, Any]] = []  # (trace, item, original pen)
+        # The same entries by the item's inner curve: what its sigPlotChanged reports.
+        self._highlight_by_curve: Dict[Any, Tuple[Trace, Any]] = {}
         self._highlighted: Optional[Trace] = None
         # The Track cursor highlight is showing: every curve but the Highlight's is dimmed.
         self._track_dimming = False
@@ -88,19 +90,23 @@ class HighlightMixin:
 
     def remember_highlight_item(self, trace: Trace, item: Any, pen: Any) -> None:
         self._highlight_items.append((trace, item, pen))
+        self._highlight_by_curve[item.curve] = (trace, pen)
         # A clipped / downsampled PlotDataItem re-sets its inner curve's pen from its own on
         # every X range change (updateItems: Auto range, pan, zoom), which drops the look.
-        item.curve.sigPlotChanged.connect(
-            lambda curve, trace=trace, pen=pen: self._keep_curve_look(curve, trace, pen))
+        # A bound method, never a lambda over self: the curve lives as long as
+        # the dock, and a lambda in its connection keeps the dock alive after
+        # its tab closed, with every block on it (#1241).
+        item.curve.sigPlotChanged.connect(self._keep_curve_look)
         if self._highlighted is not None or self._track_dimming:  # a curve appended meanwhile joins in
             _set_pen(item, *self._curve_look(trace, pen))
         if self._highlighted is not None:
             self._paint_legend(self._highlighted)
 
-    def _keep_curve_look(self, curve: Any, trace: Trace, pen: Any) -> None:
+    def _keep_curve_look(self, curve: Any) -> None:
         """Put the current look back after the curve took its own pen again; visibility and z stay."""
-        if self._highlighted is not None or self._track_dimming:
-            curve.setPen(self._curve_look(trace, pen)[0])
+        entry = self._highlight_by_curve.get(curve)
+        if entry is not None and (self._highlighted is not None or self._track_dimming):
+            curve.setPen(self._curve_look(*entry)[0])
 
     def forget_highlight_items(self) -> None:
         """The items were just destroyed by a redraw -- nothing left to restore.
@@ -108,6 +114,7 @@ class HighlightMixin:
         The Track cursor reports its highlight again at the end of the redraw (refresh_track_cursor).
         """
         self._highlight_items = []
+        self._highlight_by_curve = {}
         self._highlighted = None
         self._track_dimming = False
 

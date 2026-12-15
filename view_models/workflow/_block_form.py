@@ -6,7 +6,7 @@ from typing import Any, Mapping, Optional
 
 from signal_processing.workflow import spec_for
 from view_models.analysis_kinds import NumberRule, resolve_dsp_choices_of_config
-from view_models.evaluation import parse_orders_text
+from view_models.number_text import parse_orders_text
 from view_models.number_text import parse_number_text
 
 # The widget a field is drawn with. A "text" field's value is the text shown;
@@ -20,6 +20,9 @@ WIDGET_TEXT = "text"
 
 @dataclass(frozen=True)
 class BlockFormField:
+    """One row of a block's Properties form: the params key, its label, the widget
+    it is drawn with, its value and, for a choice, the offered `(label, value)` pairs.
+    """
     name: str
     label: str
     widget: str

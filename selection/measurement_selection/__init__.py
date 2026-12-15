@@ -28,11 +28,10 @@ from selection.measurement_selection._measurement_selection import (
     SelectionResolution,
     WHOLE_POOL_SELECTION_NAME,
     build_channel_drop_descriptors,
-    channel_identities_by_type,
     resolve,
     resolve_run_channel_type,
+    resolve_unknown_columns,
     save_spec_allows_channel,
-    select_channels_for_run,
     whole_pool_selection,
 )
 
@@ -49,10 +48,9 @@ __all__ = [
     "SelectionResolution",
     "WHOLE_POOL_SELECTION_NAME",
     "build_channel_drop_descriptors",
-    "channel_identities_by_type",
     "resolve",
     "resolve_run_channel_type",
+    "resolve_unknown_columns",
     "save_spec_allows_channel",
-    "select_channels_for_run",
     "whole_pool_selection",
 ]

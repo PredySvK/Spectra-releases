@@ -41,9 +41,8 @@ def resolve_open_plan(rows: Iterable[tuple], analysis_mode: AnalysisMode) -> Ope
     kinds the first decides and the others are skipped. Mixed with other
     channels they open only when the active mode is their own kind and are
     skipped otherwise, so the active mode is never switched under the user
-    (#509). The plan neither limits the channels -- the kind's `max_channels`
-    holds in the drop that fills the tab (#1063) -- nor checks tacho: that is a
-    fact about files, found by the drop.
+    (#509). The plan does not check tacho: that is a fact about files, found
+    by the drop.
     """
     rows = list(rows)
     shown_by = [resolve_channel_analysis_kind(meta) for _, meta, _ in rows]

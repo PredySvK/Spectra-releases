@@ -11,6 +11,9 @@ from signal_processing.workflow_readiness import resolve_workflow_readiness
 
 @dataclass(frozen=True)
 class CanvasPort:
+    """One port of a block on the canvas: inputs on the "left", the output on the
+    "right"; `kinds` are the block kinds it accepts or produces.
+    """
     name: str
     side: str
     kinds: tuple[str, ...]
@@ -20,6 +23,9 @@ class CanvasPort:
 
 @dataclass(frozen=True)
 class CanvasBlock:
+    """One block as the canvas draws it: its ports, chain, rectangle, the Save
+    result set caption (None without a save) and, on an Input block, its Selection.
+    """
     block_id: str
     block_type: str
     label: str
@@ -36,6 +42,7 @@ class CanvasBlock:
 
 @dataclass(frozen=True)
 class CanvasWire:
+    """One wire from a block's output port to another block's input port."""
     from_block: str
     from_port: str
     to_block: str
@@ -44,6 +51,7 @@ class CanvasWire:
 
 @dataclass(frozen=True)
 class WorkflowCanvas:
+    """Everything the workflow canvas draws; `error` is the first reason the workflow cannot run."""
     blocks: tuple[CanvasBlock, ...] = ()
     wires: tuple[CanvasWire, ...] = ()
     error: str = ""

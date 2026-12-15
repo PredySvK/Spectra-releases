@@ -11,7 +11,12 @@ Two levels, on purpose:
     format-1 reader can honestly produce this much without inventing the
     SpectralProcessing that format 1 never stored.
   * `block_from_stored()` -- a real NVHDataBlock, for the callers that plot or
-    post-process a cached result.
+    post-process a cached result; `header_from_stored()` -- the same block
+    without its values (a BlockHeader), for a block read at the header depth.
+
+Every read has two depths (results §1.379): with values, or the header and
+axes only (`with_values=False`), the values dataset left on disk. The extent
+of a channel's axes is derived from the header depth.
 
 Nothing here branches on `kind`. How many axes a kind has comes from
 core.block_kinds.KINDS, and the block is rebuilt through
@@ -22,14 +27,14 @@ Why io_modules/ and not core/: this is serialisation to HDF5. core/ is pure
 data with no I/O, and h5py may not appear there.
 """
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
 from core.block_kinds import spec_for
 from core.channel_types import CHANNEL_TYPE_GENERAL_DYNAMIC
 from core.data_block import (
-    Acquisition, Axis, NVHDataBlock, Provenance, SourceRef, SpectralProcessing,
+    Acquisition, Axis, BlockHeader, NVHDataBlock, Provenance, SourceRef, SpectralProcessing,
 )
 from io_modules.result_cache import _cache_layout as layout
 from io_modules.result_cache._cache_layout import dump_attr, load_attr
@@ -38,6 +43,7 @@ from selection.channel_identity import strip_order_overlay_prefix
 
 @dataclass
 class StoredAxis:
+    """One axis of a stored block as it came off disk."""
     values: np.ndarray
     unit: str
     quantity: str
@@ -46,10 +52,11 @@ class StoredAxis:
 
 @dataclass
 class StoredBlock:
-    """One block as it came off disk, before anyone decides to rebuild it."""
+    """One block as it came off disk, before anyone decides to rebuild it.
+    `values` is None when it was read at the header depth."""
     name: str
     axes: List[StoredAxis]
-    values: np.ndarray
+    values: Optional[np.ndarray]
     value_unit: str
     value_quantity: str = ""
     # What identifies this block within its channel, e.g. {"order": 2.0}.
@@ -169,8 +176,11 @@ def group_create_values(block_group, values: np.ndarray, compression: Optional[s
     return block_group.create_dataset(layout.DATASET_VALUES, data=values, **kwargs)
 
 
-def read_channel_blocks(group) -> List[StoredBlock]:
-    """Every block of one channel group, in the order they were written."""
+def read_channel_blocks(group, with_values: bool = True) -> List[StoredBlock]:
+    """
+    Every block of one channel group, in the order they were written; with
+    `with_values=False` only their headers and axes (`values` None).
+    """
     meta = load_attr(group.attrs.get(layout.ATTR_BLOCK_META_JSON, ""))
     blocks: List[StoredBlock] = []
 
@@ -193,7 +203,7 @@ def read_channel_blocks(group) -> List[StoredBlock]:
         blocks.append(StoredBlock(
             name=block_group.attrs.get(layout.ATTR_NAME, ""),
             axes=axes,
-            values=values_dset[()],
+            values=values_dset[()] if with_values else None,
             value_unit=values_dset.attrs.get(layout.ATTR_UNIT, ""),
             value_quantity=values_dset.attrs.get(layout.ATTR_QUANTITY, ""),
             params=load_attr(block_group.attrs.get(layout.ATTR_BLOCK_PARAMS_JSON, "")),
@@ -201,6 +211,52 @@ def read_channel_blocks(group) -> List[StoredBlock]:
             provenance=load_attr(block_group.attrs.get(layout.ATTR_PROVENANCE_JSON, "")),
         ))
     return blocks
+
+
+@dataclass(frozen=True)
+class AxisExtent:
+    """One axis of one stored block: its ends, without its values."""
+    quantity: str
+    unit: str
+    low: float
+    high: float
+
+
+@dataclass(frozen=True)
+class BlockExtent:
+    """One stored block without its values: its axes' extents and its value unit."""
+    axes: Tuple[AxisExtent, ...]
+    value_unit: str
+
+
+@dataclass(frozen=True)
+class ChannelExtent:
+    """
+    What one channel group holds, read without its values: the Channel type,
+    and per block its axes' extents and its value unit -- enough to tell how
+    many curves a set has and what they span (mcp-tools §1.353 b.4).
+    """
+    channel_type: str
+    blocks: Tuple[BlockExtent, ...]
+
+
+def read_channel_extent(group) -> ChannelExtent:
+    """The extent of every block of one channel group, read at the header depth."""
+    stored = read_channel_blocks(group, with_values=False)
+    meta = stored[0].meta if stored else load_attr(group.attrs.get(layout.ATTR_BLOCK_META_JSON, ""))
+    return ChannelExtent(_read_channel_type(meta),
+                         tuple(BlockExtent(tuple(_axis_extent(axis) for axis in block.axes),
+                                           str(block.value_unit)) for block in stored))
+
+
+def _axis_extent(axis: StoredAxis) -> AxisExtent:
+    values = np.asarray(axis.values, dtype=float)
+    finite = values[np.isfinite(values)]
+    return AxisExtent(
+        quantity=str(axis.quantity), unit=str(axis.unit),
+        low=float(finite.min()) if finite.size else float("nan"),
+        high=float(finite.max()) if finite.size else float("nan"),
+    )
 
 
 def _read_channel_type(meta: Mapping[str, Any]) -> str:
@@ -219,23 +275,43 @@ def block_from_stored(stored: StoredBlock, kind: str) -> NVHDataBlock:
     processing is a corrupt cache entry, and the caller should recompute rather
     than plot it.
     """
+    header = header_from_stored(stored, kind)
+    return NVHDataBlock.from_stored(
+        name=header.name, kind=header.kind, axes=header.axes, values=stored.values,
+        value_unit=header.value_unit, value_quantity=header.value_quantity,
+        channel_type=header.channel_type, acquisition=header.acquisition,
+        processing=header.processing, source=header.source, provenance=header.provenance,
+        metadata=header.metadata,
+    )
+
+
+def header_from_stored(stored: StoredBlock, kind: str) -> BlockHeader:
+    """
+    The block `stored` describes, without its values.
+
+    Raises ValueError when its axes do not match what `kind` has -- the same
+    truncated shard `block_from_stored` refuses.
+    """
     meta = stored.meta or {}
     provenance = stored.provenance or {}
     spec = spec_for(kind)
 
-    axes = tuple(
-        Axis(values=axis.values, unit=axis.unit,
-             quantity=axis.quantity or quantity.split("|")[0], label=axis.label)
-        for axis, quantity in zip(stored.axes, spec.axis_quantities, strict=True)
-    )
-    return NVHDataBlock.from_stored(
-        name=stored.name, kind=kind, axes=axes, values=stored.values,
+    try:
+        axes = tuple(
+            Axis(values=axis.values, unit=axis.unit,
+                 quantity=axis.quantity or quantity.split("|")[0], label=axis.label)
+            for axis, quantity in zip(stored.axes, spec.axis_quantities, strict=True)
+        )
+    except ValueError as error:
+        raise ValueError(f"a stored {kind} has {len(stored.axes)} axes: {error}") from error
+    return BlockHeader(
+        name=stored.name, kind=kind, axes=axes,
         value_unit=stored.value_unit,
         value_quantity=stored.value_quantity or meta.get("value_quantity", ""),
         channel_type=_read_channel_type(meta),
-        acquisition=_build(Acquisition, meta.get("acquisition")),
+        acquisition=_build(Acquisition, meta.get("acquisition")) or Acquisition(),
         processing=_build(SpectralProcessing, meta.get("processing")),
-        source=_build_source_ref(meta.get("source")),
+        source=_build_source_ref(meta.get("source")) or SourceRef(),
         provenance=Provenance(
             step=provenance.get("step", ""),
             parents=tuple(provenance.get("parents") or ()),

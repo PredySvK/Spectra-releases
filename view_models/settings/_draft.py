@@ -3,6 +3,7 @@
 from typing import Any
 
 from core.settings import SETTING_DEFINITIONS
+from view_models.display_prefix import resolve_display_prefix_for_unit_change
 from ._pages import SETTINGS_FIELD_KEYS, SETTINGS_IMMEDIATE_KEYS, SETTINGS_PROJECT_KEYS, SettingsPage
 
 
@@ -22,10 +23,11 @@ class SettingsDraft:
         return self._edited.get(key, default)
 
     def set_value(self, key: str, value: Any) -> None:
+        """Draft ``value``; a new acceleration unit keeps the prefix only if the unit offers it."""
         self._edited[key] = value
-        if key == "global_unit_acceleration" and value == "g":
-            if self._edited.get("prefix_acceleration") in ("k", "M"):
-                self._edited["prefix_acceleration"] = "none"
+        if key == "global_unit_acceleration":
+            self._edited["prefix_acceleration"] = resolve_display_prefix_for_unit_change(
+                self._edited["prefix_acceleration"], value)
 
     @property
     def dirty_keys(self) -> set[str]:

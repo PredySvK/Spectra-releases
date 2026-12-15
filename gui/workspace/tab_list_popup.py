@@ -15,6 +15,14 @@ from PySide6.QtWidgets import (
 from view_models.tab_label import TabSearchEntry, filter_tab_entries
 
 
+def holds_tab(tabs, widget) -> bool:
+    """True while `widget` is one of `tabs`' tabs, compared by identity -- the
+    check an action waiting on a menu, dialog or this list makes on the tab it
+    captured (AS02). Never `tabs.indexOf(widget)`: a closed tab is deleted
+    later, and Qt raises on a deleted widget."""
+    return any(tabs.widget(index) is widget for index in range(tabs.count()))
+
+
 class TabListPopup(QDialog):
     """Searchable popup listing open tabs in the workspace (#848)."""
 
@@ -68,7 +76,7 @@ class TabListPopup(QDialog):
             tooltip = tabs.tabToolTip(i)
             self._entries.append(
                 TabSearchEntry(
-                    index=i,
+                    tab=widget,
                     title=title,
                     tooltip=tooltip,
                     is_active=(i == curr_idx),
@@ -85,7 +93,10 @@ class TabListPopup(QDialog):
                 display_text = f"● {display_text}"
             item.setText(display_text)
             item.setToolTip(entry.tooltip)
-            item.setData(Qt.ItemDataRole.UserRole, entry.index)
+            # The row of the entry in the list taken at opening, never the
+            # tab itself: a QVariant holds a widget by a bare pointer, which
+            # dangles once a closed tab is deleted.
+            item.setData(Qt.ItemDataRole.UserRole, self._entries.index(entry))
             self.list_widget.addItem(item)
             if entry.is_active and not self.list_widget.currentItem():
                 self.list_widget.setCurrentItem(item)
@@ -98,9 +109,13 @@ class TabListPopup(QDialog):
         self._render_items(filtered)
 
     def _on_item_activated(self, item: QListWidgetItem) -> None:
-        index = item.data(Qt.ItemDataRole.UserRole)
-        if index is not None and 0 <= index < self._tabs.count():
-            self._tabs.setCurrentIndex(index)
+        # The item holds its tab by identity: a tab closed or moved while the
+        # list was open never focuses whichever tab took its place (AS02).
+        row = item.data(Qt.ItemDataRole.UserRole)
+        if row is not None:
+            tab = self._entries[row].tab
+            if holds_tab(self._tabs, tab):
+                self._tabs.setCurrentWidget(tab)
         self.accept()
 
     def keyPressEvent(self, event):

@@ -54,7 +54,7 @@ class WorkflowView(QWidget):
         self._app_context = app_context
         self._workflow: Optional[Workflow] = None
         self._selected_block_id: Optional[str] = None
-        # Unapplied block settings carried across one canvas redraw (§1.270).
+        # Unapplied block settings carried across one canvas redraw (§1.199).
         self._draft: Optional[BlockSettingsDraft] = None
         self._build_ui()
         QApplication.instance().focusChanged.connect(self._watch_focused_descendant)
@@ -281,7 +281,7 @@ class WorkflowView(QWidget):
 
     def _refresh_canvas(self, keep_block_id: Optional[str] = None, keep_draft: bool = False) -> None:
         """Redraw the canvas and Properties; `keep_draft` carries the block
-        settings typed and not applied yet to the same block (§1.270)."""
+        settings typed and not applied yet to the same block (§1.199)."""
         self._draft = self._typed_draft() if keep_draft else None
         self._refresh_history_actions()
         self.lbl_edit_refusal.clear()

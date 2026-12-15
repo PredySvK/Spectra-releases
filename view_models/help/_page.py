@@ -31,6 +31,7 @@ HELP_MATH_RENDER_SCRIPT = ('renderMathInElement(document.body,{delimiters:[{left
 
 @dataclass(frozen=True)
 class HelpPage:
+    """One Help topic rendered to HTML, with the anchors of its headings."""
     topic_id: str
     title: str
     html: str

@@ -8,7 +8,7 @@ from typing import Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from core.axis_projections import AxisScreenRule
-from view_models.plot import Trace
+from view_models.plot import AxisFrame, Trace, resolve_trace_axis
 
 
 @dataclass(frozen=True)
@@ -63,16 +63,19 @@ def resolve_cursor_point(
     transforms: Mapping[str, AxisTransform],
     mouse_px: Tuple[float, float],
     radius_px: float,
+    axis_frame: AxisFrame = AxisFrame(),
 ) -> Optional[CursorPoint]:
     """The sample within ``radius_px`` of the mouse nearest to it, or None.
 
-    ``transforms`` is keyed by ``Trace.axis``; a trace whose axis has no transform
-    is skipped. Only ``traces`` are candidates (the visible ones).
+    ``transforms`` is keyed by the Y axis a trace is drawn on in ``axis_frame``
+    (``resolve_trace_axis``: over a spectrogram the secondary one); a trace whose
+    axis has no transform is skipped. Only ``traces`` are candidates (the visible ones).
     """
     mx, my = mouse_px
     best: Optional[CursorPoint] = None
     for trace in traces:
-        t = transforms.get(trace.axis)
+        axis = resolve_trace_axis(trace, axis_frame)
+        t = transforms.get(axis)
         if t is None or len(trace.x) == 0:
             continue
         x = np.asarray(trace.x, dtype=float)
@@ -101,5 +104,5 @@ def resolve_cursor_point(
             continue
         i = lo + k
         best = CursorPoint(trace, i, float(trace.x[i]) * t.x_rule.scale, float(trace.y[i]),
-                           trace.axis == "secondary", d)
+                           axis == "secondary", d)
     return best

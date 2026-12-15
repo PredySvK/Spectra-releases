@@ -1,6 +1,6 @@
 """
-`TemplateWizardJobs`: the import wizard's background work on the `JobRunner`
-port -- reading the samples (at opening, when files are added, and again when
+`TemplateWizardJobs`: the import wizard's background work, run through the
+wizard's own Job owner (background-work §1.412) -- reading the samples (at opening, when files are added, and again when
 the text format changes), the further files of the first sample's kind, and the
 preview of every sample -- and the one rule for whether the preview still holds.
 
@@ -31,17 +31,18 @@ from typing import Callable, Dict, Iterable, Optional, Sequence, Tuple
 from core.import_template import ImportTemplate
 from core.jobs import job_step
 from io_modules.import_template import TextFormat, build_text_format, read_more_samples, read_samples
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import DIALOG_CLOSED, JobOwner, JobOwnerLevel, WorkKind
 from view_models.import_template import (
     ROLES_CUT, ROLES_REFUSED, ROLES_SELECTED, STALE_PREVIEW, SamplePreview, TemplateWizard, WizardEnding,
     build_duplicate_groups, build_sample_preview,
 )
 
-SAMPLES_SLOT_KEY = "import_template_samples"
-ADDED_SLOT_KEY = "import_template_added_samples"
-SAMPLE_PREVIEW_SLOT_KEY = "import_template_sample_preview"
-SAMPLE_DUPLICATES_SLOT_KEY = "import_template_sample_duplicates"
-_SLOT_KEYS = (SAMPLES_SLOT_KEY, ADDED_SLOT_KEY, SAMPLE_PREVIEW_SLOT_KEY, SAMPLE_DUPLICATES_SLOT_KEY)
+# The wizard's kinds of work. Each replaces its older run on the same wizard:
+# only the answer to the question asked now is wanted.
+READ_SAMPLES = WorkKind("read_samples", replaces=True)           # at opening and when the text format changed
+READ_ADDED_SAMPLES = WorkKind("read_added_samples", replaces=True)   # an Add: the newer read holds every file asked for
+PREVIEW_SAMPLES = WorkKind("preview_samples", replaces=True)
+CHECK_DUPLICATES = WorkKind("check_duplicates", replaces=True)
 # How long typing pauses before its preview starts; a newer change starts the pause again.
 PREVIEW_PAUSE_MS = 250
 
@@ -67,12 +68,14 @@ class TemplateWizardJobs:
 
     `on_change(kind)` runs on the thread that called the method that started
     the work -- the GUI thread in the application -- with one of the
-    `SAMPLES_*` kinds. Nothing here waits: every read is a job on `runner`,
-    and a newer job of a kind supersedes the older one through its slot.
+    `SAMPLES_*` kinds. Nothing here waits: every read is a job of the
+    wizard's own Job owner, opened below `owner`, and a newer job of a kind
+    replaces the older one. Two wizards are two owners and never cancel each
+    other; `cancel()` ends this one's, and nothing of its work lands after.
     """
 
-    def __init__(self, runner: JobRunner, on_change: Callable[[str], None], ending: Optional[WizardEnding] = None):
-        self.runner = runner
+    def __init__(self, owner: JobOwner, on_change: Callable[[str], None], ending: Optional[WizardEnding] = None):
+        self._jobs = owner.open(JobOwnerLevel.TAB, "Import wizard")
         self.on_change = on_change
         self.ending = ending if ending is not None else WizardEnding()
         self.wizard: Optional[TemplateWizard] = None
@@ -103,19 +106,19 @@ class TemplateWizardJobs:
             self.on_change(SAMPLES_OPENED)
             self.run_preview()
 
-        self.runner.submit(
-            "Read the import wizard's samples",
-            steps=[job_step("Read samples", _read_opening, taken,
-                            build_text_format(template) if template is not None else TextFormat())],
-            lane="interactive", slot_key=SAMPLES_SLOT_KEY, quiet=True,
+        self._jobs.run(
+            READ_SAMPLES, "Read the import wizard's samples",
+            [job_step("Read samples", _read_opening, taken,
+                      build_text_format(template) if template is not None else TextFormat())],
+            lane="interactive", quiet=True,
             on_step=lambda landed, _index: opened(landed),
             on_error=lambda message, _index: self._say(f"The samples cannot be read: {message}"))
 
     def add_samples(self, paths: Iterable[str]) -> None:
         """
         Reads further samples on a worker; a file of another suffix is refused with the reason at once.
-        An Add while an earlier one is still being read reads the earlier files too, so the slot's newer
-        job holds every file asked for and superseding the older one loses none.
+        An Add while an earlier one is still being read reads the earlier files too, so the newer
+        job holds every file asked for and replacing the older one loses none.
         """
         if self.wizard is None:
             return
@@ -136,10 +139,10 @@ class TemplateWizardJobs:
             self.on_change(SAMPLES_CHANGED)
             self.run_preview()
 
-        self.runner.submit(
-            "Read further samples",
-            steps=[job_step("Read samples", read_samples, accepted, text_format)],
-            lane="interactive", slot_key=ADDED_SLOT_KEY, quiet=True,
+        self._jobs.run(
+            READ_ADDED_SAMPLES, "Read further samples",
+            [job_step("Read samples", read_samples, accepted, text_format)],
+            lane="interactive", quiet=True,
             on_step=lambda reads, _index: landed(reads),
             on_error=lambda message, _index: self._fail_adding(message))
 
@@ -221,18 +224,18 @@ class TemplateWizardJobs:
                 self.on_change(SAMPLES_CHANGED)
                 self.run_preview()
 
-            self.runner.submit(
-                "Read the import wizard's samples again",
-                steps=[job_step("Read samples", read_samples, self.wizard.sample_paths, text_format)],
-                lane="interactive", slot_key=SAMPLES_SLOT_KEY, quiet=True, delay_ms=delay_ms,
+            self._jobs.run(
+                READ_SAMPLES, "Read the import wizard's samples again",
+                [job_step("Read samples", read_samples, self.wizard.sample_paths, text_format)],
+                lane="interactive", quiet=True, delay_ms=delay_ms,
                 on_step=lambda reads, _index: reread(reads),
                 on_error=lambda message, _index: self._say(f"The samples cannot be read: {message}"))
             return
         asked = self._question()
-        self.runner.submit(
-            "Import wizard preview",
-            steps=[job_step("Preview", build_sample_preview, self.wizard.samples, asked[0])],
-            lane="interactive", slot_key=SAMPLE_PREVIEW_SLOT_KEY, quiet=True, delay_ms=delay_ms,
+        self._jobs.run(
+            PREVIEW_SAMPLES, "Import wizard preview",
+            [job_step("Preview", build_sample_preview, self.wizard.samples, asked[0])],
+            lane="interactive", quiet=True, delay_ms=delay_ms,
             on_step=lambda preview, _index: self._land_preview(asked, preview),
             on_error=lambda message, _index: self._say(f"The preview failed: {message}"))
 
@@ -283,10 +286,10 @@ class TemplateWizardJobs:
             self._duplicate_note = f"The check failed: {message}"
             self.on_change(SAMPLES_DUPLICATES)
 
-        self.runner.submit(
-            "Check the first sample for duplicate curves",
-            steps=[job_step("Check", build_duplicate_groups, self.wizard.samples[0], self.wizard.template)],
-            lane="interactive", slot_key=SAMPLE_DUPLICATES_SLOT_KEY, quiet=True,
+        self._jobs.run(
+            CHECK_DUPLICATES, "Check the first sample for duplicate curves",
+            [job_step("Check", build_duplicate_groups, self.wizard.samples[0], self.wizard.template)],
+            lane="interactive", quiet=True,
             on_step=lambda groups, _index: landed(groups),
             on_error=lambda message, _index: failed(message))
 
@@ -325,9 +328,8 @@ class TemplateWizardJobs:
     # ---- the end ------------------------------------------------------------------------------
 
     def cancel(self) -> None:
-        """Stops every job of the wizard; their results never land."""
-        for key in _SLOT_KEYS:
-            self.runner.cancel_slot(key)
+        """Ends the wizard's Job owner: every job of it stops and nothing of it lands."""
+        self._jobs.end(DIALOG_CLOSED)
         self._adding = ()
 
     # ---- inside -------------------------------------------------------------------------------

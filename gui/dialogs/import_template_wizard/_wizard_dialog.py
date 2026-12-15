@@ -24,11 +24,12 @@ from PySide6.QtWidgets import (
 
 from core.import_template import ImportTemplate
 from gui.dialogs.import_template_dialog import write_library_copy
+from gui.job_owner import end_when_destroyed
 from orchestration.import_template import (
     SAMPLES_CHANGED, SAMPLES_CHOICE, SAMPLES_DUPLICATES, SAMPLES_MESSAGE, SAMPLES_OPENED, SAMPLES_PREVIEW,
     SAMPLES_ROLES, TemplateWizardJobs,
 )
-from orchestration.jobs import JobRunner
+from orchestration.job_owner import JobOwner
 from view_models.import_template import (
     ACTION_APPLY, ACTION_SAVE, ACTION_SAVE_AS_NEW, ENDING_LIBRARY, SAVED_APPLIED, STEP_CHECK,
     STEP_ROLES, STEP_SAMPLES, STEP_TABLE, WizardEnding,
@@ -61,7 +62,7 @@ class TemplateWizardDialog(QDialog):
     keeps its name and ends in Apply.
     """
 
-    def __init__(self, parent, sample_paths: Sequence[str], job_runner: JobRunner, *, library_folder=None,
+    def __init__(self, parent, sample_paths: Sequence[str], owner: JobOwner, *, library_folder=None,
                  builtin_names: Optional[Iterable[str]] = None, template: Optional[ImportTemplate] = None,
                  ending: str = ENDING_LIBRARY, taken_names=()):
         super().__init__(parent)
@@ -77,7 +78,8 @@ class TemplateWizardDialog(QDialog):
         self.builtin_names = tuple(builtin_names) if builtin_names is not None else None
         self.saved_template: Optional[ImportTemplate] = None
         self.saved_as = ""
-        self.jobs = TemplateWizardJobs(job_runner, self._on_jobs, self.ending_rules)
+        self.jobs = jobs = TemplateWizardJobs(owner, self._on_jobs, self.ending_rules)
+        end_when_destroyed(self, jobs.cancel)
         self._build()
         self._set_step(STEP_SAMPLES)
         self.pages.setEnabled(False)

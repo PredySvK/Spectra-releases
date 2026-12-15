@@ -284,7 +284,7 @@ class AccReaderUnv:
         # which stores X/Y pairs instead of plain Y values) or a byte count
         # that doesn't match num_pts*itemsize all get left out of
         # _dataset_offsets -- read_single_channel_data then transparently
-        # falls back to pyuff.read_sets for just that one dataset.
+        # falls back to pyuff.read_datasets for just that one dataset.
         itemsize = self._REAL_ORD_DATA_TYPES.get(ord_data_type)
         layout_ok = (
             fp_fmt == 2
@@ -310,7 +310,7 @@ class AccReaderUnv:
     def _load_channels_via_pyuff(self, run_index: MeasurementRunIndex):
         uff = pyuff.UFF(self.file_path)
         try:
-            datasets = uff.get_set_types()
+            datasets = uff.get_dataset_types()
         except Exception as e:
             raise ValueError(f"Not a readable UNV file: {e}") from e
         if len(datasets) == 0:
@@ -324,7 +324,7 @@ class AccReaderUnv:
             if not ds_str.startswith('58'):
                 continue
             try:
-                ds_header = uff.read_sets(setn=idx, header_only=True)
+                ds_header = uff.read_datasets(index=idx, header_only=True)
 
                 id1 = str(ds_header.get('id1', '')).strip()
                 id2 = str(ds_header.get('id2', '')).strip()
@@ -410,7 +410,7 @@ class AccReaderUnv:
 
     def _read_single_channel_via_pyuff(self, dataset_index: int) -> RawChannel:
         uff = pyuff.UFF(self.file_path)
-        ds = uff.read_sets(setn=dataset_index)
+        ds = uff.read_datasets(index=dataset_index)
 
         func_type = int(ds.get('func_type', FUNC_TYPE_TIME_RESPONSE))
         if not is_time_response(func_type):

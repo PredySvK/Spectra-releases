@@ -20,6 +20,8 @@ them, it does not implement them.
 from orchestration.live_compute._cache_hit import (
     build_cache_hit_line,
     build_curve_subject,
+    build_wanted_block_params,
+    read_cached_blocks,
     resolve_cache_finder,
 )
 from orchestration.live_compute._restore_config import (
@@ -51,6 +53,8 @@ __all__ = [
     "RestoreConfig",
     "build_cache_hit_line",
     "build_curve_subject",
+    "build_wanted_block_params",
+    "read_cached_blocks",
     "build_restore_config_line",
     "run_overall_level_drops",
     "run_live_compute",

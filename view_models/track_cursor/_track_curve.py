@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from core.cursor_config import DEFAULT_TRACK_TABLE_FIELDS, FIELD_X, FIELD_Z, VALUE_FIELDS, CursorConfig
+from core.cursor_config import DEFAULT_TRACK_TABLE_FIELDS, FIELD_X, FIELD_Z, CursorConfig
 from core.units import UnitPreferences
 from view_models.cursor import build_curve_field
 from view_models.display_prefix import NumberFormat, resolve_number_format
-from view_models.plot import Trace
-
-# The curve's own metadata fields: {key: (label, text)} (view_models.cursor.read_curve_metadata).
-MetadataReader = Callable[[Trace, Iterable[str]], Mapping[str, Tuple[str, str]]]
+from view_models.plot import AxisFrame, DrawnCurves, Trace, resolve_trace_axis
 
 
 @dataclass(frozen=True, eq=False)
@@ -25,6 +22,8 @@ class TrackCurve:
     breaks a tie between equal values. ``readable`` is False for an X that is not
     strictly monotonic: such a curve passes some X more than once and is never read.
     ``metadata`` is read once, here, not on every move of the line.
+    ``right_axis`` is whether the graph draws the curve on its right Y axis
+    (``resolve_trace_axis``: over a Shown spectrogram every curve is).
     """
 
     trace: Trace
@@ -33,6 +32,7 @@ class TrackCurve:
     # X rising (a falling curve is turned round once) and the Y beside it; None when unreadable.
     _x: Optional[np.ndarray] = field(default=None, repr=False)
     _y: Optional[np.ndarray] = field(default=None, repr=False)
+    right_axis: bool = False
 
     @property
     def readable(self) -> bool:
@@ -90,13 +90,14 @@ def _rising(x: np.ndarray, y: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarr
     return None
 
 
-def _track_curve(trace: Trace, index: int, metadata: Mapping[str, Tuple[str, str]]) -> TrackCurve:
+def _track_curve(trace: Trace, index: int, metadata: Mapping[str, Tuple[str, str]], axis_frame: AxisFrame) -> TrackCurve:
     x = np.asarray(trace.x, dtype=float)
     y = np.asarray(trace.y, dtype=float)
     rising = _rising(x, y) if x.shape == y.shape else None
+    right_axis = resolve_trace_axis(trace, axis_frame) == "secondary"
     if rising is None:
-        return TrackCurve(trace, index, metadata)
-    return TrackCurve(trace, index, metadata, rising[0], rising[1])
+        return TrackCurve(trace, index, metadata, right_axis=right_axis)
+    return TrackCurve(trace, index, metadata, rising[0], rising[1], right_axis=right_axis)
 
 
 def _columns(curves: Sequence[TrackCurve], config: CursorConfig,
@@ -119,32 +120,29 @@ def _columns(curves: Sequence[TrackCurve], config: CursorConfig,
 
 
 def build_track_curves(
-    traces: Sequence[Trace],
+    drawn: DrawnCurves,
     config: CursorConfig = CursorConfig(DEFAULT_TRACK_TABLE_FIELDS),
     *,
-    metadata_reader: Optional[MetadataReader] = None,
-    x_scale: float = 1.0,
-    x_unit: str = "",
-    x_quantity: str = "",
     prefs: UnitPreferences | None = None,
 ) -> TrackCurves:
-    """The drawn ``traces`` (legend order) made ready for the line; once per redraw.
+    """The graph's drawn curves (legend order) made ready for the line; once per redraw.
 
-    Checks each curve's X once, reads ``config``'s metadata fields once per curve
-    with ``metadata_reader`` (none when the choice holds only value fields),
-    decides the columns and how X is written (``x_scale`` turns native X into the
-    axis's ``x_unit``, Hz to RPM), so a move of the line only interpolates.
+    Reads what is on screen (``drawn``, the same DrawnCurves the Cursor reads,
+    cursors §1.261): its Axis frame decides the Y axis each curve is drawn on
+    and its bottom axis how X is written (scale turns native X into the axis's
+    unit, Hz to RPM). Checks each curve's X once and takes ``config``'s metadata
+    fields from the image's one metadata read (none when the choice holds only
+    value fields), so a move of the line only interpolates.
     """
-    keys = tuple(key for key in config.fields if key not in VALUE_FIELDS)
     curves = tuple(
-        _track_curve(trace, index, metadata_reader(trace, keys) if metadata_reader is not None and keys else {})
-        for index, trace in enumerate(traces)
+        _track_curve(trace, index, drawn.metadata.read(trace, config.fields), drawn.axis_frame)
+        for index, trace in enumerate(drawn.traces)
     )
     return TrackCurves(
         curves=curves,
         columns=_columns(curves, config, prefs),
-        x_format=resolve_number_format(x_unit, prefs, quantity=x_quantity),
-        x_scale=x_scale,
+        x_format=resolve_number_format(drawn.x_axis.unit, prefs, quantity=drawn.axis_frame.x_quantity),
+        x_scale=drawn.x_axis.scale,
         prefs=prefs,
     )
 

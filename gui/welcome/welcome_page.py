@@ -27,13 +27,14 @@ from PySide6.QtWidgets import (
 from core.app_metadata import APP_TITLE
 from core.recent_projects import RecentProject
 from io_modules.changelog import ChangelogEntry
+from orchestration.job_owner import WorkKind
 from orchestration.recent_projects import run_recent_project_check
 from view_models.recent_projects import format_when
 from gui.appearance import APP_TOKENS
 
 
 if TYPE_CHECKING:
-    from orchestration.jobs import JobRunner
+    from orchestration.job_owner import ProjectJobOwner
 
 # The recent list on the Welcome screen stays short on purpose -- the full
 # history is in the Project ribbon drop-down.
@@ -42,7 +43,9 @@ _WELCOME_RECENT_LIMIT = 5
 # Widest a changelog screenshot is drawn: the 960 px column minus margins and scrollbar.
 _SCREENSHOT_MAX_WIDTH = 860
 
-_WELCOME_RECENT_SLOT = "welcome_page_recent_check"
+# Under the open project's owner, like the ribbon's: the page re-populates its
+# list, and so re-checks it, each time it is shown again.
+_WELCOME_RECENT_CHECK = WorkKind("Welcome page recent check", replaces=True)
 
 
 # Extensions a drop is allowed to be. A folder is also accepted (durability
@@ -81,9 +84,9 @@ class WelcomePage(QWidget):
     open_recent_requested = Signal(str)
     path_dropped = Signal(str)
 
-    def __init__(self, job_runner: JobRunner, parent=None):
+    def __init__(self, project_jobs: ProjectJobOwner, parent=None):
         super().__init__(parent)
-        self.job_runner = job_runner
+        self.project_jobs = project_jobs
         self.setAcceptDrops(True)
         self._build_ui()
 
@@ -194,8 +197,8 @@ class WelcomePage(QWidget):
             return
 
         run_recent_project_check(
-            self.job_runner, [entry.path for entry in shown],
-            slot_key=_WELCOME_RECENT_SLOT, on_checked=self._on_recent_checked,
+            self.project_jobs.current, _WELCOME_RECENT_CHECK, [entry.path for entry in shown],
+            on_checked=self._on_recent_checked,
         )
 
     def _find_item_by_path(self, path: str) -> Optional[QListWidgetItem]:

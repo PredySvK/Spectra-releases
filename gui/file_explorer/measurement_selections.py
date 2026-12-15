@@ -10,8 +10,9 @@ the session (which marks the project unsaved). A selection's context menu
 offers Edit, Rename (the workflows' Input nodes follow the new name) and Delete
 (nothing cascades; the workflows that used it show "Not ready", #463).
 
-The counts are resolved on the job runner, one job for the whole list,
-superseded by the next refresh. `selections_changed` tells the composition
+The counts are resolved on the job runner under the project's Job owner, one
+job for the whole list, replaced by the next refresh and dropped when the
+project is replaced (background-work §1.412). `selections_changed` tells the composition
 root a Selection was stored, so the Workflow panel's `Input selection:`
 combo offers it at once.
 """
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.jobs import JobState, job_step
+from orchestration.job_owner import ProjectJobOwner, WorkKind
 from selection.measurement_selection import resolve
 from selection.source_facets import all_pool_sources
 from view_models.measurement_selection import NOT_COUNTED, describe_counts
@@ -30,7 +32,7 @@ from view_models.measurement_selection import NOT_COUNTED, describe_counts
 from gui.dialogs.measurement_selection_dialog import MeasurementSelectionDialog
 from gui.workspace.channel_drop_target import SELECTION_DRAG_MIME
 
-_COUNT_SLOT = "measurement_selections.count"
+_COUNT = WorkKind("Selection count", replaces=True)
 
 
 def _count_all(selections, sources, schema) -> list:
@@ -52,10 +54,10 @@ class MeasurementSelectionsPanel(QWidget):
     # A double click: the composition root draws it in a new graph (#465).
     selection_activated = Signal(str)
 
-    def __init__(self, app_context, job_runner, parent=None):
+    def __init__(self, app_context, project_jobs: ProjectJobOwner, parent=None):
         super().__init__(parent)
         self.app_context = app_context
-        self._job_runner = job_runner
+        self._project_jobs = project_jobs
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -74,24 +76,25 @@ class MeasurementSelectionsPanel(QWidget):
         return self.app_context.pool.schema().master
 
     def refresh(self) -> None:
-        """Re-list the project's selections and recount them on the job runner."""
+        """
+        Re-list the project's selections and recount them under the open
+        project's owner. An empty list still runs its (empty) count, so it
+        replaces an older one that would fill stale rows.
+        """
         session = self.app_context.project_session
         selections = session.selections()
         self._fill([(s.name, "counting…") for s in selections])
-        if not selections:
-            self._job_runner.cancel_slot(_COUNT_SLOT)
-            return
-        self._job_runner.submit(
-            "Count Selections",
+        self._project_jobs.current.run(
+            _COUNT, "Count Selections",
             [job_step("Count", _count_all, selections,
                       all_pool_sources(session.project), self._schema())],
-            lane="interactive", slot_key=_COUNT_SLOT, quiet=True,
+            lane="interactive", quiet=True,
             on_step=lambda rows, _index: self._show_counts(rows),
             on_done=lambda record: self._count_ended(record, selections),
         )
 
     def _count_ended(self, record, selections) -> None:
-        # A newer count supersedes this one and fills the list itself.
+        # Only the newest count of the open project lands here (the owner's check).
         if record.state is JobState.CANCELLED:
             self._fill([(s.name, NOT_COUNTED) for s in selections])
 
@@ -126,7 +129,7 @@ class MeasurementSelectionsPanel(QWidget):
     def _open_editor(self, existing) -> Optional[str]:
         session = self.app_context.project_session
         dialog = MeasurementSelectionDialog(
-            session, self._schema(), self._job_runner, selection=existing,
+            session, self._schema(), self._project_jobs.current, selection=existing,
             taken_names=[s.name for s in session.selections()
                          if existing is None or s.name != existing.name],
             settings=getattr(self.app_context, "settings", None), parent=self)

@@ -1,4 +1,8 @@
-# gui/bottom_panels/log_widget.py
+"""
+The System Log: the read-only, timestamped log panel of the bottom dock.
+
+Every `app_context.log(...)` line ends up here through `LogWidget.log_message`.
+"""
 from datetime import datetime
 
 from PySide6.QtCore import Qt

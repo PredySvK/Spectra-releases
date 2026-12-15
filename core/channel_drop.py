@@ -40,6 +40,11 @@ PENS_KEY = "saved_pens"
 """The key a reopened tab's channel carries its curves' saved pens under
 (`TraceSpec.pens`), so each curve comes back in its colour (#1062)."""
 
+SHOWN_KEY = "saved_shown"
+"""The key a reopened tab's channel carries under whether the tab was saved
+showing its spectrogram (`TraceSpec.shown`, dock §1.380 b.2); absent when the
+tab was saved before that was recorded."""
+
 TACHO_KEY = "tacho_channel"
 """The key a spectrogram's channel carries the tacho the user dropped onto it
 under: that tacho's address in the channel's own file, `{"channel_name": ...,

@@ -1,21 +1,23 @@
 # Runtime dependencies for Spectra.
 #
-# Hand-curated, NOT `pip freeze`: the working .venv is shared with unrelated
-# projects (a whole Django stack), so a freeze would be mostly noise. Every line
-# here is a package actually imported by core/, io_modules/, signal_processing/,
+# Hand-curated, NOT `pip freeze`: a freeze would also list every transitive
+# dependency and the dev tools below. Every line here is a package actually
+# imported by core/, io_modules/, signal_processing/,
 # gui/ or the app shell -- checked by deptry from pytest
 # (tests/test_architecture.py::test_requirements_match_imports).
 #
 # Versions are pinned to what the project is developed and tested against.
 
-PySide6==6.11.1
+PySide6==6.12.1
 pyqtgraph==0.14.0
-numpy==2.5.1
-scipy==1.18.0
-pandas==3.0.5
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.2
 openpyxl==3.1.5   # pandas' .xlsx engine (Excel export)
 h5py==3.16.0
-Pint==0.25.3
-pyuff==2.5.6
-markdown-it-py==4.2.0   # Help pages (Markdown -> HTML)
+Pint==0.26.2
+pyuff==2.8.0
+markdown-it-py==4.3.0   # Help pages (Markdown -> HTML)
+mcp==2.3.0   # MCP server (io_modules/mcp_binding, spectra_mcp.py)
+python-pptx==1.0.2   # Reports (.pptx, io_modules/report)
 

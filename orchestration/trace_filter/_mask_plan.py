@@ -16,7 +16,7 @@ from selection.trace_filter import (
 )
 from session.trace_filter import FilterSelectionStore
 from view_models.plot import Mask, Trace
-from view_models.trace_filter import identity_for_trace
+from view_models.trace_filter import identity_for_item
 
 
 @dataclass(frozen=True)
@@ -51,12 +51,12 @@ def plan_mask_application(
     The key is computed before the dock's traces are walked, so an unchanged
     dock -- every focus event -- bails out cheaply. The offering is in the
     key, not just in the predicate: repopulating the panel can change which
-    values are gated at all (§1.29) while leaving the selection byte-for-byte
+    values are gated at all (§1.56) while leaving the selection byte-for-byte
     identical.
 
     The predicate closes over the live `FilterSelection`, not a copy:
     `_draw_all()` calls it fresh every draw, so a later edit to that selection
-    (a checkbox click, the §1.29 default-everything heuristic) is picked up
+    (a checkbox click, the §1.56 default-everything heuristic) is picked up
     on the next reapply with no rebuild. It resolves each trace's identity on
     every call rather than memoising it (#336). The missing-range warnings
     are computed here, once per rebuild, so `trace_matches` stays a pure
@@ -75,7 +75,7 @@ def plan_mask_application(
     selection = store.active_selection(active_profile_id, dock_id)
 
     def identity(trace: Trace) -> TraceIdentity:
-        return identity_for_trace(trace, sources_by_path, result_set_labels)
+        return identity_for_item(trace, sources_by_path, result_set_labels)
 
     def predicate(trace: Trace) -> bool:
         return trace_matches(identity(trace), selection, schema, offered)

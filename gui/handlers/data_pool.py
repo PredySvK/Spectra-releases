@@ -13,11 +13,11 @@ user is most likely to think the application has died.
 The run itself -- which folders are read, in what order, what each one does to
 the pool, and what the whole thing adds up to -- is
 `orchestration.data_pool.PoolIngestUseCase`, submitted through the QtJobRunner
-as a `JobRunner`. What is left here is everything the use
+as the work of the project's Job owner. What is left here is everything the use
 case deliberately cannot do: the modal progress dialog, the Cancel button, the
-application-shell effects of each folder, the explorer refresh, the
-conflict dialog and the failure popup. Editing an Import template -- from the
-misfit report or the project's copy -- is the same split: the wizard, the
+application-shell effects of each folder, the redraw after every
+change of the pool (`pool_changed`), the conflict dialog and the failure
+popup. Editing an Import template -- from the misfit report or the project's copy -- is the same split: the wizard, the
 consequence summary, the misfit report and the library question are dialogs
 here, answering the use case's `IngestAskers`; their order, and the one run an
 edit ends in, are the use case's.
@@ -28,9 +28,9 @@ the job's `progress_keyword`) that the scan calls as it re-parses each stale
 file; the QtJobRunner mirrors that onto `JobRecord.sub_done/sub_total` and the
 dialog reads `record.percent`.
 
-The two hazards of background work are the manager's business
-rather than this module's: a second Add supersedes the first through
-`slot_key`, and Cancel goes through `job_runner.cancel`, which stops
+The two hazards of background work are the Job owner's
+business rather than this module's: a second Add replaces the first, a New or
+Open ends the project's owner and nothing of its runs lands, and Cancel stops
 dispatching further folders and drops what the one in flight returns.
 
 The modal progress dialog is deliberately still here rather than being left to
@@ -51,9 +51,11 @@ import os
 from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox, QProgressDialog
 
+from gui.job_owner import mark_stoppable_progress
 from orchestration.data_pool import (
     EditedTemplate, IngestAskers, IngestRequest, MissingMeasurementCheck, PoolIngestUseCase,
 )
+from orchestration.job_owner import ProjectJobOwner
 
 
 class DataPoolHandler(QObject):
@@ -67,48 +69,83 @@ class DataPoolHandler(QObject):
     used to be cached on the main window for exactly that reason; the
     composition root owns it now (#240).
 
-    Per-run state is the use case's business, not this object's: a superseded
+    Per-run state is the use case's business, not this object's: a replaced
     ingest's late-arriving folder never reaches `_on_finished` here, so the
     dialog and job id below always belong to the run currently on screen
-    (audit 02, S3/3.1).
+    (audit 02, S3/3.1). The ingest and the Missing measurement check serve the
+    project as opened: `start_project` builds them anew for the next one.
 
     `explorer_panel` arrives after construction: this handler has to exist
     before `UnvChannelExplorer`, which hands it down to the three panels that
     call it, while the panel it refreshes is that same explorer.
+
+    Every change of the pool -- Add, Refresh, Remove, Locate, the Missing
+    measurement check, a project's restore or swap, a Test setup assignment --
+    ends in `pool_changed`, which redraws everything that reads the pool
+    (§1.414). No action chooses its own redraw, so none can forget one.
     """
 
-    def __init__(self, app_context, job_runner, parent_widget, *, read_folder=None):
+    def __init__(self, app_context, job_runner, parent_widget, *, read_folder=None,
+                 project_jobs: ProjectJobOwner):
         super().__init__(parent_widget)
         self.app_context = app_context
         self.parent_widget = parent_widget
         self.explorer_panel = None
-        self._on_moved_runs = None
         self._on_schema_changed = None
+        self._on_pool_changed = None
+        # The progress the dialog reads (`job_changed`, `record`) and the
+        # wizard's own work; the ingest runs through the project's Job owner.
         self.job_runner = job_runner
+        # The window's one: the project swap replaces it for every component.
+        self.project_jobs = project_jobs
+        self._read_folder = read_folder
+        self._dialog = None
+        self._build_project_work()
+        job_runner.job_changed.connect(self._on_job_changed)
+
+    def _build_project_work(self) -> None:
+        """The ingest and the Missing measurement check of the project open now."""
+        owner = self.project_jobs.current
         self._missing_check = MissingMeasurementCheck(
-            app_context.pool, job_runner, on_checked=self._on_missing_checked
+            self.app_context.pool, owner, on_checked=self._on_missing_checked
         )
         self._use_case = PoolIngestUseCase(
-            app_context.pool, app_context.project_session, job_runner,
-            missing_check=self._missing_check, read_folder=read_folder,
+            self.app_context.pool, self.app_context.project_session, owner,
+            missing_check=self._missing_check, read_folder=self._read_folder,
         )
-        self._dialog = None
-        job_runner.job_changed.connect(self._on_job_changed)
 
     def set_explorer_panel(self, explorer_panel) -> None:
         """Hands over the Explorer dock once the composition root has built it."""
         self.explorer_panel = explorer_panel
 
-    def set_moved_runs_listener(self, listener) -> None:
-        """Plugs in what the open graphs do when a scan landed the run of a
-        file of the project that moved (`Workspace.apply_moved_runs`)."""
-        self._on_moved_runs = listener
-
     def set_schema_changed_listener(self, listener) -> None:
         """Plugs in what the window does once the schema conflict dialog changed
         the schema: the same Filter panel and mask rebuild the Metadata Editor
-        runs (`ProjectDocumentHandler.refresh_filters_after_schema_change`)."""
+        runs (`MetadataSchemaHandler.refresh_filters_after_schema_change`)."""
         self._on_schema_changed = listener
+
+    def set_pool_changed_listener(self, listener) -> None:
+        """Plugs in what the window redraws from the pool beyond the explorer:
+        the Filter panel's round, whose Global card offers the pool's values
+        and narrows the tree by them (`FilterRoutingHandler.refresh_filter_panel`),
+        and the curves' metadata in every open graph (`Workspace.forget_curve_metadata`)."""
+        self._on_pool_changed = listener
+
+    def pool_changed(self) -> None:
+        """
+        Redraws everything that reads the Data Pool, after any change of it
+        (§1.414): the tree, the browser, the Filter panel and the curves'
+        metadata in the open graphs. Always
+        all of them -- the caller does not choose, so a new action cannot
+        forget one (audit 05, S69-2: an Add hid the measurement it added).
+        The tree first: the Filter panel's round narrows the tree it finds.
+        """
+        panel = self.explorer_panel
+        if panel is not None:
+            panel.rebuild_tree_view()
+            panel.refresh_browser()
+        if self._on_pool_changed is not None:
+            self._on_pool_changed()
 
     @property
     def is_running(self) -> bool:
@@ -204,19 +241,35 @@ class DataPoolHandler(QObject):
             self._dialog.setAutoClose(False)
             self._dialog.setAutoReset(False)
             self._dialog.canceled.connect(self._cancel_running)
+            # Its own questions must not wait for it, and a project swap
+            # simply stops the read (background-work §1.412 b.9).
+            mark_stoppable_progress(self._dialog)
             self._dialog.show()
 
         askers = self._askers(ask)
+        owner = self.project_jobs.current
 
         def _done(outcome):
             if on_finished is not None:
                 on_finished(outcome)
             self._on_finished(outcome)
-            # After the run's own reports, so a run it starts does not have its
-            # dialog closed by this one's finish.
-            self._start(self._use_case.plan_follow_up(outcome, askers))
+            # What the end asks or shows goes through the project's owner, not
+            # from this callback: never under another dialog, and not at all
+            # once the project is replaced (background-work §1.412 b.9).
+            owner.when_no_dialog(lambda: self._ask_after_finish(outcome, askers))
 
         self._use_case.start(request, askers=askers, on_folder=self._on_folder, on_finished=_done)
+
+    def _ask_after_finish(self, outcome, askers) -> None:
+        if outcome.ask_for_setup:
+            from gui.file_explorer.actions.assign_test_setup import execute_assign_test_setup
+            execute_assign_test_setup(self.app_context, self.explorer_panel, self,
+                                      list(outcome.added_paths))
+        self._report_conflicts(outcome)
+        self._report_failures(outcome)
+        # After the run's own reports, so a run it starts does not have its
+        # dialog closed by this one's finish.
+        self._start(self._use_case.plan_follow_up(outcome, askers))
 
     # ---- the questions (GUI thread) -------------------------------------
 
@@ -263,7 +316,7 @@ class DataPoolHandler(QObject):
             ENDING_MISFIT, ENDING_PROJECT, SAVED_NEW, TemplateWizardDialog,
         )
         dialog = TemplateWizardDialog(
-            self.parent_widget, [sample_path], self.job_runner, template=template,
+            self.parent_widget, [sample_path], self.project_jobs.current, template=template,
             ending=ENDING_MISFIT if from_misfits else ENDING_PROJECT, taken_names=taken_names)
         if dialog.exec() != QDialog.DialogCode.Accepted or dialog.saved_template is None:
             return None
@@ -324,11 +377,10 @@ class DataPoolHandler(QObject):
         if report.integrated is None:
             return
         self.app_context.apply_integrate_effects(report.integrated)
-        if report.integrated.moved_runs and self._on_moved_runs is not None:
-            self._on_moved_runs(report.integrated.moved_runs)
         # Redrawn per folder so a long queue shows its progress in the tree
-        # itself, not only in the dialog.
-        self._refresh_explorer()
+        # itself, not only in the dialog -- and the Filter panel with it, or
+        # a narrowed card would hide the folder until the end.
+        self.pool_changed()
 
     def _on_finished(self, outcome):
         self._close_dialog()
@@ -336,33 +388,22 @@ class DataPoolHandler(QObject):
         # A cancelled ingest reports nothing: the folders it did read are
         # already in the pool and in the tree, and the outcome of a run the
         # user just abandoned carries neither a summary nor conflicts.
-        self._refresh_explorer()
+        self.pool_changed()
         for message in outcome.log_messages:
             self.app_context.log(message)
-
-        if outcome.ask_for_setup:
-            from gui.file_explorer.actions.assign_test_setup import execute_assign_test_setup
-            execute_assign_test_setup(self.app_context, self.explorer_panel,
-                                      list(outcome.added_paths))
-
-        self._report_conflicts(outcome)
-        self._report_failures(outcome)
 
     def _on_missing_checked(self, outcome):
-        """The pool's Missing measurements changed: redraw the tree, say what is owed."""
+        """The pool's Missing measurements changed: redraw the tree, say what is
+        owed, and what the open tabs miss of a file back on disk is computed
+        again (dock §1.413 b.4)."""
         for message in outcome.log_messages:
             self.app_context.log(message)
-        panel = getattr(self.explorer_panel, "pool_panel", None)
-        if panel is not None:
-            panel.rebuild_tree_view()
+        tabs = getattr(self.app_context, "open_tab_channels", None)
+        if outcome.returned_paths and tabs is not None:
+            tabs.files_returned(outcome.returned_paths)
+        self.pool_changed()
 
     # ---- reporting ----------------------------------------------------
-
-    def _refresh_explorer(self):
-        panel = self.explorer_panel
-        if panel is not None:
-            panel.rebuild_tree_view()
-            panel.refresh_browser()
 
     def _report_conflicts(self, outcome):
         if not outcome.schema_conflicts:
@@ -385,32 +426,28 @@ class DataPoolHandler(QObject):
 
     # ---- cancellation --------------------------------------------------
 
-    def cancel(self):
+    def start_project(self):
         """
-        Drops a scan in flight, results and all.
+        Serves the project the swap just replaced the Job owner for.
 
-        Called whenever the project underneath the pool is replaced. The folders
-        being read were queued for the project that is going away; letting them
-        land afterwards registers them as data roots of the one that replaced it
-        and marks that project unsaved. add_paths() already supersedes a previous
-        ingest, but the paths that only sometimes queue a scan -- opening a project
-        whose data roots do not resolve, or New Project, which queues none at all
-        -- would otherwise leave the old one running. The existence check of
-        the old pool goes too, so its answer cannot mark the new one.
+        Ending the outgoing project's owner already stopped its scan and its
+        existence check, and nothing of them lands: the folders being read
+        were queued for the project that is going away, and letting them land
+        would register them as data roots of the one that replaced it. What is
+        left here is the dialog of that scan, and an ingest and a check built
+        for the incoming project's owner.
         """
-        self._cancel_running()
-        self._missing_check.cancel()
+        self._close_dialog()
+        self._build_project_work()
 
     def _cancel_running(self):
         """
-        Abandons whatever is in flight.
+        The user's Cancel of the run in flight.
 
-        The folder already being read is allowed to finish -- interrupting a
-        header read mid-file buys nothing -- but its result is dropped rather
-        than landing in the pool afterwards, and no further folder is started.
+        The scan stops between files and no further folder is started; what
+        it read is dropped rather than landing in the pool afterwards.
         """
-        if self._job_id is not None:
-            self.job_runner.cancel(self._job_id)
+        self._use_case.cancel()
         self._close_dialog()
 
     def _close_dialog(self):
@@ -439,7 +476,7 @@ class DataPoolHandler(QObject):
             f"POOL: Removed {len(directories)} folder(s) "
             f"({removed} measurement(s)) from the Data Pool."
         )
-        self._refresh_explorer()
+        self.pool_changed()
 
     def remove_measurements(self, file_paths) -> None:
         """
@@ -458,4 +495,40 @@ class DataPoolHandler(QObject):
             return
 
         self.app_context.log(f"POOL: Removed {removed} measurement(s) from the Data Pool.")
-        self._refresh_explorer()
+        self.pool_changed()
+
+    def relocate_measurement(self, old_path: str, new_path: str) -> None:
+        """
+        Swaps a Missing measurement for the file the user located, once the
+        project's entry already points at `new_path`.
+
+        The pool still holds a run built from the old path, so it goes, and
+        the folder the file now lives in is read; that is also what pulls in a
+        whole folder's worth of files if the data moved wholesale. The user
+        just picked the file, so it exists: its marker goes now, not after a
+        check on a worker.
+        """
+        pool = self.app_context.pool
+        pool.remove_pool_runs([old_path])
+        pool.drop_missing_paths([old_path])
+        self.pool_changed()
+        self.add_paths([new_path])
+
+    # ---- the project's pool --------------------------------------------
+
+    def restore_from_project(self) -> int:
+        """Fills the pool from the project's stored snapshot; returns the
+        measurements it holds (see AppContext.restore_pool_from_project)."""
+        recovered = self.app_context.restore_pool_from_project()
+        self.pool_changed()
+        return recovered
+
+    def empty(self) -> None:
+        """Empties the pool with the project that is going away: it is the open
+        project's working set, so it goes with the project. Left standing, it
+        showed the previous project's measurements against a project that has
+        no entry for any of them -- no test setup, no metadata, no unit
+        corrections -- and a Save As would have written that empty project
+        beside a full-looking tree."""
+        self.app_context.pool.clear_pool()
+        self.pool_changed()

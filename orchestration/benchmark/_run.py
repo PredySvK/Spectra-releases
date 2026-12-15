@@ -14,6 +14,7 @@ from core.dsp_configs import (OrderTrackingConfig, OverallLevelConfig, Spectrogr
 from io_modules.benchmark import BenchmarkPlan, read_machine_info, read_process_rss_mb
 from io_modules.data_accessor import DataAccessor
 from io_modules.measurement_files import discard_reader_caches, open_measurement_reader
+from orchestration.tacho import read_tacho
 from selection.tacho import find_tacho_channel
 from signal_processing.result_blocks import (TrackingScratch, compute_order_cuts,
                                              compute_overall_level, compute_spectrogram,
@@ -295,7 +296,7 @@ def _time_one_run(analysis: _Analysis, config, path: str, count,
             raise _Skipped(reason)
         tacho_block = None
         if tacho is not None and analysis.tracked:
-            tacho_block = DataAccessor.fetch_channel_data(run_index, tacho)  # times its own "read"
+            tacho_block = read_tacho(run_index, tacho)  # times its own "read"
         # Shared by all channels like the app does, and by the case's later runs.
         scratch = tracking.resolve_scratch(tacho_block, config) if analysis.tracked else {}
         for meta in resolve_benchmark_channels(run_index, tacho, count):

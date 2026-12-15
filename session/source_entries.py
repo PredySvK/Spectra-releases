@@ -174,7 +174,7 @@ class SourceEntriesMixin:
         load, so a stale stored copy -- e.g. a schema field dropped in a later
         app version -- would otherwise flag the project unsaved forever with
         nothing the user could actually save away. The one caller that changes
-        the schema on purpose (ProjectDocumentHandler.open_metadata_editor)
+        the schema on purpose (MetadataSchemaHandler.open_metadata_editor)
         already marks dirty itself via set_metadata_schema before calling this.
         """
         from io_modules.metadata_schema import parsed_metadata_for_row

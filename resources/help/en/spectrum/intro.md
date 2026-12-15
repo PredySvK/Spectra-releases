@@ -36,6 +36,10 @@ Linear average shows exactly the mean amplitude $\frac1M\sum_m \lvert X_m\rvert$
 
 $\bar P$ becomes $P_\text{canon}$ and is then shown as Linear, Power or PSD, RMS or Peak, with a Linear or dB axis: see [Amplitude format](topic:shared/amplitude_format). Frequency axis: $f_k=k\,f_s/N$.
 
+## New Curve: Match Graph
+
+Off (default): a channel dropped onto a spectrum graph is computed with the ribbon's settings. On: it takes FFT size, window, averaging, format and amplitude from the graph's first curve, so the comparison uses the same settings. Remove DC Offset always comes from the ribbon, and Refresh always uses the ribbon.
+
 ## Defaults
 
 | Setting | Default |

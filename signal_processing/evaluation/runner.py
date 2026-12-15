@@ -23,6 +23,12 @@ from signal_processing.evaluation.registry import EVALUATIONS
 def evaluate(evaluation_name: str,
             curves: Sequence[Tuple[NVHDataBlock, CurveIdentity]],
             params: Optional[Dict[str, Any]] = None) -> EvaluationTable:
+    """Run the Evaluation `evaluation_name` over `curves` into one table.
+
+    Curves of a block kind the Evaluation does not accept are skipped. An
+    Evaluation that ranks by amplitude runs twice, RMS into `rows` and Peak
+    into `peak_rows`; any other runs once into `rows`.
+    """
     spec = EVALUATIONS[evaluation_name]
     resolved_params = dict(params or {})
     accepted = [(block, identity) for block, identity in curves

@@ -13,6 +13,8 @@ window layout or viewport rendering:
   change sets off in this window (redraw graphs, rebuild the Explorer, a restart
   note) is the reaction table, subscribed to the store, so a change from anywhere
   -- Apply, Cursor Settings, Reset All Settings -- reacts the same.
+- "Reload DSP parameters" from another process (the Agent, mcp-project §1.358)
+  reads the Current DSP parameters again and shows them in the ribbon.
 - The X axis unit (issue #459, Settings › Units) is stored with the open project,
   not in QSettings, and redraws every open dock.
 
@@ -76,6 +78,8 @@ class WindowSettingsHandler:
     - log_panel: system log widget for user feedback.
     - parent_widget: parent QWidget for modal dialogs.
     - explorer_panel: refresh target for global unit changes.
+    - ribbon: shows the Current DSP parameters again after Reset All Settings
+      or a reload another process asked for (`reload_dsp_parameters`).
     """
 
     def __init__(
@@ -87,6 +91,7 @@ class WindowSettingsHandler:
         parent_widget: Optional[QWidget] = None,
         *,
         explorer_panel,
+        ribbon,
     ) -> None:
         self.app_context = app_context
         self.workspace_layout = workspace_layout
@@ -94,6 +99,7 @@ class WindowSettingsHandler:
         self.log_panel = log_panel
         self.parent_widget = parent_widget
         self.explorer_panel = explorer_panel
+        self.ribbon = ribbon
         self._applying_panels = False
         self._reactions = self.build_settings_reactions()
         # What this process draws with; a restart setting only needs a restart when it differs.
@@ -225,6 +231,22 @@ class WindowSettingsHandler:
         self.log_panel.log_message("SYSTEM: Factory dock layout restored.")
         return True
 
+    def reload_dsp_parameters(self) -> None:
+        """
+        Another process changed the Current DSP parameters -- the Agent's
+        change_dsp_parameters, told through this window's marker (mcp-project
+        §1.358 b.3): read them again and show them in the ribbon, but leave a
+        field the user is typing in alone. A Batch run already started keeps
+        the config it was planned with.
+        """
+        changed = self.app_context.dsp_parameters.reload()
+        if not changed:
+            return
+        self.ribbon.show_saved_dsp_parameters(keep_edited=True)
+        self.log_panel.log_message(
+            f"SYSTEM: DSP parameters changed outside this window ({', '.join(sorted(changed))}); "
+            f"the ribbon shows them.")
+
     def reset_all_settings(self) -> bool:
         """Wipes both QSettings groups (this window's and the shared one) and restores the factory layout."""
         if not self._confirm(
@@ -237,8 +259,8 @@ class WindowSettingsHandler:
 
         # Reports every setting, so the reaction table refreshes what shows them.
         self.app_context.clear_stored_settings()
+        # The Current DSP parameters were reloaded with the rest; the ribbon shows them.
+        self.ribbon.show_saved_dsp_parameters()
         self.workspace_layout.restore_factory()
-        self.log_panel.log_message(
-            "SYSTEM: All settings reset to defaults. Restart to fully apply DSP defaults."
-        )
+        self.log_panel.log_message("SYSTEM: All settings reset to defaults.")
         return True

@@ -3,7 +3,7 @@ The application Theme and Graph theme chosen in Settings, set once at startup.
 
 `main.py` reads both from the Settings store before it builds the window and
 hands them to `set_appearance`; a changed choice applies after restart (ADR
-§1.158, §1.165). Until then the look is the default Dark, which is what a test
+§1.158). Until then the look is the default Dark, which is what a test
 sees unless it sets another one.
 
 `APP_TOKENS` and `GRAPH_TOKENS` stand in for the tokens set last, so a module may
@@ -11,13 +11,16 @@ import them before `set_appearance` runs. Read a token where it is used, never i
 a module constant. `THEME` is rebound, so it is read as `appearance.THEME`.
 """
 
+from contextlib import contextmanager
+from typing import Iterator, Optional
+
 from PySide6.QtCore import Qt
 
 from core.theme import (
-    Theme, app_tokens, graph_tokens, resolve_graph_look, resolve_graph_theme, resolve_theme,
+    GraphLook, Theme, app_tokens, graph_tokens, resolve_graph_look, resolve_graph_theme, resolve_theme,
 )
 
-__all__ = ["APP_TOKENS", "GRAPH_TOKENS", "THEME", "apply_theme", "set_appearance"]
+__all__ = ["APP_TOKENS", "GRAPH_TOKENS", "THEME", "apply_theme", "drawn_in_graph_look", "set_appearance"]
 
 
 class _CurrentTokens:
@@ -41,6 +44,24 @@ def set_appearance(theme: object, graph_theme: object) -> None:
     THEME = resolve_theme(theme)
     APP_TOKENS._tokens = app_tokens(THEME)
     GRAPH_TOKENS._tokens = graph_tokens(resolve_graph_look(THEME, resolve_graph_theme(graph_theme)))
+
+
+@contextmanager
+def drawn_in_graph_look(look: Optional[GraphLook]) -> Iterator[None]:
+    """
+    Inside the block `GRAPH_TOKENS` are `look`'s, then the chosen ones again; None
+    changes nothing. For a graph drawn whole inside the block on the GUI thread
+    (a Report graph look's PNG): the window draws in what the user chose.
+    """
+    if look is None:
+        yield
+        return
+    kept = GRAPH_TOKENS._tokens
+    GRAPH_TOKENS._tokens = graph_tokens(look)
+    try:
+        yield
+    finally:
+        GRAPH_TOKENS._tokens = kept
 
 
 def apply_theme(style_hints, theme) -> None:

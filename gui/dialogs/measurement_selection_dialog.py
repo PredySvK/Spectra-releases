@@ -15,7 +15,10 @@ checks live in a FilterSelectionStore of its own, so authoring a Selection
 never touches the Filter panel's mask. The column configuration is one card
 for every Selection, stored with the Filter cards in the project under
 SELECTION_CARD_ID. The count runs on the job runner, superseding itself on
-every edit, so a large pool never freezes the dialog.
+every edit, so a large pool never freezes the dialog. The dialog is a Job
+owner of its own (background-work §1.412), opened below the one it is handed
+and ended when it closes: a count that lands later is not shown, and two
+editors never cancel each other's count.
 """
 from typing import Iterable, Optional
 
@@ -26,6 +29,8 @@ from PySide6.QtWidgets import (
 from core.filter_card_config import FilterCardConfig
 from core.jobs import JobState, job_step
 from core.measurement_selection import MeasurementSelection
+from gui.job_owner import end_when_destroyed
+from orchestration.job_owner import DIALOG_CLOSED, JobOwner, JobOwnerLevel, WorkKind
 from selection.measurement_selection import SELECTION_EXCLUDED_COLUMNS, SelectionResolution, resolve
 from selection.trace_filter import resolve_card
 from session.measurement_selection import SELECTION_CARD_ID, MeasurementSelectionDraft
@@ -36,11 +41,14 @@ from gui.filter_panel.facet_grid import FacetGrid
 from gui.appearance import APP_TOKENS
 
 
-_COUNT_SLOT = "measurement_selection_dialog.count"
+# The live count: only the count of the checkmarks shown now is wanted.
+COUNT_SELECTION = WorkKind("count_selection", replaces=True)
 
 
 class MeasurementSelectionDialog(QDialog):
-    def __init__(self, session, schema: dict, job_runner, *,
+    """`owner`: the Job owner the dialog's own lives below (the project as opened)."""
+
+    def __init__(self, session, schema: dict, owner: JobOwner, *,
                  selection: Optional[MeasurementSelection] = None,
                  taken_names: Iterable[str] = (), settings=None, parent=None):
         super().__init__(parent)
@@ -48,7 +56,8 @@ class MeasurementSelectionDialog(QDialog):
         self._session = session
         self._schema = schema
         self._settings = settings
-        self._job_runner = job_runner
+        self._jobs = jobs = owner.open(JobOwnerLevel.TAB, "Selection editor")
+        end_when_destroyed(self, lambda: jobs.end(DIALOG_CLOSED))
         self._draft = draft = MeasurementSelectionDraft(
             session.project, schema, resolve_card(session, SELECTION_CARD_ID, schema),
             selection=selection, taken_names=taken_names)
@@ -87,6 +96,14 @@ class MeasurementSelectionDialog(QDialog):
 
         remember_dialog_geometry(self, settings, "measurement_selection", default_size=(720, 560))
         self._draw()
+        # Its project replaced under it (an Agent, never a waiting Open: that
+        # waits for this dialog, background-work §1.412 b.9): a Selection of a
+        # project no longer open means nothing, and its count would never land.
+        self._jobs.watch_end(self._owner_ended)
+
+    def _owner_ended(self, reason: str) -> None:
+        if reason != DIALOG_CLOSED:
+            self.reject()
 
     # ---- grid -----------------------------------------------------------
 
@@ -129,10 +146,10 @@ class MeasurementSelectionDialog(QDialog):
         self._resolution = None
         self.lbl_count.setText(describe_counts(None))
         self._update_ok()
-        self._job_runner.submit(
-            "Count Selection",
+        self._jobs.run(
+            COUNT_SELECTION, "Count Selection",
             [job_step("Count", resolve, self.selection(), self._draft.pool_sources, self._schema)],
-            lane="interactive", slot_key=_COUNT_SLOT, quiet=True,
+            lane="interactive", quiet=True,
             on_step=lambda resolution, _index: self._show_count(resolution),
             on_done=self._count_ended,
         )
@@ -161,5 +178,5 @@ class MeasurementSelectionDialog(QDialog):
         ok.setEnabled(not problem and self._resolution is not None)
 
     def done(self, result: int) -> None:
-        self._job_runner.cancel_slot(_COUNT_SLOT)
+        self._jobs.end(DIALOG_CLOSED)
         super().done(result)

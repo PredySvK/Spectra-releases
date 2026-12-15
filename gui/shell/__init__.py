@@ -1,6 +1,3 @@
-# =====================================================================
-# FILE: gui/shell/__init__.py
-# =====================================================================
 """
 The window chrome layer: a frameless QMainWindow base and the widgets that
 draw the title strip on top of it, plus the visible dock separators.

@@ -5,15 +5,18 @@ pyqtgraph's title label takes the width of its text on one line as its minimum w
 curve label would push the plot past the dock. `set_plot_title` is the only way a title is set:
 the label gets no minimum width, its text wraps (anywhere, if a word does not fit) to the width
 the layout gives it, and what does not fit in `MAX_TITLE_LINES` is cut with "…" and shown whole
-in the tooltip.
+in the tooltip. `centre_plot_title` centres the lines (a Report graph look's graph).
 """
 
 from __future__ import annotations
 
 import pyqtgraph as pg
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextDocument, QTextOption
 
 MAX_TITLE_LINES = 3
+# What a graph says while what it was opened on still lands.
+LOADING_TITLE = "⏳ Loading..."
 _ELLIPSIS = "…"
 _ONE_LINE_ROW = 30  # PlotItem.setTitle's fixed height of the title row
 
@@ -22,21 +25,32 @@ def set_plot_title(plot_widget: pg.PlotWidget, text: str) -> None:
     """Sets the plot title of `plot_widget`; it wraps to the plot's width (at most 3 lines)."""
     plot_item = plot_widget.getPlotItem()
     plot_item.setTitle(text)
+    state = _wrap_state(plot_item)
+    state.text = text
+    state.applied = None
+    state.update()
+
+
+def centre_plot_title(plot_widget: pg.PlotWidget) -> None:
+    """Centre the plot title's lines of `plot_widget` from now on; they start at the left otherwise."""
+    _wrap_state(plot_widget.getPlotItem()).centred = True
+
+
+def _wrap_state(plot_item: pg.PlotItem) -> "_Wrap":
     label = plot_item.titleLabel
     state = getattr(label, "_wrap_state", None)
     if state is None:
         state = _Wrap(plot_item)
         label._wrap_state = state
         label.updateMin = state.update  # LabelItem.resizeEvent ends in updateMin(): re-wrap there
-    state.text = text
-    state.applied = None
-    state.update()
+    return state
 
 
 class _Wrap:
     def __init__(self, plot_item: pg.PlotItem) -> None:
         self._plot_item = plot_item
         self.text = ""
+        self.centred = False
         self.applied: tuple[str, int] | None = None  # (text, width) the label shows now
 
     def update(self) -> None:
@@ -51,8 +65,12 @@ class _Wrap:
             if shown != label.item.toPlainText():
                 label.setText(shown)  # re-enters update(): `applied` already matches
             label.setToolTip("" if shown == self.text else self.text)
-            label.item.document().setDefaultTextOption(_wrap_anywhere())
+            label.item.document().setDefaultTextOption(_wrap_anywhere(self.centred))
             label.item.setTextWidth(width)
+            # LabelItem.resizeEvent centred the text by its old width before
+            # calling here; centre it again by the new one, or a narrowed plot
+            # shifts the title left past its edge.
+            label.resizeEvent(None)  # re-enters update(): `applied` already matches
         self._set_size(label)
 
     def _set_size(self, label: pg.LabelItem) -> None:
@@ -69,9 +87,11 @@ def _drawn_font(label: pg.LabelItem):
     return fragments.fragment().charFormat().font() if not fragments.atEnd() else label.item.font()
 
 
-def _wrap_anywhere() -> QTextOption:
+def _wrap_anywhere(centred: bool = False) -> QTextOption:
     option = QTextOption()
     option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    if centred:
+        option.setAlignment(Qt.AlignmentFlag.AlignHCenter)
     return option
 
 

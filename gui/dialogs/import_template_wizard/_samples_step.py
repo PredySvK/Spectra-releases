@@ -172,7 +172,7 @@ class SamplesStep(QWidget):
         source_format.addWidget(box)
         self.source_format_guess = _grey()
         source_format.addWidget(self.source_format_guess)
-        self.source_format_warning = QLabel()     # a warning only: the answer still wins (import-template §1.318)
+        self.source_format_warning = QLabel()     # a warning only: the answer still wins (import-template §1.222)
         self.source_format_warning.setWordWrap(True)
         self.source_format_warning.setStyleSheet(f"color:{RED};")
         self.source_format_warning.setVisible(False)

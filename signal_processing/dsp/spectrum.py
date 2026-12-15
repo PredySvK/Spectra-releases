@@ -22,7 +22,6 @@ import numpy as np
 
 from core.benchmark import benchmark_step
 from core.block_kinds import META_FRAMES, META_SKIPPED_FRAMES
-from core.dsp_configs import VALID_AVERAGING_TYPES, resolve_dsp_choice
 from signal_processing.dsp.windows import generate_window
 from signal_processing.dsp.steps.frame_cutting import cut_frames, hop_size_for_overlap
 from signal_processing.dsp.steps.frame_fft import unscaled_power_batches
@@ -43,8 +42,6 @@ def compute_averaged_spectrum(
     Computes a single-sided averaged spectrum in canonical bin energy (P_canon)
     in squared units; Format x Amplitude is applied at display time.
     """
-    averaging_type = resolve_dsp_choice(averaging_type, VALID_AVERAGING_TYPES, "averaging_type")
-
     time_data = np.asarray(time_data, dtype=np.float64)
     if time_data.ndim != 1:
         raise ValueError("Input time_data must be a 1D array.")

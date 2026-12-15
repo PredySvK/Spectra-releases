@@ -1,6 +1,7 @@
 """
 Re-scaling a finished ``PlotModel`` in memory -- display settings, RMS/Peak,
-global units, X domain -- without disk I/O or DSP recomputation.
+global units, X domain, the axes its first curve puts up -- without disk I/O
+or DSP recomputation.
 """
 
 from __future__ import annotations
@@ -8,7 +9,10 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Mapping, Optional, Sequence
 
+import numpy as np
+
 from core.legend_config import LegendConfig
+from view_models.analysis_kinds import ANALYSIS_SPECTRUM, resolve_curve_analysis_kind
 
 from ._block_values import build_trace_shown_as, resolve_curve_values
 from ._display_settings import DisplaySettings
@@ -51,13 +55,55 @@ def build_trace_with_block_numbers(model: PlotModel, trace: Trace, block, settin
                         model.legend_config)
 
 
-def _rebuild_traces(model: PlotModel, settings: DisplaySettings) -> PlotModel:
+def rebuild_with_first_curve_axes(model: PlotModel) -> PlotModel:
     """
-    The one pass over ``model``'s traces: every trace
-    is rebuilt from its raw data in ``settings`` as a whole and shown by
-    ``build_trace_in_display_settings`` -- dB for a spectrum only, with the formula its block names --
-    the first curve putting up the primary axis the others are placed
-    against; the ordinate label follows.
+    ``model`` with the axes its first curve puts up (dock §1.331) -- the one
+    thing a graph's first curve decides beyond placing the others: the X
+    domain every other curve is projected onto, the X range (a spectrum's
+    from 0 Hz to its last bin), the ordinate's label, unit and quantity, and
+    the graph's kind (the Analysis kind that shows the curve's block kind, a
+    time record when none does). Applied whenever the first curve lands,
+    changes or is shown anew, so a curve that becomes the first later puts
+    up the same axes it would have put up on an empty graph.
+
+    A first curve with no declared X quantity (a raw time record) leaves the
+    graph's X domain and range as they are: it draws on any (dock §1.30).
+    """
+    if not model.traces:
+        return model
+    first = model.traces[0]
+    analysis_kind = resolve_curve_analysis_kind(getattr(first.block, "kind", None))
+    x_range = model.view.x_range
+    if first.x_quantity:
+        if first.x_quantity != model.x_domain:
+            model = rebuild_with_domain(model, first.x_quantity)
+        x_range = None
+        if analysis_kind == ANALYSIS_SPECTRUM and first.x_raw is not None and len(first.x_raw) > 0:
+            x_range = (0.0, float(np.max(first.x_raw)))
+    y_label, y_unit = resolve_ordinate(first)
+    return replace(model, analysis_kind=analysis_kind, view=replace(
+        model.view, y_label=y_label, y_unit=y_unit, y_quantity=resolve_ordinate_quantity(first),
+        x_range=x_range))
+
+
+def rebuild_in_display_settings(model: PlotModel, settings: DisplaySettings) -> PlotModel:
+    """
+    Every trace of ``model`` again in ``settings``, rebuilt from its raw data
+    as a whole and shown by ``build_trace_in_display_settings`` (ADR §1.60,
+    §1.89, §1.185) -- after any display change (a spectrum Format, Amplitude
+    or dB, an order cut / Overall Level RMS/Peak, the global units; §1.62
+    point 22) and when another curve became the first (the first left the
+    graph, #693, or a curve was put before it): exactly as if the curves had
+    been added in ``settings`` in this order. Each trace records the Format x
+    Amplitude it is now shown in. Runs purely in memory (< 1 ms), without
+    disk I/O or DSP recomputation.
+
+    Peak applies by each trace's own block kind, not the dock's analysis kind:
+    a dock can carry both kinds at once (issue #128). The first curve puts up
+    the primary axis and the graph's axes (``rebuild_with_first_curve_axes``); a
+    compatible curve is re-reconciled onto it, an incompatible one keeps its
+    own (secondary) unit; a spectrum in dB is re-derived from its new-unit
+    linear value last.
     """
     if not model.traces:
         return model
@@ -65,60 +111,7 @@ def _rebuild_traces(model: PlotModel, settings: DisplaySettings) -> PlotModel:
     first = _shown_trace(model.traces[0], settings, None, legend)
     against = resolve_primary_axis(first, settings.prefs)
     new_traces = [first] + [_shown_trace(tr, settings, against, legend) for tr in model.traces[1:]]
-    y_label, y_unit = resolve_ordinate(first)
-    return replace(model, traces=new_traces, view=replace(
-        model.view, y_label=y_label, y_unit=y_unit, y_quantity=resolve_ordinate_quantity(first)))
-
-
-def rebuild_around_first(model: PlotModel, settings: DisplaySettings) -> PlotModel:
-    """
-    ``model`` placed again around its first curve -- for when another curve
-    became the first one (the first left the graph, #693, or a curve was put
-    before it). Every trace is rebuilt from its raw data in ``settings`` (the
-    ones the graph last applied), the first one putting up the primary axis
-    and every other one placed against it, exactly as if they had been added
-    in ``settings`` in this order. The ordinate label follows.
-    """
-    return _rebuild_traces(model, settings)
-
-
-def rebuild_spectrum_with_display_settings(model: PlotModel, settings: DisplaySettings) -> PlotModel:
-    """
-    Every trace of ``model`` again in ``settings`` after a spectrum Format,
-    Amplitude or dB change; each trace records the Format x
-    Amplitude it is now shown in. Runs purely in-memory (< 1 ms), without disk
-    I/O or DSP recomputation.
-    """
-    return _rebuild_traces(model, settings)
-
-
-def rebuild_amplitude_mode_display(model: PlotModel, settings: DisplaySettings) -> PlotModel:
-    """
-    Every trace of ``model`` again in ``settings`` after an RMS/Peak change
-   ; each trace records the Format x Amplitude it is
-    now shown in. Runs purely in-memory (< 1 ms), without disk I/O or DSP
-    recomputation.
-
-    Peak applies by each trace's own block kind, not the dock's
-    ``analysis_kind``: a dock can carry both kinds at once (an Overall Level
-    set loaded from the Result Pool into an order-tracking dock, or an
-    order-cut set loaded into an Overall Level dock -- issue #128), and
-    toggling Amplitude in either dock's View group must rescale every such
-    trace. Any other trace keeps the values it was added with (§1.185).
-    """
-    return _rebuild_traces(model, settings)
-
-
-def rebuild_with_units(model: PlotModel, settings: DisplaySettings) -> PlotModel:
-    """
-    A fresh model with every trace rebuilt from its raw data in ``settings``
-    after a global unit change -- no disk, no DSP. The first curve fixes the
-    primary axis unit; a compatible curve is re-reconciled onto it, an
-    incompatible one keeps its own (secondary) unit. Legend text and the
-    ordinate label follow; a spectrum in dB is re-derived from its new-unit
-    linear value last.
-    """
-    return _rebuild_traces(model, settings)
+    return rebuild_with_first_curve_axes(replace(model, traces=new_traces))
 
 
 def rebuild_with_legend(model: PlotModel, legend_config: LegendConfig,
@@ -139,7 +132,7 @@ def rebuild_with_domain(model: PlotModel, to_quantity: str) -> PlotModel:
     """
     A fresh model with ``x_domain`` set to ``to_quantity`` and every
     projectable trace's ``x`` recomputed from its untouched ``x_raw`` --
-    the X-axis counterpart of ``rebuild_with_units``, and for the same reason
+    the X-axis counterpart of ``rebuild_in_display_settings``, and for the same reason
    : changing what domain the dock shows is a
     model rebuild, not something ``_draw_all()`` recomputes on every paint.
 

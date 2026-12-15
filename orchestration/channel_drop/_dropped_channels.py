@@ -6,12 +6,12 @@ refused for the same reasons with the same line wherever it lands.
 """
 
 from dataclasses import dataclass
-from typing import Callable, Container, Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from core.channel_drop import build_drop_descriptor
 from core.models import ChannelMetadata, MeasurementRunIndex
 from selection.tacho import find_tacho_channel
-from session.data_pool import DeadLink, find_dropped_channel
+from session.trace_resolution import DeadLink, find_dropped_channel
 
 
 NOT_LOADED_REFUSAL = "ERROR: Cannot add channels of '{file_name}' -- its file is not currently loaded."
@@ -72,22 +72,14 @@ def resolve_dropped_channels(
 
 def resolve_tacho_per_file(
     channels: Iterable[DroppedChannel],
-    held_paths: Container[str] = (),
 ) -> tuple[list[DroppedChannel], list[DroppedChannel]]:
     """``channels`` with their file's tacho, resolved once per file, and the
     first channel of every file without one -- the order its refusal is said in.
-
-    A channel of a file whose tacho the tab already holds (``held_paths``)
-    takes that tacho: it is already a resolved block, so the file is not
-    searched for one.
     """
     served, refused = [], []
     tacho_by_path: dict[str, ChannelMetadata | None] = {}
     for channel in channels:
         path = channel.descriptor["file_path"]
-        if path in held_paths:
-            served.append(channel)
-            continue
         if path not in tacho_by_path:
             tacho_by_path[path] = find_tacho_channel(channel.run_index)
             if tacho_by_path[path] is None:

@@ -41,6 +41,9 @@ _CURVE_BLOCK_KINDS = tuple(
 
 @dataclass(frozen=True)
 class EvaluationSpec:
+    """One Evaluation in the register: which block kinds it reads, how it pulls
+    Single values out of one curve, and its help topic.
+    """
     name: str
     label: str
     accepted_block_kinds: Tuple[str, ...]

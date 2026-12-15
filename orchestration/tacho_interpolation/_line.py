@@ -1,3 +1,6 @@
+"""
+The Tacho interpolation log line: composing it and recognising it.
+"""
 _PREFIX = "INFO: Tacho interpolated"
 
 

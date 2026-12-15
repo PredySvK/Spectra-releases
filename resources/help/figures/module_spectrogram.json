@@ -13,6 +13,9 @@
       "cs": "Tacho Tracking: RPM Tracked (osa v rpm) nebo Free Run (osa v čase), Step, Sweep, Hysteresis."}},
     {"kind": "marker", "target": "WorkspaceTabs", "text": {
       "en": "The map: frequency across, speed or time along, colour is the amplitude. A line is a tone, a bright patch a resonance.",
-      "cs": "Mapa: frekvence napříč, otáčky nebo čas podél, barva je amplituda. Čára je tón, světlá skvrna rezonance."}}
+      "cs": "Mapa: frekvence napříč, otáčky nebo čas podél, barva je amplituda. Čára je tón, světlá skvrna rezonance."}},
+    {"kind": "marker", "target": "SpectrogramList", "text": {
+      "en": "The graph's spectrograms: click one, or press Up / Down, to show it.",
+      "cs": "Spektrogramy grafu: kliknutím nebo klávesami Nahoru / Dolů jeden zobrazíte."}}
   ]
 }

@@ -11,6 +11,7 @@ from ._toc import build_help_topic_ids
 
 @dataclass(frozen=True)
 class HelpLink:
+    """Where a link in a Help page points: a topic (with an optional heading), an external URL, or something else."""
     kind: Literal["topic", "external", "other"]
     topic_id: str = ""
     fragment: str = ""

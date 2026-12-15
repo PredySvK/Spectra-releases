@@ -2,13 +2,13 @@
 # FILE: selection/trace_filter/_trace_filter.py
 # =====================================================================
 """
-Core gating logic and TraceIdentity for the selection floor (ADR §1.29, §1.55,
+Core gating logic and TraceIdentity for the selection floor (ADR §1.56,
 ticket #168).
 
 Whether a FilterSelection hides or shows one already-drawn Trace (via its
 TraceIdentity). A mask hides only what the user had a checkbox for and
 unchecked: a value the Filter panel never offered passes through untouched
-(OfferedFacets, ARCHITECTURE_DECISIONS §1.29).
+(OfferedFacets, ARCHITECTURE_DECISIONS §1.56).
 """
 
 from __future__ import annotations
@@ -19,43 +19,28 @@ from typing import (
 )
 
 from core.filter_card_config import (
-    COLUMN_ANALYSIS_TYPE, COLUMN_CHANNEL, COLUMN_CHANNEL_TYPE,
-    COLUMN_DATA_POOL_LABEL, COLUMN_DIRECTION, COLUMN_FILE_NAME, COLUMN_ORDER,
-    COLUMN_PARAMETER_SET, COLUMN_RESULT_SET,
+    COLUMN_ANALYSIS_TYPE, COLUMN_CHANNEL, COLUMN_ORDER, COLUMN_PARAMETER_SET,
 )
 from core.models import ChannelIdentity
 from core.project_model import FilterSelection, SourceEntry
 from selection.source_facets import (
     EMPTY_FACET_VALUE,
-    build_order_facet,
-    categorical_schema_fields,
-    channel_identity_sort_key,
     order_matches,
     ranged_schema_fields,
-    curve_field_value,
     value_in_range,
-    with_empty_row,
 )
 from selection.parameter_sets import (
     ParameterSet, build_parameter_sets, orders_equal, parameter_set_for_signature,
-    parameter_sets_from_traces, signature_matches_any, signatures_match,
+    signature_matches_any, signatures_match,
 )
+
+from ._curve_value import resolve_curve_value
 
 if TYPE_CHECKING:
     from ._panel_facets import ResolvedFacets
 
 Signature = Tuple[Tuple[str, Any], ...]
 
-# Which TraceIdentity attribute each built-in Identity facet column reads
-# (§1.33). Channel keeps its own dedicated path (channel_identities); these
-# five are the ones ticket #37 story 9 adds as live facets.
-IDENTITY_FACET_ATTR: Dict[str, str] = {
-    COLUMN_DIRECTION: "direction",
-    COLUMN_CHANNEL_TYPE: "channel_type",
-    COLUMN_FILE_NAME: "file_name",
-    COLUMN_DATA_POOL_LABEL: "data_pool_label",
-    COLUMN_RESULT_SET: "result_set_label",
-}
 
 
 @dataclass(frozen=True)
@@ -81,8 +66,8 @@ class TraceIdentity:
     # Sets. None when result_kind or compute_spec is missing.
     parameter_signature: Optional[Signature] = None
     # The built-in Identity facet values (§1.33), resolved once here the same
-    # way `source` is: None means "this trace has nothing to judge for that
-    # column" and it is never gated by it, exactly like an unoffered channel.
+    # way `source` is. Read them through `resolve_curve_value`, never off the
+    # attribute: a None `result_set_label` is the curve's `Live` (§1.374).
     direction: Optional[str] = None
     channel_type: Optional[str] = None
     file_name: Optional[str] = None
@@ -198,9 +183,9 @@ class OfferedFacets:
 @dataclass(frozen=True)
 class Facet:
     """
-    One gating-facet family for the §1.29 / §1.56 mask rule -- the rationale for
+    One gating-facet family for the §1.56 mask rule -- the rationale for
     a single register instead of a per-family `if` in three functions is ADR
-    §1.55.
+    §1.56.
 
     `hides` is the rule ("offered and not checked hides; a value-less trace
     falls to the '(Empty)' bucket") spelled once. `offered_field` /
@@ -210,11 +195,10 @@ class Facet:
 
     `offered_from_resolved` builds this family's `OfferedFacets` value from the
     `ResolvedFacets` the panel already holds (the `offering_from_facets` loop);
-    `apply_defaults` folds this family's §1.29 default-check heuristic onto a
+    `apply_defaults` folds this family's §1.56 default-check heuristic onto a
     `DefaultedChecks` in place (the `resolve_default_checks` loop). Parameter Set
     and keyed Identity keep their extra step (signature->index, per-column loop)
-    inside these callables, so the register stays a flat six-row list (§1.55,
-    §1.56).
+    inside these callables, so the register stays a flat six-row list (§1.56).
     """
     name: str
     offered_field: str
@@ -234,7 +218,7 @@ class Facet:
     # keyed families' own key(s)) -> its dead values; a family with nothing
     # dead this round contributes no entries. Kept in the register rather than
     # a seventh hand-written traversal, same reasoning as every other row here
-    # (§1.55): a family's signature/schema quirks (Parameter Set's index
+    # (§1.56): a family's signature/schema quirks (Parameter Set's index
     # resolution, Metadata's per-source read) stay local to its own closure.
     dead_values: Callable[[List[TraceIdentity], FilterSelection, Dict[str, Dict[str, Any]],
                           "OfferedFacets"], Dict[str, Set[Any]]]
@@ -242,7 +226,7 @@ class Facet:
 
 def _default_step(current: Set[Any], offered: Set[Any], previously_offered: Optional[Set[Any]]) -> None:
     """
-    One gating family's §1.29 default, in place on `current`:
+    One gating family's §1.56 default, in place on `current`:
 
     - first real populate (`previously_offered is None`): fall back to the whole
       offering, unless the remembered picks already overlap it -- a restored
@@ -252,7 +236,7 @@ def _default_step(current: Set[Any], offered: Set[Any], previously_offered: Opti
       uncheck of a still-offered value was.
 
     Plain set maths on purpose -- `resolve_default_checks` never used
-    `order_matches` here, only `trace_matches` does (§1.55, float tolerance not
+    `order_matches` here, only `trace_matches` does (§1.56, float tolerance not
     unified).
     """
     if not offered:
@@ -267,7 +251,7 @@ def _default_step(current: Set[Any], offered: Set[Any], previously_offered: Opti
 def _fold_empty_default(token: str, checks: "DefaultedChecks", offered: "OfferedFacets",
                         previously_offered: Optional["OfferedFacets"]) -> None:
     """
-    The §1.29 default heuristic for one facet's "(Empty)" bucket:
+    The §1.56 default heuristic for one facet's "(Empty)" bucket:
     the sentinel is just another newly-offered value -- ticked the first time
     the facet offers it, left alone once the user has had a chance to uncheck
     it. `checks.checked_empty_buckets` is one flat set across families, so this
@@ -279,6 +263,15 @@ def _fold_empty_default(token: str, checks: "DefaultedChecks", offered: "Offered
         None if previously_offered is None
         else ({token} if token in previously_offered.empty_buckets else set()),
     )
+
+
+def _empty_bucket_hides(token: str, selection: FilterSelection, offered: "OfferedFacets") -> bool:
+    """
+    The §1.56 rule for a trace with no value for a facet (or, for a keyed
+    family, one column of it): it falls to that facet's "(Empty)" bucket, which
+    hides it only when the bucket was offered and is not checked.
+    """
+    return token in offered.empty_buckets and token not in selection.checked_empty_buckets
 
 
 def _permissive_selection(selection: FilterSelection, checked_field: str, key: Optional[str],
@@ -308,30 +301,28 @@ def _scalar_facet(name: str, offered_field: str, checked_field: str,
                   read: Callable[[TraceIdentity], Any], *,
                   resolved_attr: str, normalize: Callable[[List[Any]], Any],
                   column_key: str,
-                  offered_test: Optional[Callable[[Any, Any], bool]] = None,
-                  checked_test: Optional[Callable[[Any, Any], bool]] = None) -> Facet:
+                  matches: Optional[Callable[[Any, Any], bool]] = None) -> Facet:
     """
     A family whose value is a single scalar read straight off the identity
-    (Channel, Result Kind, Order). Order passes `order_matches` for both `hides`
-    tests: a float32 axis value never compares == to the float the facet was
-    built from (K1). `resolved_attr` / `normalize` say how to lift the value out
-    of `ResolvedFacets`; the default heuristic compares against `offered_field`
-    directly, which for these three families is already a plain set. `column_key`
+    (Channel, Result Kind, Order). `matches(value, values)` is the one membership
+    test `hides` and `dead_values` ask of both the offered and the checked
+    values; Order passes `order_matches`: a float32 axis value never compares ==
+    to the float the facet was built from (K1). `resolved_attr` / `normalize` say
+    how to lift the value out of `ResolvedFacets`; the default heuristic does
+    exact set maths over `offered_field` (§1.56, float tolerance not unified). `column_key`
     is the Filter card column (core.filter_card_config.COLUMN_*) `dead_values`
     reports its dead values under -- distinct from `name`, which is the "(Empty)"
     bucket token these families already use for `checked_empty_buckets`.
     """
-    offered_test = offered_test or (lambda value, offered_values: value in offered_values)
-    checked_test = checked_test or (lambda value, checked_values: value in checked_values)
+    matches = matches or (lambda value, values: value in values)
 
     def hides(identity: TraceIdentity, selection: FilterSelection, offered: "OfferedFacets",
               schema: Dict[str, Dict[str, Any]]) -> bool:
         value = read(identity)
         if value is None:
-            return (name in offered.empty_buckets
-                    and name not in selection.checked_empty_buckets)
-        return (offered_test(value, getattr(offered, offered_field))
-                and not checked_test(value, getattr(selection, checked_field)))
+            return _empty_bucket_hides(name, selection, offered)
+        return (matches(value, getattr(offered, offered_field))
+                and not matches(value, getattr(selection, checked_field)))
 
     def offered_from_resolved(facets: "ResolvedFacets") -> Any:
         raw = [v for v in (getattr(facets, resolved_attr) or []) if v != EMPTY_FACET_VALUE]
@@ -353,15 +344,15 @@ def _scalar_facet(name: str, offered_field: str, checked_field: str,
                     schema: Dict[str, Dict[str, Any]], offered: "OfferedFacets") -> Dict[str, Set[Any]]:
         full_value = set(getattr(offered, offered_field))
         permissive = _permissive_selection(selection, checked_field, None, full_value, name)
-        survivors = [identity for identity in identities
-                    if trace_matches(identity, permissive, schema, offered)]
-        carried = [read(identity) for identity in identities if read(identity) is not None]
-        present = [read(identity) for identity in survivors if read(identity) is not None]
+        values = [read(identity) for identity in identities]
+        present_values = [value for identity, value in zip(identities, values, strict=True)
+                          if trace_matches(identity, permissive, schema, offered)]
+        carried = [value for value in values if value is not None]
+        present = [value for value in present_values if value is not None]
         dead = {value for value in getattr(offered, offered_field)
-                if offered_test(value, carried) and not offered_test(value, present)}
+                if matches(value, carried) and not matches(value, present)}
         if (name in offered.empty_buckets
-                and any(read(identity) is None for identity in identities)
-                and not any(read(identity) is None for identity in survivors)):
+                and None in values and None not in present_values):
             dead.add(EMPTY_FACET_VALUE)
         return {column_key: dead} if dead else {}
 
@@ -396,8 +387,7 @@ def _parameter_set_facet() -> Facet:
               schema: Dict[str, Dict[str, Any]]) -> bool:
         matched = parameter_set_for_signature(identity.parameter_signature, offered.parameter_sets)
         if matched is None:
-            return ("parameter_set" in offered.empty_buckets
-                    and "parameter_set" not in selection.checked_empty_buckets)
+            return _empty_bucket_hides("parameter_set", selection, offered)
         return not signature_matches_any(matched.signature, selection.checked_parameter_set_signatures)
 
     def offered_from_resolved(facets: "ResolvedFacets") -> Tuple[ParameterSet, ...]:
@@ -467,7 +457,7 @@ def _column_facet(name: str, offered_field: str, checked_field: str, resolved_at
         for key, offered_values in getattr(offered, offered_field).items():
             value = read(identity, key, schema)
             if value is None:
-                if key in offered.empty_buckets and key not in selection.checked_empty_buckets:
+                if _empty_bucket_hides(key, selection, offered):
                     return True
             elif value in offered_values and value not in checked.get(key, set()):
                 return True
@@ -515,19 +505,16 @@ def _column_facet(name: str, offered_field: str, checked_field: str, resolved_at
 
 def _read_identity_column(identity: TraceIdentity, key: str,
                           schema: Dict[str, Dict[str, Any]]) -> Optional[str]:
-    """A built-in Identity column's value, pre-resolved onto the identity (§1.33)."""
-    return getattr(identity, IDENTITY_FACET_ATTR[key], None)
+    """A built-in Identity column's value (§1.33), as the Cursor Box shows it (§1.374)."""
+    return resolve_curve_value(identity, key, schema)
 
 
 def _read_metadata_field(identity: TraceIdentity, key: str,
                          schema: Dict[str, Dict[str, Any]]) -> Optional[str]:
     """A Metadata field's value, read per curve off its source (§1.56); None
     when the trace has no source or the source has no value for the field."""
-    if identity.source is None:
-        return None
-    value = curve_field_value(identity.source, schema, key, identity.channel_identity,
-                              identity.channel_index)
-    return None if value in (None, "") else str(value)
+    value = resolve_curve_value(identity, key, schema)
+    return None if value is None else str(value)
 
 
 def _identity_columns_facet() -> Facet:
@@ -540,7 +527,7 @@ def _metadata_columns_facet() -> Facet:
                          "metadata", _read_metadata_field)
 
 
-# The six gating-facet families of §1.29 / §1.56, in the §1.33 order: Channel,
+# The six gating-facet families of §1.56, in the §1.33 order: Channel,
 # the built-in Identity columns, Order, Analysis type / Result Kind, Parameter
 # Set, discrete metadata. `trace_matches`, `resolve_default_checks` and
 # `offering_from_facets` are each one loop over this list. Ranges are still not
@@ -556,8 +543,7 @@ GATING_FACETS: Tuple[Facet, ...] = (
                   lambda identity: identity.order,
                   resolved_attr="orders", column_key=COLUMN_ORDER,
                   normalize=lambda values: tuple(sorted(float(v) for v in values)),
-                  offered_test=lambda order, offered_orders: order_matches(order, offered_orders),
-                  checked_test=lambda order, checked_orders: order_matches(order, checked_orders)),
+                  matches=order_matches),
     _scalar_facet("result_kind", "result_kinds", "checked_result_kinds",
                   lambda identity: identity.result_kind,
                   resolved_attr="result_kinds", column_key=COLUMN_ANALYSIS_TYPE,
@@ -570,7 +556,7 @@ GATING_FACETS: Tuple[Facet, ...] = (
 @dataclass
 class DefaultedChecks:
     """
-    Every gating facet's checked state after populate_facets' §1.29 / §1.56
+    Every gating facet's checked state after populate_facets' §1.56
     default heuristic has run -- what resolve_default_checks returns for the
     panel to write straight back onto its FilterSelection.
 
@@ -586,7 +572,7 @@ class DefaultedChecks:
     checked_result_kinds: Set[str]
     checked_parameter_set_signatures: Set[Signature]
     # Built-in Identity facets other than Channel (§1.33): column key -> checked
-    # values, after the same §1.29 default heuristic. Defaulted so the four
+    # values, after the same §1.56 default heuristic. Defaulted so the four
     # older fields' call sites (and tests) need no change.
     checked_identity_values: Dict[str, Set[str]] = field(default_factory=dict)
     # Discrete metadata fields (§1.56): schema field key -> checked values, same
@@ -603,7 +589,7 @@ def selection_from_defaulted(defaulted: DefaultedChecks,
     A `FilterSelection` view of one round's `DefaultedChecks` -- what
     `resolve_panel_render` hands `facet_value_availability` as "the checks that
     are about to land on screen". `DefaultedChecks` has no `checked_ranges`
-    field (ranges are never auto-checked, ADR §1.32/§1.42), so the caller's own
+    field (ranges are never auto-checked, ADR §1.32/§1.172), so the caller's own
     live selection supplies that one field; every other field comes straight
     off `defaulted`.
     """
@@ -623,7 +609,7 @@ def offering_from_facets(facets: "ResolvedFacets") -> OfferedFacets:
     """
     The OfferedFacets record for one populate_facets() call, built by looping
     GATING_FACETS over the ResolvedFacets `resolve_panel_render` already holds
-    (§1.55) -- carries no Qt so the "what is on offer" half of §1.29 can be
+    (§1.56) -- carries no Qt so the "what is on offer" half of §1.56 can be
     exercised without a QApplication. Only the columns the round draws are on
     offer (`ResolvedFacets.drawn`, ADR §1.175): a column the panel does not
     show never gates a curve.
@@ -656,7 +642,7 @@ def resolve_default_checks(offered: OfferedFacets, previously_offered: Optional[
     ``allow_default`` off entirely for a provisional round (§1.343): its
     facets are only part of what the selection was saved against. When it is
     on, every family runs the same two-shape heuristic, spelled once in
-    ``_default_step`` (§1.29). Keyed Identity runs it per column.
+    ``_default_step`` (§1.56). Keyed Identity runs it per column.
     """
     checks = DefaultedChecks(
         checked_channel_identities=set(remembered.checked_channel_identities),
@@ -719,14 +705,14 @@ def _range_selection_matches(identity: "TraceIdentity", schema: Dict[str, Dict[s
     range" flag (an untouched range is simply absent, see
     FilterSelection.checked_ranges) -- whose widget is on offer
     (`offered.range_fields`, ADR §1.175). Takes `selection`, not the extracted dict,
-    so `trace_matches` names no `checked_*` attribute directly (ADR §1.55 pin,
+    so `trace_matches` names no `checked_*` attribute directly (ADR §1.56 pin,
     test_architecture.py).
 
     Unlike selection.source_facets.apply_range_facets (the batch
     resolver's own use of the same bounds, which drops a source with no
     value), a trace whose source cannot be judged -- no source at all, or a
     source missing this particular field -- passes: ARCHITECTURE_DECISIONS
-    §1.29/§1.32, "nemám čo posúdiť" never means "skry".
+    §1.56/§1.32, "nemám čo posúdiť" never means "skry".
     """
     checked_ranges = selection.checked_ranges
     if not checked_ranges:
@@ -811,16 +797,16 @@ def trace_matches(identity: TraceIdentity, selection: FilterSelection,
       keyed by field -- presence is the "touched" flag, ARCHITECTURE_DECISIONS
       §1.32) hides a trace only when its source resolves to a value outside
       [lo, hi]; a trace with no resolvable value for that field passes, unlike
-      the batch resolver's apply_range_facets which drops it (§1.29 again, one
+      the batch resolver's apply_range_facets which drops it (§1.56 again, one
       level down: a range is only a positive assertion for the sources it can
       actually judge). A range whose widget is not on offer constrains nothing
      .
 
     `offered` has no default: a caller that has no offering to pass is asking
-    for the pre-§1.29 "empty means nothing survives" behaviour by accident,
+    for the pre-§1.56 "empty means nothing survives" behaviour by accident,
     which is exactly the bug this argument exists to make impossible.
 
-    ADR §1.55 / §1.56: the six gating families (Channel, Identity columns,
+    ADR §1.56: the six gating families (Channel, Identity columns,
     Order, Result Kind, Parameter Set, discrete metadata) are one loop over
     GATING_FACETS, each family's read/offer/check folded into its own `hides`.
     Only ranges keep the opposite rule (an untouched span constrains nothing)
@@ -854,7 +840,7 @@ def facet_value_availability(identities: List[TraceIdentity], selection: FilterS
     those say nothing about the plot, so they are never greyed. For a Local card
     every offered value comes from `identities`, so the test changes nothing.
 
-    One loop over GATING_FACETS (§1.55), same as trace_matches / resolve_default
+    One loop over GATING_FACETS (§1.56), same as trace_matches / resolve_default
     _checks / offering_from_facets: each family's own `dead_values` closure
     knows how to neutralise itself (`_permissive_selection`) and read its own
     values off an identity (Parameter Set's signature resolution, Metadata's
@@ -867,148 +853,20 @@ def facet_value_availability(identities: List[TraceIdentity], selection: FilterS
     return dead
 
 
-def _narrowed_fields(fields: Dict[str, Dict[str, Any]],
-                     allowed_keys: Optional[Iterable[str]]) -> Dict[str, Dict[str, Any]]:
-    """`fields` restricted to the card's own columns, unchanged when None (§1.32)."""
-    if allowed_keys is None:
-        return fields
-    allowed = set(allowed_keys)
-    return {key: config for key, config in fields.items() if key in allowed}
-
-
-def metadata_facets_from_traces(identities: Iterable[TraceIdentity],
-                                schema: Dict[str, Dict[str, Any]],
-                                allowed_keys: Optional[Iterable[str]] = None
-                                ) -> Dict[str, List[str]]:
-    """
-    The categorical metadata offer of a Local card: per opted-in field, the
-    sorted values its traces carry, plus "(Empty)" when one of them has none.
-    Each trace is read the way the mask reads it (`_read_metadata_field`), so
-    a channel-layer field lists only the drawn channels' values.
-    A field no trace has a value for is left out.
-    """
-    identities = list(identities)
-    facets: Dict[str, List[str]] = {}
-    for key in _narrowed_fields(categorical_schema_fields(schema), allowed_keys):
-        values = [_read_metadata_field(identity, key, schema) for identity in identities]
-        present = sorted({value for value in values if value is not None})
-        if present:
-            facets[key] = with_empty_row(present, None in values)
-    return facets
-
-
-def range_facets_from_traces(identities: Iterable[TraceIdentity],
-                             schema: Dict[str, Dict[str, Any]],
-                             allowed_keys: Optional[Iterable[str]] = None
-                             ) -> Dict[str, Tuple[Any, Any]]:
-    """
-    The (min, max) span each opted-in numeric/date field covers over the
-    traces' own values -- the bounds of a Local card's range widget. Read like
-    the range mask reads a trace (`curve_field_value`), so a channel-layer
-    field spans only the drawn channels. A field no trace has a
-    usable value for is left out.
-    """
-    curves = [(identity, identity.source) for identity in identities if identity.source is not None]
-    spans: Dict[str, Tuple[Any, Any]] = {}
-    for key in _narrowed_fields(ranged_schema_fields(schema), allowed_keys):
-        values = [curve_field_value(source, schema, key, identity.channel_identity,
-                                    identity.channel_index) for identity, source in curves]
-        values = [value for value in values if value is not None]
-        if values:
-            spans[key] = (min(values), max(values))
-    return spans
-
-
-def facets_from_traces(identities: List[TraceIdentity],
-                       schema: Dict[str, Dict[str, Any]],
-                       allowed_keys: Optional[Iterable[str]] = None
-                       ) -> Tuple[Dict[str, List[str]], List[ChannelIdentity], List[float],
-                                  List[str], List[ParameterSet], Dict[str, Tuple[Any, Any]]]:
-    """
-    The facets a Local filter on a regular graph offers: only what its own
-    traces actually carry, not the full Data Pool/result-set universe
-    build_channel_facet/build_order_facet answer for Compare (plan's "z
-    kriviek, nie cez build_channel_facet/build_order_facet"). Returns
-    (metadata_facets, channel_facet, order_facet, kind_facet, parameter_sets,
-    range_facets).
-
-    `identities` is the caller's `TraceIdentity` for each of its own traces,
-    resolved once via `identity_for_trace` before this is called (ADR ticket
-    #166) -- this module reads only the identity, never the Trace itself.
-
-    `allowed_keys` narrows the metadata/range offering to the Local card's own
-    columns. Channel/Order/Result
-    Kind/Parameter Set stay as they are -- the card's Identity/Calculated
-    columns govern them only from #42/#45 on.
-
-    Metadata and ranges are read per trace, with the value the mask judges it
-    by: a channel-layer field offers what the drawn channels
-    carry, never the other channels of their files.
-
-    Every discrete family's value list gains an EMPTY_FACET_VALUE row when at
-    least one trace carries no value for it: a source-less trace or
-    a blank channel for metadata, a time-domain trace for Order, an
-    undeclared-x_quantity trace for Result Kind. The row is left off when every
-    trace has a value.
-    """
-    metadata_facets = metadata_facets_from_traces(identities, schema, allowed_keys)
-    channel_facet = sorted(
-        {identity.channel_identity for identity in identities},
-        key=channel_identity_sort_key,
-    )
-    order_facet = with_empty_row(
-        sorted({identity.order for identity in identities if identity.order is not None}),
-        any(identity.order is None for identity in identities))
-    kind_facet = with_empty_row(
-        sorted({identity.result_kind for identity in identities if identity.result_kind is not None}),
-        any(identity.result_kind is None for identity in identities))
-    parameter_sets = parameter_sets_from_traces(identities)
-    range_facets = range_facets_from_traces(identities, schema, allowed_keys)
-
-    return metadata_facets, channel_facet, order_facet, kind_facet, parameter_sets, range_facets
-
-
 def traces_without_parameter_set(identities: List[TraceIdentity],
                                  parameter_sets: Iterable[ParameterSet]) -> bool:
     """
     Whether any of `identities` has a parameter signature that resolves to none
     of `parameter_sets` (or no signature at all) -- the "(Empty)" bucket flag for
-    the Parameter Set family. Kept out of `facets_from_traces` /
-    `global_calculated_facets` so their return shape does not change: the
-    Parameter Set offering is a list of objects that cannot carry the sentinel
-    row in band the way Order's float list can.
+    the Parameter Set family. A flag of its own: the Parameter Set
+    offering is a list of objects that cannot carry the sentinel row in band
+    the way Order's float list can.
     """
     sets = tuple(parameter_sets)
     return any(
         parameter_set_for_signature(identity.parameter_signature, sets) is None
         for identity in identities
     )
-
-
-def identity_facets_from_traces(identities: List[TraceIdentity],
-                                keys: Iterable[str]) -> Dict[str, List[str]]:
-    """
-    The built-in Identity facets (Direction, Channel type, File name, Data Pool
-    label, Result set -- §1.33) a Local card offers: the distinct values its
-    own traces carry for each column in `keys`, sorted, empty facets left out.
-    A column that has real values and at least one trace with none gains an
-    EMPTY_FACET_VALUE row. The Global counterpart reads the pool
-    instead (selection.source_facets.build_identity_facets_from_sources).
-
-    `identities` is resolved once by the caller via `identity_for_trace`
-    (passing `result_set_labels` there, ticket #166) -- this only reads the
-    resolved values off it.
-    """
-    facets: Dict[str, List[str]] = {}
-    for key in keys:
-        attr = IDENTITY_FACET_ATTR.get(key)
-        if attr is None:
-            continue
-        values = sorted({getattr(identity, attr) for identity in identities if getattr(identity, attr)})
-        if values:
-            facets[key] = with_empty_row(
-                values, any(not getattr(identity, attr) for identity in identities))
-    return facets
 
 
 def global_parameter_sets(project, identities: List[TraceIdentity]) -> List[ParameterSet]:
@@ -1037,31 +895,3 @@ def global_parameter_sets(project, identities: List[TraceIdentity]) -> List[Para
         ))
         next_index += 1
     return parameter_sets
-
-
-def global_calculated_facets(project, identities: List[TraceIdentity]
-                             ) -> Tuple[List[Any], List[Any], List[ParameterSet]]:
-    """
-    A Global card's Order / Analysis type / Parameter set offering:
-    the union of what every open dock draws and what the project's Result Pool
-    holds. The single path that decides this universe.
-
-    `identities` is every open dock's own `TraceIdentity`, resolved once by the
-    caller via `identity_for_trace` (ticket #166).
-
-    Order / Analysis type gain an EMPTY_FACET_VALUE row when an open dock draws
-    a curve that carries no order / no result kind.
-    """
-    orders = {identity.order for identity in identities if identity.order is not None}
-    orders.update(build_order_facet(project.result_sets))
-
-    kinds = {identity.result_kind for identity in identities if identity.result_kind is not None}
-    kinds.update(ref.kind for ref in project.result_sets)
-
-    order_facet = with_empty_row(
-        sorted(orders), any(identity.order is None for identity in identities))
-    kind_facet = with_empty_row(
-        sorted(kinds), any(identity.result_kind is None for identity in identities))
-
-    parameter_sets = global_parameter_sets(project, identities)
-    return order_facet, kind_facet, parameter_sets

@@ -83,7 +83,7 @@ class DisplayPrefixAxisItem(pg.AxisItem):
             return  # pg.AxisItem.__init__ calls back before our own __init__ ran
         low, high = self._shown_range()
         # A log axis labels every decade down to its lowest end, so its prefix
-        # follows the lowest value, not the highest (§1.282).
+        # follows the lowest value, not the highest (§1.276).
         reference = low if self._shown_rule().logarithmic and low > 0 else max(abs(low), abs(high))
         prefix, factor = self._number_format().resolve_axis_prefix(reference * self.scale)
         self.autoSIPrefixScale = factor

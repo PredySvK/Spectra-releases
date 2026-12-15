@@ -20,6 +20,10 @@ Each set row shows its label, **Parameter Set** number, and source count. Parame
 
 Uncheck a set or its Result Kind heading to remove that set's curves from the focused graph. This only changes the graph contents: it does not delete the saved result set from the project or erase its cache files. Curves not associated with the unchecked set remain in the graph. A live curve adopted into that set is removed with it. The saved set stays in the Result Pool and its cache files are left intact.
 
+## Delete a result set
+
+Right-click a set › **Delete…**. After confirmation its files are deleted from the project's cache folder, the project is saved, and its curves disappear from every open graph. Other curves stay.
+
 ## Missing result files
 
 If the project still lists a result set but its cache file is missing, the row is shown in grey with a warning icon and cannot be checked. The tooltip explains that the file is missing. Recompute and save the set to make its curves available again.

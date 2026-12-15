@@ -12,7 +12,7 @@ from core.import_template import ImportTemplate
 #   row 2  "<result>, <axis>, At <location>: <design>-Damping = <d>"
 #   row 3  scenario
 #   row 4  "Speed (rev/min)" | "Amplitude  (<unit>)"
-# A bare "Amplitude" is Peak (readers §1.220). The two sheets are the two rotor
+# A bare "Amplitude" is Peak (readers §1.157). The two sheets are the two rotor
 # variants; the Rotor field comes from the 4th chip of the sheet name. The name
 # is the location and the order (so the pairs of one sheet, which differ only in
 # the order, have different names); the axis comes after them. The texts are
@@ -53,10 +53,3 @@ def read_builtin_templates() -> List[ImportTemplate]:
     """The built-in templates, in the order they are offered."""
     return [ImportTemplate.from_dict(data) for data in _BUILTIN]
 
-
-def read_builtin_template(name: str) -> ImportTemplate:
-    """The built-in template of this name; KeyError if there is none."""
-    for template in read_builtin_templates():
-        if template.name == name:
-            return template
-    raise KeyError(name)

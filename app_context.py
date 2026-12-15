@@ -16,10 +16,16 @@ from typing import List, Optional, Tuple
 from PySide6.QtCore import QObject, QSettings, Signal
 
 from session.project import ProjectSession
-from io_modules.project_store import prune_untitled_scan_cache
+from io_modules.project_store import project_identity, prune_untitled_scan_cache
 from io_modules.scan_cache import ScannedDirectory
+from orchestration.dsp_parameters import CurrentDspParameters
+from orchestration.tab_channels import OpenTabChannels
 from session.data_pool import Admission, DataPool, IntegrateResult
-from session.settings import SettingsStore
+from session.settings import (
+    SettingsStore, build_unit_preferences, resolve_legend_default, write_legend_default,
+)
+from gui.settings_storage import QSettingsStorage
+from session.trace_filter import FilterCards
 from core.app_metadata import SETTINGS_ORGANIZATION, SETTINGS_ROOT, SETTINGS_SHARED
 from core.legend_config import LegendConfig
 from core.cursor_config import DEFAULT_CURSOR_FIELDS, DEFAULT_TRACK_TABLE_FIELDS, CursorConfig
@@ -41,28 +47,6 @@ _DEFAULT_RESULT_CONTENT_CURVE_LIMIT = 500
 # QSettings keys (shared_settings) of each tool's field list: one per tool, so the choices never mix.
 _CURSOR_CONFIG_KEY = "cursor_config"
 _TRACK_CURSOR_CONFIG_KEY = "track_cursor_config"
-_LEGEND_DEFAULT_KEY = "legend_default_config"
-
-
-class _QSettingsStorage:
-    """The Settings store's storage: the shared QSettings group."""
-
-    def __init__(self, settings: QSettings):
-        self._settings = settings
-
-    def read(self, key: str):
-        return self._settings.value(key)
-
-    def write(self, key: str, value) -> None:
-        self._settings.setValue(key, value)
-
-    def remove(self, key: str) -> None:
-        self._settings.remove(key)
-
-
-def build_settings_store() -> SettingsStore:
-    """A Settings store over the shared QSettings group, for main.py to read Theme before the window exists."""
-    return SettingsStore(_QSettingsStorage(QSettings(SETTINGS_ORGANIZATION, SETTINGS_SHARED)))
 
 
 def _setting(key: str) -> property:
@@ -136,6 +120,11 @@ class AppContext(QObject):
         super().__init__()
         # Central logging hook
         self.logger_callback = None
+        # The open tabs' channels (orchestration.tab_channels.OpenTabChannels),
+        # handed over by the composition root once the workspace exists: what
+        # a file of the project that moved re-points.
+        # None in a shell without a window.
+        self.open_tab_channels: Optional[OpenTabChannels] = None
 
         self.settings = QSettings(SETTINGS_ORGANIZATION, SETTINGS_ROOT)
 
@@ -144,14 +133,24 @@ class AppContext(QObject):
         # window geometry / layout state, even though both are QSettings today.
         self.shared_settings = QSettings(SETTINGS_ORGANIZATION, SETTINGS_SHARED)
         # The Settings window's application values: read and written only here.
-        self.settings_store = SettingsStore(_QSettingsStorage(self.shared_settings))
+        self.settings_store = SettingsStore(QSettingsStorage(self.shared_settings))
         self.settings_store.subscribe(self.settings_changed.emit)
+        # The Current DSP parameters: the DSP ribbon tabs' values (in the Root
+        # group) and the Tacho cleaning, the one store the ribbon binds to and the
+        # headless host computes with (mcp-project §1.358).
+        self.dsp_parameters = CurrentDspParameters(
+            QSettingsStorage(self.settings), self.settings_store, log=self.log)
 
         # There is always a project. Until the user saves one it is Untitled and
         # has no file, which is enough to browse data and tune an FFT against --
         # a path is only demanded by actions that record a decision (see
         # ProjectSession.ensure_saved).
         self.project_session = ProjectSession()
+
+        # The Filter cards, the active one and the checked values behind them
+        # (session.trace_filter.FilterCards) -- built here rather than by the
+        # Filter panel, so the cards outlive no widget and need none.
+        self.filter_cards = FilterCards(self.project_session)
 
         # The folder the user last pointed the browser at. It seeds file dialogs
         # and is what a restart restores, but it is no longer what defines the
@@ -187,7 +186,7 @@ class AppContext(QObject):
         self.track_cursor_config: CursorConfig = self._load_cursor_config(
             _TRACK_CURSOR_CONFIG_KEY, DEFAULT_TRACK_TABLE_FIELDS)
         # The legend every new graph starts with (Legend Settings' Default column, plot §1.296).
-        self.legend_default_config: LegendConfig = self._load_legend_default()
+        self.legend_default_config: LegendConfig = resolve_legend_default(self.settings_store)
         # Default False = current behaviour: a dropped comparison curve is
         # computed with the ribbon's current SpectrumConfig. True = it instead
         # inherits compute_spec off the dock's first curve, so a dropped curve
@@ -204,28 +203,7 @@ class AppContext(QObject):
     def unit_preferences(self) -> UnitPreferences:
         """Snapshot of the global display units, for code that must not depend on AppContext itself.
         The X axis unit is the open project's (issue #459), the other four this application's."""
-        return UnitPreferences(
-            acceleration=self.global_unit_acceleration,
-            pressure=self.global_unit_pressure,
-            voltage=self.global_unit_voltage,
-            speed=self.global_unit_speed,
-            x_axis_unit=self.project_session.x_axis_unit,
-            prefix_acceleration=self.prefix_acceleration,
-            prefix_pressure=self.prefix_pressure,
-            prefix_voltage=self.prefix_voltage,
-            prefix_speed=self.prefix_speed,
-            prefix_frequency=self.prefix_frequency,
-            prefix_time=self.prefix_time,
-            decimals_acceleration=self.decimals_acceleration,
-            decimals_pressure=self.decimals_pressure,
-            decimals_voltage=self.decimals_voltage,
-            decimals_speed=self.decimals_speed,
-            decimals_frequency=self.decimals_frequency,
-            decimals_time=self.decimals_time,
-            db_reference_acceleration=self.db_reference_acceleration,
-            db_reference_pressure=self.db_reference_pressure,
-            db_reference_voltage=self.db_reference_voltage,
-        )
+        return build_unit_preferences(self.settings_store, self.project_session.x_axis_unit)
 
     # ---- recent projects ----------------------------------------------
 
@@ -255,7 +233,8 @@ class AppContext(QObject):
         if not project_path:
             return
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        updated = _promote_recent(self.recent_projects_detailed(), project_path, now)
+        updated = _promote_recent(self.recent_projects_detailed(), project_path, now,
+                                  identity=project_identity(project_path))
         self.shared_settings.setValue("recent_projects", serialize_recent(updated))
 
     def _load_config(self, key: str, from_dict, default):
@@ -279,14 +258,10 @@ class AppContext(QObject):
         return self._load_config(key, lambda data: CursorConfig.from_dict(data, default_fields),
                                  CursorConfig(default_fields))
 
-    def _load_legend_default(self) -> LegendConfig:
-        """The Default legend from shared settings; the factory legend if absent or unreadable."""
-        return self._load_config(_LEGEND_DEFAULT_KEY, LegendConfig.from_dict, LegendConfig())
-
     def set_legend_default_config(self, config: LegendConfig) -> None:
         """Keeps the legend every new graph starts with, for every project and every later start."""
         self.legend_default_config = config
-        self._remember_config(_LEGEND_DEFAULT_KEY, config)
+        write_legend_default(self.settings_store, config)
 
     def remember_cursor_config(self, key: str, config: CursorConfig) -> None:
         """Keeps a tool's field list under `key` for every project and every later start."""
@@ -318,6 +293,7 @@ class AppContext(QObject):
         self.settings.clear()
         self.shared_settings.clear()
         self.settings_store.reset()
+        self.dsp_parameters.reload()
 
     def initialize_session_directory(self):
         """
@@ -344,12 +320,20 @@ class AppContext(QObject):
     # move, the startup pointer, the log lines.
 
     def apply_integrate_effects(self, result: IntegrateResult) -> None:
-        """Apply shell effects reported by a Data Pool integration."""
+        """Apply shell effects reported by a Data Pool integration -- the open
+        tabs' channels of a file that moved among them --
+        and what they miss of a file it let in (dock §1.413 b.4)."""
         if result.metadata_synced:
             self.log(f"PROJECT: Synced metadata for {result.metadata_synced} source(s).")
         if result.is_new_folder:
             self.active_directory = result.stored_path
             self.settings.setValue(STARTUP_DIRECTORY_KEY, result.stored_path)
+        if result.moved_runs and self.open_tab_channels is not None:
+            self.open_tab_channels.apply_moved_runs(result.moved_runs)
+        if self.open_tab_channels is not None:
+            # What a tab misses of these files is computed again (dock §1.413 b.4).
+            self.open_tab_channels.files_returned(
+                [*result.admitted, *(str(run.file_path) for run in result.moved_runs.values())])
 
     def integrate_scanned_directory(self, directory_path: str, scanned: ScannedDirectory, *,
                                     admission: Admission = Admission.folder()) -> int:

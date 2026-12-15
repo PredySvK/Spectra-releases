@@ -82,11 +82,8 @@ class AccMetadataParser:
 
         try:
             # Read all cells across all sheets as raw strings to prevent decimal conversions.
-            # Closed immediately after -- everything needed is now in sheets_dict, and an
-            # open file handle left dangling until garbage collection is what produced the
-            # "unclosed file" ResourceWarning on exit.
-            with pd.ExcelFile(self.excel_path) as xls:
-                sheets_dict = {sheet: xls.parse(sheet, dtype=str) for sheet in xls.sheet_names}
+            # sheet_name=None returns every sheet in workbook order and closes the file.
+            sheets_dict = pd.read_excel(self.excel_path, sheet_name=None, dtype=str)
 
             target_df = None
             filename_original_column_key = None

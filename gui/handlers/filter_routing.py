@@ -10,7 +10,7 @@ Named `compare_actions` until ADR §1.43 folded in the one-file
 unrelated channel-drop half out -- the Compare dock it was named for stopped
 being special at §1.30, and the file was one concern by then.
 
-Since §1.76 (#234) the whole module is one handler, `FilterRoutingHandler`,
+Since §1.79 (#234) the whole module is one handler, `FilterRoutingHandler`,
 built once by the composition root (`gui/main_window.py`) with the five things
 it reads -- `app_context`, `filter_panel`, `workspace_tabs`, `explorer_panel`
 and a Qt `parent_widget` for the Configure Filters dialog -- instead of every
@@ -43,30 +43,30 @@ from typing import Optional
 
 from PySide6.QtWidgets import QWidget
 
-from core.filter_card_config import FilterCardConfig, duplicate as duplicate_card
+from core.filter_card_config import FilterCardConfig
 from orchestration.trace_filter import build_identity_context, plan_mask_application, save_filter_card
 from selection.trace_filter import (
-    resolve_card, resolve_card_cardinalities, resolve_panel_facets,
+    FacetUniverse, resolve_card, resolve_card_cardinalities, resolve_panel_facets,
 )
 from session.trace_filter import build_filter_state_snapshot, read_filter_state_snapshot
 from gui.workspace.graph_dock import GraphDock
-from gui.workspace.workspace_dock import WorkspaceDock
-from view_models.trace_filter import identity_for_trace
+from view_models.trace_filter import identity_for_item
 from selection.source_facets import all_pool_sources
 
 def _identities_for(traces, session) -> list:
     """Every one of `traces` resolved to its own `TraceIdentity`, once, via
     `build_identity_context` (ticket #166)."""
     identity_context = build_identity_context(session)
-    return [identity_for_trace(trace, identity_context.sources_by_path, identity_context.result_set_labels)
+    return [identity_for_item(trace, identity_context.sources_by_path, identity_context.result_set_labels)
             for trace in traces]
 
 
-def _curves_traces(widget) -> list:
-    """The traces held on `widget.curves` (ticket #277) -- [] for a widget with
-    no `curves` (not a GraphDock) or one whose model has not landed yet."""
-    model = widget.curves.model if isinstance(widget, GraphDock) else None
-    return list(model.traces) if model is not None else []
+def _graph_items(widget) -> list:
+    """The items held on `widget.content` (ticket #277) -- its curves, then its
+    spectrograms (dock §1.378 b.6) -- [] for a widget that is no dock."""
+    if not isinstance(widget, GraphDock):
+        return []
+    return widget.content.items()
 
 
 class FilterRoutingHandler:
@@ -97,8 +97,8 @@ class FilterRoutingHandler:
         Applies the active profile's in-memory mask to `dock`, gated on its own
         last-applied snapshot having actually moved on (R6') unless `force` skips
         that gate -- for callers whose reason to redraw is invisible to the key
-        (reapply_active_filter_everywhere below). A SpectrogramDock has no traces
-        to mask and is left untouched.
+        (reapply_active_filter_everywhere below). The mask also picks a
+        graph's Shown spectrogram (dock §1.378 b.6).
 
         Every GraphDock gets the same in-memory mask, including a result-content
         dock -- the disk-side query this used to route the Compare dock
@@ -116,8 +116,8 @@ class FilterRoutingHandler:
             panel.active_profile_id(),
             dock.dock_id,
             showing_all=panel.showing_all(),
-            applied_filter_key=dock.curves.applied_mask_key,
-            traces=_curves_traces(dock),
+            applied_filter_key=dock.content.applied_mask_key,
+            traces=_graph_items(dock),
             sources_by_path=identity_context.sources_by_path,
             result_set_labels=identity_context.result_set_labels,
             schema=context.pool.schema().master,
@@ -128,13 +128,13 @@ class FilterRoutingHandler:
 
         for message in plan.messages:
             context.log(message)
-        dock.curves.set_trace_filter(plan.predicate, key=plan.key)
+        dock.content.set_trace_filter(plan.predicate, key=plan.key)
 
     def reapply_active_filter_everywhere(self) -> None:
         """
         Rebuilds every open dock's mask whether or not its key moved.
 
-        For the changes a mask depends on but dock.curves.applied_mask_key cannot see: a
+        For the changes a mask depends on but dock.content.applied_mask_key cannot see: a
         predicate closes over the metadata schema and the source lookup as they
         were when it was built, so editing the schema leaves every open graph
         filtering by a schema that no longer exists. Deliberately not solved by
@@ -188,9 +188,9 @@ class FilterRoutingHandler:
 
         # Not per-profile (one checkbox for the whole panel, see FilterPanel);
         # set directly rather than through the profile restore calls above, and
-        # without emitting -- restoring happens while the project is being opened
-        # and the pool is rebuilt right afterwards anyway, same reasoning as
-        # restore_profile_identities().
+        # without emitting: the project swap ends in a real round of the facets
+        # once the reopened tabs are up (ProjectDocumentHandler.restore_open_tabs),
+        # which narrows the pool by the restored state (§1.414, S69-1).
         blocked = panel.cb_filter_data_pool.blockSignals(True)
         panel.cb_filter_data_pool.setChecked(state.filter_data_pool)
         panel.cb_filter_data_pool.blockSignals(blocked)
@@ -200,13 +200,13 @@ class FilterRoutingHandler:
         panel.set_show_all(state.show_all)
 
     def _persist_filter_state(self, *, is_change: bool = True) -> None:
-        """Hands the panel's card list (Work) and its switches, Global values
-        and active card (View) to the session, which decides what is unsaved
-       . An unchanged state is no change at all."""
+        """Hands the panel's switches, Global values and active card (View) to
+        the session, which decides what is unsaved. An unchanged
+        state is no change at all. The card list (Work) is not this handler's:
+        session.trace_filter.FilterCards hands it over with every card edit."""
         panel = self.filter_panel
         session = self.app_context.project_session
 
-        session.set_filter_profiles(panel.serialize_profile_identities())
         session.set_filter_state(build_filter_state_snapshot(
             filter_data_pool=panel.filters_data_pool(),
             show_all=panel.showing_all(),
@@ -227,7 +227,7 @@ class FilterRoutingHandler:
     def _focused_dock_traces(self) -> list:
         """The traces the focused dock is currently drawing, or [] (its model may
         not have landed yet, or there may be no dock at all)."""
-        return _curves_traces(self._focused_dock())
+        return _graph_items(self._focused_dock())
 
     def _open_dock_traces(self) -> list:
         """
@@ -248,7 +248,7 @@ class FilterRoutingHandler:
         traces: list = []
         seen: set = set()
         for widget in widgets:
-            for trace in _curves_traces(widget):
+            for trace in _graph_items(widget):
                 if id(trace) not in seen:
                     seen.add(id(trace))
                     traces.append(trace)
@@ -268,9 +268,10 @@ class FilterRoutingHandler:
 
         Since §1.38 this is thin `gui/handlers` glue: read the Qt workspace state
         (traces off the docks, whether the focused dock can take a computation),
-        resolve the active card, then hand it all to
-        `selection.trace_filter.resolve_panel_facets` -- one `if scope`
-        lives there now, not two near-identical branches here. The resolved
+        resolve the active card, then hand it and the card's Facet universe
+        (`_facet_universe`) to `selection.trace_filter.resolve_panel_facets` --
+        the one `if scope` lives in the universe, not in two near-identical
+        branches here. The resolved
         `ResolvedFacets` is passed straight to `populate_facets` (§1.38
         expand--contract batch 2, ticket #59).
         """
@@ -289,7 +290,6 @@ class FilterRoutingHandler:
         # §1.56 -- no block-kind derivation); a stored card is left verbatim (no
         # refresh-driven writes, §1.27).
         profile_id = panel.active_profile_id()
-        scope = "local" if panel.active_profile_scope() != "global" else "global"
         if card_override is not None and card_override.id == profile_id:
             # Configure Filters' Auto apply preview (§1.37): the working card is
             # rendered straight, never written to the project, so Cancel / a no-op /
@@ -299,18 +299,26 @@ class FilterRoutingHandler:
         else:
             card = resolve_card(session, profile_id, schema)
 
-        focused_identities = _identities_for(self._focused_dock_traces(), session)
-        open_dock_identities = _identities_for(self._open_dock_traces(), session)
+        panel.populate_facets(resolve_panel_facets(self._facet_universe(), card))
 
-        facets = resolve_panel_facets(
-            scope, card, schema,
+    def _facet_universe(self) -> FacetUniverse:
+        """
+        The active card's Facet universe (filter-card §1.371): the panel's facets
+        and Configure Filters' "(N)" counts are both read from it, so their inputs
+        are gathered once, here -- the Data Pool, every open dock's curves and the
+        focused dock's. Reads which scope the active card has and passes it on;
+        the one Local/Global split is the universe's.
+        """
+        context = self.app_context
+        session = context.project_session
+        scope = "local" if self.filter_panel.active_profile_scope() != "global" else "global"
+        return FacetUniverse(
+            scope, context.pool.schema().master,
             project=session.project,
             pool_sources=all_pool_sources(session.project),
-            focused_identities=focused_identities,
-            open_dock_identities=open_dock_identities,
+            focused_identities=_identities_for(self._focused_dock_traces(), session),
+            open_dock_identities=_identities_for(self._open_dock_traces(), session),
         )
-
-        panel.populate_facets(facets)
 
     def refresh_and_apply_for_focused_dock(
             self, *, card_override: FilterCardConfig | None = None) -> None:
@@ -344,7 +352,7 @@ class FilterRoutingHandler:
         panel = self.filter_panel
         if panel is None:
             return
-        panel.set_current_dock_id(dock.dock_id if isinstance(dock, WorkspaceDock) else None)
+        panel.set_current_dock_id(dock.dock_id if isinstance(dock, GraphDock) else None)
 
         explorer = self.explorer_panel
         result_pool = getattr(explorer, "result_pool_panel", None) if explorer is not None else None
@@ -361,10 +369,11 @@ class FilterRoutingHandler:
         self.refresh_and_apply_for_focused_dock()
 
     def profiles_changed(self) -> None:
-        """Wired to FilterPanel.profiles_changed (issue #400) -- a rename,
-        delete, scope flip or "+". Hands the card list to the session, where
-        it is a Work change so the edit survives a reopen. Any
-        redraw the edit needs already came through active_profile_focus_changed."""
+        """Wired to FilterPanel.profiles_changed (issue #400) -- a card edit.
+        The cards themselves are already in the project (FilterCards tells it,
+        a Work change, ADR §1.170); this stores the View half the edit may have
+        moved, such as the active card. Any redraw the edit needs already came
+        through active_profile_focus_changed."""
         self._persist_filter_state()
 
     def active_profile_chosen(self) -> None:
@@ -372,21 +381,6 @@ class FilterRoutingHandler:
         chosen card is stored so the next save keeps it, but switching tabs is
         a view choice, not an edit: the project is not marked unsaved."""
         self._persist_filter_state(is_change=False)
-
-    def profile_duplicated(self, source_profile_id: str, new_profile_id: str) -> None:
-        """Wired to FilterPanel.profile_duplicated (ticket #47). The panel has
-        already cloned the checked state onto the new profile; this carries the
-        other half -- the stored column configuration -- across as a fresh
-        FilterCardConfig sharing the new profile's id, and persists the new
-        profile into the project so it survives a reopen.
-
-        A never-configured source has no stored card: the copy re-derives the same
-        default from its scope and dock, so there is nothing to write."""
-        session = self.app_context.project_session
-        stored = session.project.filter_card_by_id(source_profile_id)
-        if stored is not None:
-            session.put_filter_card(duplicate_card(stored, new_id=new_profile_id))
-        self._persist_filter_state()
 
     def selection_changed(self) -> None:
         """
@@ -429,7 +423,7 @@ class FilterRoutingHandler:
         blanks every mask and the Data Pool narrowing at once.
 
         Every open dock is force-swept, not just the focused one: showing_all() is
-        in dock.curves.applied_mask_key, but a dock the user never focused has no
+        in dock.content.applied_mask_key, but a dock the user never focused has no
         stale key to compare and would otherwise keep its mask until its next focus."""
         context = self.app_context
         self.reapply_active_filter_everywhere()
@@ -466,16 +460,9 @@ class FilterRoutingHandler:
 
         profile_id = panel.active_profile_id()
 
-        # The counts come from the same resolver inputs as the facets, so a "(N)"
-        # cannot drift from the checkboxes it describes.
-        scope = "local" if panel.active_profile_scope() != "global" else "global"
-        cardinalities = resolve_card_cardinalities(
-            scope, schema,
-            project=session.project,
-            pool_sources=all_pool_sources(session.project),
-            focused_identities=_identities_for(self._focused_dock_traces(), session),
-            open_dock_identities=_identities_for(self._open_dock_traces(), session),
-        )
+        # The counts are read from the same Facet universe as the facets, so a
+        # "(N)" cannot drift from the checkboxes it describes (filter-card §1.371).
+        cardinalities = resolve_card_cardinalities(self._facet_universe())
         card = resolve_card(session, profile_id, schema)
 
         # Auto apply (§1.37): while the dialog is open, each edit is previewed on the
@@ -486,8 +473,15 @@ class FilterRoutingHandler:
         # point once the dialog closes, whatever the outcome (#1090): the final
         # card is then rendered against the selection the user opened it with,
         # never against whatever the preview passed through on the way.
+        # The dialog works on the tab it was opened from (background-work §1.412
+        # b.5): once another tab has the focus, an edit previews nowhere, since
+        # its render rounds would write that tab's checks, which the save point
+        # below does not cover (#1290).
+        origin = self._focused_dock()
+
         def _preview_card(working_card) -> None:
-            self.refresh_and_apply_for_focused_dock(card_override=working_card)
+            if self._focused_dock() is origin:
+                self.refresh_and_apply_for_focused_dock(card_override=working_card)
 
         save_point = panel.selection_store.save_point_for(profile_id, panel.current_dock_id())
         dialog = FilterFieldSelectionDialog(

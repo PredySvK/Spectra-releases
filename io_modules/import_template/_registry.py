@@ -53,13 +53,15 @@ def resolve_installed_templates() -> Mapping[str, ImportTemplate]:
     return _installed
 
 
-def resolve_template_cache_key(name: str) -> str:
+def resolve_template_read_by(name: str) -> str:
     """
-    What a scan cache entry is keyed by for this assignment: the name and a
-    fingerprint of the copy, so changing the template or the assignment re-reads
-    the file. Blank for no assignment or an unknown name.
+    What a file assigned to template `name` records of how it was read: the
+    name and a fingerprint of the copy, the bare name when nobody holds a copy,
+    blank for none. The one fingerprint both the scan cache key and a Result
+    set's measurement carry (`results §1.405`), so changing the template or the
+    assignment re-reads the file and turns its cached results into a miss.
     """
-    return _keys.get(name, "")
+    return _keys.get(name, "") or name
 
 
 def resolve_installed_signature() -> str:

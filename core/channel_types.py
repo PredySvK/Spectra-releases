@@ -2,7 +2,7 @@
 # FILE: core/channel_types.py
 # =====================================================================
 """
-The Channel type vocabulary: which sensor a channel comes from (§1.11, §1.217).
+The Channel type vocabulary: which sensor a channel comes from (§1.217).
 
 One set of string constants that readers, selection, view models and the GUI
 all use, so a typo is an ImportError rather than a filter that silently
